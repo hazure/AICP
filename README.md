@@ -1,6 +1,6 @@
-# AICP (Alice In Cradle Patches & Mods Engine)
+# AICP
 
-`AICP` 是面向独立游戏《Alice In Cradle》的补丁脚本、原生启动桩、Mod/插件加载引擎与底层技术文档仓库（从 `AICLauncher` 独立分馏）。
+`AICP` 是面向独立游戏《Alice In Cradle》的补丁脚本、原生启动桩、Mod/插件加载引擎与底层技术文档仓库。
 
 ## 目录结构
 
