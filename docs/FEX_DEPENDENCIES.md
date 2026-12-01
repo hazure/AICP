@@ -26,8 +26,8 @@
 | 组件 | 推荐版本 / 标签 | 官方原始来源 | 备用镜像策略 | 目标相对路径 (`deps/`) | 落盘状态（R5 实测） | 校验摘要 (`SHA-256` / `xxHash`) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **DXVK** (`x64` 核心 DLL) | `v3.2` (`dxvk-3.2.tar.gz`, 18,662,088 bytes) | [doitsujin/dxvk Releases](https://github.com/doitsujin/dxvk/releases/tag/v3.2) | 支持 `deps_manifest.json` `mirrors[]` 与 `AICP_GITHUB_MIRROR`（如 `ghfast.top` / `gh-proxy.com`） | `deps/dxvk/`（`d3d11.dll`, `dxgi.dll`, `d3d10core.dll`, `d3d9.dll`） | **已落盘并校验通过**（`.gitignore` 屏蔽） | 归档：`17449ed21602377971289eb2984750699825ac1bac3bbfa2426b2bba0f355692`（各 DLL 见下表） |
-| **FEX ARM64EC / WoW64 Wine DLLs** | `hangover-11.16` (`hangover_11.16_dlls.tar`, 30,126,080 bytes) | [AndreRH/hangover Releases](https://github.com/AndreRH/hangover/releases/tag/hangover-11.16) & [FEX ARM64EC Wiki](https://github.com/FEX-Emu/FEX/wiki/Development:ARM64EC) | 同 GitHub 镜像回退链 | `deps/wine/`（`libarm64ecfex.dll`, `libwow64fex.dll`） | **已落盘并校验通过**（`.gitignore` 屏蔽） | 归档：`645bcdf861db157b9057854c98797cedb477a00723429a1b996450dfb28fc6d2`（各 DLL 见下表） |
-| **Wine / Proton ARM64 宿主包** | `hangover-11.16`（Ubuntu 24.04 / Debian 12 ARM64, ~279–293 MiB） | [AndreRH/hangover Releases](https://github.com/AndreRH/hangover/releases/tag/hangover-11.16) / Termux/Android 适配分支 | 同 GitHub 镜像回退链 | `deps/wine/` | **容错仅记录元数据**（面向 Linux glibc 容器或 Termux 社区 Bionic CI 包；无官方 Termux 原生 Release） | Ubuntu 24.04 ARM64：`94611dad2b23978d35825a018c81b3947caaec174aa04c052849d37bc6a39e72` |
+| **Wine + FEX ARM64 完整运行时 (`wine`)** | `hangover-11.16`（自建 `.tar.gz` Release） | 本仓库 `.github/workflows/build-wine-arm64.yml`（[hazure/AICP Releases](https://github.com/hazure/AICP/releases)） | 同 GitHub 镜像回退链 + `.sha256` Sidecar 自动校验 | `deps/wine/`（`bin/wine`, `lib/...`, `BUILD_METADATA.json`） | **已配置自托管 Release 与容错退路**（待首次手动触发 `workflow_dispatch` 后发布实包；未发布前自动容错跳过） | 见 Release 附带 `.tar.gz.sha256`（首次运行后可回填 `configs/deps_manifest.json` `sha256`） |
+| **FEX ARM64EC / WoW64 Wine DLLs (`wine-fex-dlls`)** | `hangover-11.16`（`hangover_11.16_dlls.tar`, 30,126,080 bytes） | [AndreRH/hangover Releases](https://github.com/AndreRH/hangover/releases/tag/hangover-11.16) & [FEX ARM64EC Wiki](https://github.com/FEX-Emu/FEX/wiki/Development:ARM64EC) | 同 GitHub 镜像回退链 | `deps/wine/`（`libarm64ecfex.dll`, `libwow64fex.dll`） | **已落盘并校验通过**（`.gitignore` 屏蔽，立即可用的 PE DLL 基线） | 归档：`645bcdf861db157b9057854c98797cedb477a00723429a1b996450dfb28fc6d2`（各 DLL 见下表） |
 | **FEX Linux RootFS Index & Image** | `FEX-2611.1` / `Ubuntu 24.04` (`2026-08-11`, `525,615,104 bytes`) | [FEX-Emu/FEX `FEX-2611.1`](https://github.com/FEX-Emu/FEX/releases/tag/FEX-2611.1) & [`RootFS_links.json`](https://rootfs.fex-emu.gg/RootFS_links.json) | 可由 `AICP_MIRROR_FIRST` 扩展或手动放入 `deps/fex/` | `deps/fex/RootFS_links.json`（及可选 `Ubuntu_24_04.sqsh`） | **索引已落盘**；约 `501 MiB` Linux `.sqsh` 按 `--download-rootfs` 默认跳过（容错）；Termux PATH 无原生 `fex-emu` | 索引 SHA-256：`242f6f42849fd73c659e39370a6eb6191f56eb7880cd5f4384b1221076999793`；RootFS `xxHash`：`3517e0e5ea25a473` |
 
 ### 2.1 R5 实测提取文件 SHA-256 明细（均已本地校验且被 `.gitignore` 屏蔽）
@@ -53,12 +53,13 @@
 ### 常用命令
 
 ```sh
-# 1) 默认拉取：拉取必选 DXVK 核心 DLL + 轻量 Wine FEX DLLs + FEX RootFS 索引（大体积镜像按容错策略跳过）
+# 1) 默认拉取：拉取必选 DXVK 核心 DLL + 轻量上游 Wine FEX DLLs + FEX RootFS 索引（自托管 Wine 包未发布时自动容错跳过）
 ./scripts/fetch_deps.sh
 
-# 2) 仅拉取/校验指定组件（支持 dxvk | wine | fex）
+# 2) 仅拉取/校验指定组件（支持 dxvk | wine | wine-fex-dlls | fex）
 ./scripts/fetch_deps.sh --only dxvk
 ./scripts/fetch_deps.sh --only wine
+./scripts/fetch_deps.sh --only wine-fex-dlls
 ./scripts/fetch_deps.sh --only fex
 
 # 3) 可选：在确认存储与容器环境就绪后，额外拉取约 501 MiB 的 FEX Ubuntu 24.04 SquashFS RootFS
@@ -67,6 +68,33 @@
 # 4) 网络波动时指定自定义 GitHub 代理镜像前缀并优先走镜像
 AICP_GITHUB_MIRROR="https://ghfast.top/" AICP_MIRROR_FIRST=1 ./scripts/fetch_deps.sh
 ```
+
+### 3.1 GitHub Actions 手动构建 ARM64 Wine/FEX 与从自有 Release 拉取（R5H1）
+
+仓库在 [.github/workflows/build-wine-arm64.yml](file:///data/data/com.termux/files/home/aicp/.github/workflows/build-wine-arm64.yml) 提供**严格仅限手动触发**（`on: workflow_dispatch:`，严禁任何 `push` / `pull_request` / `schedule` 自动触发）的云端编译工作流：
+
+1. **构建模式选择（`target_mode`）**：
+   - `proot-ubuntu2404`（默认推荐）：在 Docker 中复用 Hangover 官方 `ubuntu2404` / `ubuntu2204` 容器交叉编译配方，产出 ARM64 `hangover-wine` 与 `libarm64ecfex.dll` / `libwow64fex.dll`，解包规整为可重定位便携目录后打包 `aicp-wine-fex-arm64-proot-ubuntu2404-<ver>.tar.gz`（适合 Termux PRoot / `proot-distro` Ubuntu 24.04 直接解压运行）。
+   - `container-qemu-arm64`：结合 `docker/setup-qemu-action@v3`（在 `ubuntu-latest` 启用 ARM64 用户态模拟，或直接调度原生 ARM64 Runner `ubuntu-24.04-arm`）与 `ubuntu:24.04` ARM64 容器执行 `configure` / `make` / CMake MinGW 构建（容器化退路，防交叉编译环境变量死锁）。
+   - `bionic-ndk`：先编出宿主机 Wine 工具链（`__tooldeps__` 与 `nls`），再调用 Runner 上的 Android NDK（`aarch64-linux-android28-clang`）编译面向 Bionic libc 的无头 Wine ELF，并联动 Docker `fexpe` / `fexpeec` 产出 PE 模块。
+2. **手动触发方式**：
+   - Web UI：打开 GitHub 仓库 `Actions` → `Build ARM64 Wine & FEX Runtime` → `Run workflow`，按需选择 `hangover_ref`、`target_mode`、`runner_type`、`release_tag`（默认 `wine-arm64-hangover-11.16`）。
+   - GitHub CLI 命令行：
+     ```sh
+     gh workflow run build-wine-arm64.yml \
+       -f hangover_ref=hangover-11.16 \
+       -f target_mode=proot-ubuntu2404 \
+       -f runner_type=ubuntu-latest \
+       -f release_tag=wine-arm64-hangover-11.16
+     ```
+3. **发布后本地拉取与 SHA-256 固化**：
+   - 工作流打包校验 ELF（`aarch64`）与 PE DLL 后，自动上传 `aicp-wine-fex-arm64-*.tar.gz` 及其 `.sha256` 校验文件到目标 Release。
+   - **首次发布后即可立即执行**：
+     ```sh
+     # 将自动下载 .tar.gz 及同名 .sha256 Sidecar 校验文件，校验通过后解压至 deps/wine/{bin,lib,...}
+     ./scripts/fetch_deps.sh --only wine --json
+     ```
+   - 如需将校验摘要永久固化进清单，只需把 `wine` Release 中附带的 `.sha256` 64 位摘要填入 [configs/deps_manifest.json](file:///data/data/com.termux/files/home/aicp/configs/deps_manifest.json) 的 `dependencies[id="wine"].sha256` 字段即可。
 
 ### Termux ARM64 存储与网络注意事项
 

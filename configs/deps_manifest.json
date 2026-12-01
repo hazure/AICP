@@ -41,7 +41,41 @@
     },
     {
       "id": "wine",
-      "name": "Hangover FEX ARM64EC / WoW64 PE DLLs & Wine Runtime Metadata",
+      "name": "AICP Self-Hosted ARM64 Wine + FEX Runtime (.tar.gz via build-wine-arm64.yml)",
+      "version": "hangover-11.16",
+      "kind": "runtime_bundle",
+      "required": false,
+      "tolerant": true,
+      "targetDir": "deps/wine",
+      "archiveName": "aicp-wine-fex-arm64-proot-ubuntu2404-11.16.tar.gz",
+      "url": "https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-proot-ubuntu2404-11.16.tar.gz",
+      "mirrors": [
+        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-proot-ubuntu2404-11.16.tar.gz",
+        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-proot-ubuntu2404-11.16.tar.gz"
+      ],
+      "sha256": "",
+      "sha256Sidecar": true,
+      "expectedSha256Status": "PENDING_FIRST_WORKFLOW_DISPATCH: trigger .github/workflows/build-wine-arm64.yml manually on GitHub Actions, then copy the published .tar.gz.sha256 digest here (or rely on sha256Sidecar verification when published).",
+      "expectedOutputs": [
+        "bin/wine",
+        "lib/wine/aarch64-windows/libarm64ecfex.dll",
+        "lib/wine/aarch64-windows/libwow64fex.dll",
+        "BUILD_METADATA.json"
+      ],
+      "metadataOnly": {
+        "ciWorkflow": ".github/workflows/build-wine-arm64.yml",
+        "releaseRepo": "https://github.com/hazure/AICP/releases",
+        "releaseTag": "wine-arm64-hangover-11.16",
+        "bionicNdkVariantUrl": "https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-bionic-ndk-11.16.tar.gz",
+        "containerQemuVariantUrl": "https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-container-qemu-arm64-11.16.tar.gz",
+        "upstreamSource": "https://github.com/AndreRH/hangover/releases/tag/hangover-11.16",
+        "fexArm64ecGuide": "https://github.com/FEX-Emu/FEX/wiki/Development:ARM64EC",
+        "notes": "Self-hosted CI archive includes Wine ARM64 ELF runtime + libarm64ecfex.dll + libwow64fex.dll + BUILD_METADATA.json. Tolerant before first manual workflow_dispatch release; see wine-fex-dlls entry for immediate upstream PE DLL fallback."
+      }
+    },
+    {
+      "id": "wine-fex-dlls",
+      "name": "Hangover Upstream FEX ARM64EC / WoW64 PE DLL Fallback",
       "version": "hangover-11.16",
       "kind": "archive_extract",
       "required": false,
@@ -66,7 +100,6 @@
       ],
       "metadataOnly": {
         "officialSourceRepo": "https://github.com/AndreRH/hangover/releases/tag/hangover-11.16",
-        "fexArm64ecGuide": "https://github.com/FEX-Emu/FEX/wiki/Development:ARM64EC",
         "fullLinuxArm64Packages": [
           {
             "distro": "ubuntu24.04_noble_arm64",
@@ -81,7 +114,7 @@
             "sizeBytes": 293027840
           }
         ],
-        "notes": "Upstream FEX-2611.1 does not publish standalone Termux/ARM64 binary releases. Hangover 11.16 supplies FEX ARM64EC/WoW64 DLLs (~28.7 MiB) and glibc ARM64 tarballs (~280-293 MiB); Termux Bionic builds must come from Android/Termux community CI artifacts or Hangover Termux packaging."
+        "notes": "Immediate standalone FEX ARM64EC/WoW64 PE DLL bundle (~28.7 MiB) verified independently while awaiting custom CI release or alongside system container Wine."
       }
     },
     {

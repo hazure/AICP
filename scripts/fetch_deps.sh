@@ -216,6 +216,124 @@ def download_with_fallback(
     return False, "", "; ".join(errors_seen)
 
 
+def fetch_and_verify_sidecar_sha256(
+    used_url: str,
+    got_sha: str,
+    connect_timeout: int,
+    max_time: int,
+) -> tuple[bool, str]:
+    sidecar_url = used_url + ".sha256"
+    log_info(f"Fetching sidecar checksum: {sidecar_url}")
+    proc = subprocess.run(
+        [
+            "curl",
+            "-fsSL",
+            "--connect-timeout",
+            str(connect_timeout),
+            "--max-time",
+            str(min(max_time, 30)),
+            "-A",
+            "aicp-fetch-deps/1.0",
+            sidecar_url,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False, f"sidecar {sidecar_url}: curl exit {proc.returncode}"
+    tokens = proc.stdout.strip().split()
+    if not tokens:
+        return False, f"sidecar {sidecar_url}: empty checksum payload"
+    want_sha = tokens[0].strip().lower()
+    if len(want_sha) != 64 or any(c not in "0123456789abcdef" for c in want_sha):
+        return False, f"sidecar {sidecar_url}: invalid sha256 digest {want_sha!r}"
+    if got_sha.lower() != want_sha:
+        return False, f"sidecar sha256 mismatch got {got_sha} want {want_sha}"
+    return True, want_sha
+
+
+def validate_tar_member_rel(member_name: str) -> pathlib.PurePosixPath | None:
+    clean = member_name.strip().lstrip("./")
+    if not clean or clean == ".":
+        return None
+    posix_p = pathlib.PurePosixPath(clean)
+    if ".." in posix_p.parts or posix_p.is_absolute():
+        raise ValueError(f"unsafe tar member path blocked: {member_name!r}")
+    return posix_p
+
+
+def extract_runtime_bundle_tar(archive_path: pathlib.Path, target_dir: pathlib.Path, repo_root: pathlib.Path) -> list[dict]:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    root_resolved = target_dir.resolve()
+    recorded: list[dict] = []
+
+    with tarfile.open(archive_path, "r:*") as tf:
+        for m in tf.getmembers():
+            rel_p = validate_tar_member_rel(m.name)
+            if rel_p is None:
+                continue
+            out_path = (root_resolved / str(rel_p)).resolve()
+            if out_path != root_resolved and root_resolved not in out_path.parents:
+                raise ValueError(f"extraction target escapes targetDir: {out_path}")
+
+            if m.isdir():
+                out_path.mkdir(parents=True, exist_ok=True)
+                continue
+
+            if m.issym():
+                link_target = m.linkname.replace("\\", "/")
+                if os.path.isabs(link_target):
+                    raise ValueError(f"absolute symlink target blocked: {m.name!r} -> {m.linkname!r}")
+                resolved_link = (out_path.parent / link_target).resolve()
+                if resolved_link != root_resolved and root_resolved not in resolved_link.parents:
+                    raise ValueError(f"unsafe archive symlink target blocked: {m.name!r} -> {m.linkname!r}")
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                if out_path.exists() or out_path.is_symlink():
+                    out_path.unlink()
+                os.symlink(link_target, out_path)
+                continue
+
+            if m.islnk():
+                link_rel = validate_tar_member_rel(m.linkname)
+                if link_rel is None:
+                    raise ValueError(f"empty hardlink target: {m.name!r}")
+                target_file = (root_resolved / str(link_rel)).resolve()
+                if target_file != root_resolved and root_resolved not in target_file.parents:
+                    raise ValueError(f"unsafe archive hardlink target blocked: {m.name!r} -> {m.linkname!r}")
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                if out_path.exists() or out_path.is_symlink():
+                    out_path.unlink()
+                try:
+                    os.link(target_file, out_path)
+                except OSError:
+                    # Fallback on filesystems disallowing hardlinks (e.g. Android scoped storage)
+                    shutil.copy2(target_file, out_path)
+                continue
+
+            if not m.isfile():
+                continue
+
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            src = tf.extractfile(m)
+            if src is None:
+                raise RuntimeError(f"failed reading member {m.name} from archive")
+            tmp_out = out_path.with_name(out_path.name + ".tmp")
+            with src, tmp_out.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=65536)
+            os.chmod(tmp_out, 0o755 if (m.mode & 0o111) else 0o644)
+            os.replace(tmp_out, out_path)
+
+            if len(recorded) < 16 or out_path.suffix in (".dll", ".json") or rel_p.parts[0] == "bin":
+                recorded.append({
+                    "member": str(rel_p),
+                    "file": str(out_path.relative_to(repo_root)),
+                    "sizeBytes": out_path.stat().st_size,
+                })
+
+    return recorded
+
+
 def extract_selected_from_tar(archive_path: pathlib.Path, target_dir: pathlib.Path, dep: dict) -> list[dict]:
     exact_list = [x.lstrip("./") for x in dep.get("extractFiles", [])]
     basenames = set(dep.get("extractBasenames", []))
@@ -382,6 +500,31 @@ def main() -> int:
             continue
 
         archive_sha = sha256_file(archive_path)
+        if not dep.get("sha256", "") and dep.get("sha256Sidecar", False):
+            sc_ok, sc_info = fetch_and_verify_sidecar_sha256(used_url, archive_sha, connect_timeout, max_time)
+            if not sc_ok:
+                if archive_path.exists():
+                    archive_path.unlink()
+                if dep.get("tolerant", False):
+                    log_warn(f"[{dep_id}] Sidecar verification failed with tolerance ({sc_info})")
+                    results.append({
+                        "id": dep_id,
+                        "version": dep.get("version", ""),
+                        "status": "tolerant_deferred",
+                        "error": sc_info,
+                        "metadataOnly": dep.get("metadataOnly", {}),
+                    })
+                    continue
+                log_error(f"[{dep_id}] Sidecar checksum verification failed: {sc_info}")
+                fatal_failures += 1
+                results.append({
+                    "id": dep_id,
+                    "version": dep.get("version", ""),
+                    "status": "failed",
+                    "error": sc_info,
+                })
+                continue
+
         entry_res: dict = {
             "id": dep_id,
             "version": dep.get("version", ""),
@@ -399,6 +542,17 @@ def main() -> int:
                     entry_res["status"] = "archive_cached_no_match"
                 else:
                     log_error(f"[{dep_id}] Expected files not found inside archive {archive_path.name}")
+                    fatal_failures += 1
+                    entry_res["status"] = "extract_failed"
+            entry_res["files"] = extracted
+        elif dep.get("kind") == "runtime_bundle":
+            extracted = extract_runtime_bundle_tar(archive_path, target_dir, repo_root)
+            if not extracted:
+                if dep.get("tolerant", False):
+                    log_warn(f"[{dep_id}] Runtime bundle extracted zero recorded entries")
+                    entry_res["status"] = "archive_cached_no_match"
+                else:
+                    log_error(f"[{dep_id}] Runtime bundle archive was empty: {archive_path.name}")
                     fatal_failures += 1
                     entry_res["status"] = "extract_failed"
             entry_res["files"] = extracted

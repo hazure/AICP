@@ -1,0 +1,411 @@
+name: Build ARM64 Wine & FEX Runtime
+
+# Hard rule (R5H1): STRICTLY manual dispatch only.
+# Never add push, pull_request, schedule, or automatic release triggers.
+on:
+  workflow_dispatch:
+    inputs:
+      hangover_ref:
+        description: 'Hangover Git tag, branch, or commit SHA to build'
+        required: true
+        default: 'hangover-11.16'
+        type: string
+      hangover_repo:
+        description: 'Soft-coded Hangover upstream repository URL'
+        required: true
+        default: 'https://github.com/AndreRH/hangover.git'
+        type: string
+      target_mode:
+        description: 'Target runtime build mode (proot-ubuntu2404 recommended, container-qemu-arm64, or bionic-ndk)'
+        required: true
+        default: 'proot-ubuntu2404'
+        type: choice
+        options:
+          - proot-ubuntu2404
+          - container-qemu-arm64
+          - bionic-ndk
+      runner_type:
+        description: 'GitHub Runner image (ubuntu-latest recommended; ubuntu-24.04-arm for native ARM64)'
+        required: true
+        default: 'ubuntu-latest'
+        type: choice
+        options:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+      container_image:
+        description: 'Base container image for container-qemu-arm64 mode (or custom builder image)'
+        required: false
+        default: 'ubuntu:24.04'
+        type: string
+      release_tag:
+        description: 'GitHub Release tag in this repository to publish the .tar.gz asset'
+        required: true
+        default: 'wine-arm64-hangover-11.16'
+        type: string
+      bundle_dxvk:
+        description: 'Bundle official DXVK PE DLLs into dxvk/ inside the Wine archive'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-wine-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build ARM64 Wine/FEX (${{ inputs.target_mode }})
+    runs-on: ${{ inputs.runner_type }}
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout AICP repository (manifests & scripts)
+        uses: actions/checkout@v4
+        with:
+          path: aicp-repo
+
+      - name: Validate workflow inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${{ inputs.hangover_ref }}"
+          test -n "${{ inputs.hangover_repo }}"
+          test -n "${{ inputs.release_tag }}"
+          SAFE_VER="$(printf '%s' '${{ inputs.hangover_ref }}' | sed 's/^hangover-//; s/[^A-Za-z0-9._-]/_/g')"
+          ARCHIVE_NAME="aicp-wine-fex-arm64-${{ inputs.target_mode }}-${SAFE_VER}.tar.gz"
+          {
+            echo "CLEAN_VER=${SAFE_VER}"
+            echo "ARCHIVE_NAME=${ARCHIVE_NAME}"
+            echo "STAGE_DIR=${GITHUB_WORKSPACE}/stage/wine-arm64"
+            echo "DIST_DIR=${GITHUB_WORKSPACE}/dist"
+          } >> "${GITHUB_ENV}"
+          mkdir -p "${GITHUB_WORKSPACE}/stage/wine-arm64" "${GITHUB_WORKSPACE}/dist"
+
+      - name: Set up QEMU for ARM64 containers when running on non-ARM64 host
+        if: inputs.target_mode == 'container-qemu-arm64' && runner.arch != 'ARM64'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Checkout Hangover source and submodules (wine, fex)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ inputs.hangover_ref }}" "${{ inputs.hangover_repo }}" hangover-src
+          git -C hangover-src submodule update --init --recursive --depth 1 -- wine fex
+          HOVERSION="$(git -C hangover-src describe --tags --always | sed 's/^hangover-//')"
+          echo "HOVERSION=${HOVERSION}" >> "${GITHUB_ENV}"
+
+      - name: Cache Docker foundation layers (Ubuntu 24.04 & 22.04)
+        if: inputs.target_mode == 'proot-ubuntu2404' || inputs.target_mode == 'bionic-ndk'
+        id: cache-foundations
+        uses: actions/cache@v4
+        with:
+          path: docker-cache
+          key: hangover-foundations-${{ runner.arch }}-${{ hashFiles('hangover-src/.packaging/ubuntu2404/Dockerfile', 'hangover-src/.packaging/ubuntu2204/Dockerfile') }}
+
+      - name: Build foundation Docker images
+        if: inputs.target_mode == 'proot-ubuntu2404' || inputs.target_mode == 'bionic-ndk'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p docker-cache
+          if [[ -f docker-cache/foundations.tar.gz ]]; then
+            docker load -i docker-cache/foundations.tar.gz
+          fi
+          if ! docker image inspect foundationubuntu2204 >/dev/null 2>&1; then
+            docker build -t foundationubuntu2204 -f hangover-src/.packaging/ubuntu2204/Dockerfile hangover-src/.packaging/ubuntu2204
+          fi
+          if [[ "${{ inputs.target_mode }}" == "proot-ubuntu2404" ]] && ! docker image inspect foundationubuntu2404 >/dev/null 2>&1; then
+            docker build -t foundationubuntu2404 -f hangover-src/.packaging/ubuntu2404/Dockerfile hangover-src/.packaging/ubuntu2404
+          fi
+          docker save foundationubuntu2204 $(docker image inspect foundationubuntu2404 >/dev/null 2>&1 && echo foundationubuntu2404 || true) | gzip -1 > docker-cache/foundations.tar.gz
+
+      - name: Compile FEX ARM64EC & WoW64 PE DLLs (libarm64ecfex.dll, libwow64fex.dll)
+        if: inputs.target_mode == 'proot-ubuntu2404' || inputs.target_mode == 'bionic-ndk'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${STAGE_DIR}/lib/wine/aarch64-windows"
+
+          build_fex_pe() {
+            local kind="$1"
+            local image_tag="$2"
+            local out_dll="$3"
+            local pkg_deb_glob="$4"
+            local workdir="build-${kind}"
+
+            rm -rf "${workdir}"
+            cp -a hangover-src/fex "${workdir}"
+            cp -r hangover-src/.packaging/ubuntu2204/"${kind}"/* "${workdir}/"
+            cp "${workdir}/LICENSE" "${workdir}/DEBIAN/copyright"
+            sed -i "s/HOVERSION/${HOVERSION}/g" "${workdir}/Dockerfile" "${workdir}/DEBIAN/control"
+            sed -i "s/starting FEX based/starting FEX (Hangover ${HOVERSION}) based/g" \
+              "${workdir}/Source/Windows/ARM64EC/Module.cpp" \
+              "${workdir}/Source/Windows/WOW64/Module.cpp"
+
+            docker build -t "${image_tag}" "${workdir}"
+            docker run --rm "${image_tag}" cat "/opt/fex/build/Bin/${out_dll}" > "${STAGE_DIR}/lib/wine/aarch64-windows/${out_dll}"
+            docker run --rm "${image_tag}" sh -c "cat /opt/deb/${pkg_deb_glob}" > "${GITHUB_WORKSPACE}/${pkg_deb_glob//\*/${HOVERSION}}"
+          }
+
+          build_fex_pe fexpe aicp-fexpe libwow64fex.dll "hangover-libwow64fex_*_arm64.deb"
+          build_fex_pe fexpeec aicp-fexpeec libarm64ecfex.dll "hangover-libarm64ecfex_*_arm64.deb"
+
+      - name: Build PRoot / Ubuntu 24.04 ARM64 Wine runtime via containerized Hangover build
+        if: inputs.target_mode == 'proot-ubuntu2404'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf build-wine-proot
+          cp -a hangover-src/wine build-wine-proot
+          cp -r hangover-src/.packaging/ubuntu2404/wine/* build-wine-proot/
+          sed -i "s/HOVERSION/${HOVERSION}/g" build-wine-proot/Dockerfile
+
+          cp build-wine-proot/debian/changelog build-wine-proot/debian/changelog.old
+          {
+            echo "hangover-wine (${HOVERSION}~noble) UNRELEASED; urgency=low"
+            echo ""
+            echo "  * AICP automated workflow_dispatch build (${HOVERSION})"
+            echo ""
+            printf " -- AICP CI <ci@aicp.invalid>  %s\n\n" "$(LC_TIME=en_US.UTF-8 date '+%a, %d %b %Y %H:%M:%S %z')"
+            cat build-wine-proot/debian/changelog.old
+          } > build-wine-proot/debian/changelog
+          rm -f build-wine-proot/debian/changelog.old
+
+          docker build -t aicp-wine-proot build-wine-proot
+          docker run --rm aicp-wine-proot cat "/opt/hangover-wine_${HOVERSION}~noble_arm64.deb" > "${GITHUB_WORKSPACE}/hangover-wine_${HOVERSION}_arm64.deb"
+
+          TMP_EXT="${GITHUB_WORKSPACE}/deb-extract"
+          rm -rf "${TMP_EXT}"
+          mkdir -p "${TMP_EXT}"
+          dpkg-deb -x "${GITHUB_WORKSPACE}/hangover-wine_${HOVERSION}_arm64.deb" "${TMP_EXT}"
+          dpkg-deb -x "${GITHUB_WORKSPACE}/hangover-libwow64fex_${HOVERSION}_arm64.deb" "${TMP_EXT}"
+          dpkg-deb -x "${GITHUB_WORKSPACE}/hangover-libarm64ecfex_${HOVERSION}_arm64.deb" "${TMP_EXT}"
+
+          if [[ -d "${TMP_EXT}/usr" ]]; then
+            cp -a "${TMP_EXT}/usr/." "${STAGE_DIR}/"
+          else
+            cp -a "${TMP_EXT}/." "${STAGE_DIR}/"
+          fi
+
+      - name: Build ARM64 Wine & FEX inside containerized Ubuntu/QEMU ARM64 environment
+        if: inputs.target_mode == 'container-qemu-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${STAGE_DIR}"
+          docker run --rm --platform linux/arm64 \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            "${{ inputs.container_image }}" \
+            bash -lc '
+              set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                ca-certificates git curl wget xz-utils cmake ninja-build pkg-config \
+                build-essential clang llvm lld flex bison nasm gettext autoconf automake \
+                libx11-dev libxext-dev libxrender-dev libxrandr-dev libxcursor-dev \
+                libxinerama-dev libxcomposite-dev libxfixes-dev libxi-dev \
+                libfreetype-dev libfontconfig1-dev libgnutls28-dev libgl-dev libvulkan-dev \
+                libsdl2-dev libpulse-dev libdbus-1-dev libudev-dev
+
+              LLVMMINGW_VER="20260826"
+              LLVMMINGW_PKG="llvm-mingw-${LLVMMINGW_VER}-ucrt-ubuntu-22.04-aarch64"
+              curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVMMINGW_VER}/${LLVMMINGW_PKG}.tar.xz" -o /tmp/llvm-mingw.tar.xz
+              tar -xJf /tmp/llvm-mingw.tar.xz -C /opt
+              rm -f /tmp/llvm-mingw.tar.xz
+              export PATH="/opt/${LLVMMINGW_PKG}/bin:${PATH}"
+
+              mkdir -p /work/qemu-build-wine && cd /work/qemu-build-wine
+              /work/hangover-src/wine/configure \
+                --prefix=/usr \
+                --with-mingw=clang \
+                --enable-archs=arm64ec,aarch64,i386 \
+                --enable-tools \
+                --disable-tests
+              make -j"$(nproc)"
+              make DESTDIR=/work/qemu-dest install
+              cp -a /work/qemu-dest/usr/. /work/stage/wine-arm64/
+
+              for pair in "wow64fex:aarch64-w64-mingw32:libwow64fex.dll" "arm64ecfex:arm64ec-w64-mingw32:libarm64ecfex.dll"; do
+                IFS=":" read -r target triple dll <<< "${pair}"
+                bdir="/work/qemu-fex-${target}"
+                cmake -S /work/hangover-src/fex -B "${bdir}" -G Ninja \
+                  -DCMAKE_BUILD_TYPE=Release \
+                  -DENABLE_JEMALLOC_GLIBC_ALLOC=False \
+                  -DENABLE_ASSERTIONS=False \
+                  -DCMAKE_TOOLCHAIN_FILE=/work/hangover-src/fex/Data/CMake/toolchain_mingw.cmake \
+                  -DENABLE_LTO=False \
+                  -DMINGW_TRIPLE="${triple}" \
+                  -DTUNE_CPU=none \
+                  -DBUILD_TESTING=False
+                cmake --build "${bdir}" --target "${target}"
+                mkdir -p /work/stage/wine-arm64/lib/wine/aarch64-windows
+                cp "${bdir}/Bin/${dll}" "/work/stage/wine-arm64/lib/wine/aarch64-windows/${dll}"
+              done
+            '
+
+      - name: Cross-compile Wine for Android Bionic (aarch64-linux-android) with NDK
+        if: inputs.target_mode == 'bionic-ndk'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            flex bison gettext pkg-config autoconf automake libtool nasm clang lld
+
+          # Step 1: Build native Linux host wine tools (__tooldeps__ + nls) needed for cross-compile.
+          mkdir -p "${GITHUB_WORKSPACE}/wine-host-tools"
+          cd "${GITHUB_WORKSPACE}/wine-host-tools"
+          "${GITHUB_WORKSPACE}/hangover-src/wine/configure" --enable-win64 --disable-tests
+          make __tooldeps__ -j"$(nproc)"
+          make -C nls -j"$(nproc)"
+
+          # Step 2: Locate Android NDK and llvm-mingw inside the foundation container image / runner.
+          NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [[ -z "${NDK_HOME}" || ! -d "${NDK_HOME}" ]]; then
+            echo "[ERROR] Android NDK not available on runner for bionic-ndk mode; use proot-ubuntu2404 container mode or supply ANDROID_NDK_HOME" >&2
+            exit 1
+          fi
+
+          LLVMMINGW_VER="20260826"
+          LLVMMINGW_PKG="llvm-mingw-${LLVMMINGW_VER}-ucrt-ubuntu-22.04-x86_64"
+          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVMMINGW_VER}/${LLVMMINGW_PKG}.tar.xz" -o /tmp/llvm-mingw.tar.xz
+          tar -xJf /tmp/llvm-mingw.tar.xz -C "${GITHUB_WORKSPACE}"
+          rm -f /tmp/llvm-mingw.tar.xz
+
+          export PATH="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin:${GITHUB_WORKSPACE}/${LLVMMINGW_PKG}/bin:${PATH}"
+
+          mkdir -p "${GITHUB_WORKSPACE}/wine-bionic-build" "${GITHUB_WORKSPACE}/bionic-dest"
+          cd "${GITHUB_WORKSPACE}/wine-bionic-build"
+          "${GITHUB_WORKSPACE}/hangover-src/wine/configure" \
+            --prefix=/usr \
+            --host=aarch64-linux-android \
+            --with-wine-tools="${GITHUB_WORKSPACE}/wine-host-tools" \
+            --with-mingw=clang \
+            --enable-archs=arm64ec,aarch64,i386 \
+            --disable-tests \
+            --without-x \
+            --without-freetype \
+            --without-gnutls \
+            CC=aarch64-linux-android28-clang \
+            CXX=aarch64-linux-android28-clang++ \
+            CFLAGS="-O2"
+
+          make -j"$(nproc)"
+          make DESTDIR="${GITHUB_WORKSPACE}/bionic-dest" install
+          cp -a "${GITHUB_WORKSPACE}/bionic-dest/usr/." "${STAGE_DIR}/"
+
+      - name: Optionally bundle DXVK DLLs matching configs/deps_manifest.json
+        if: inputs.bundle_dxvk
+        shell: bash
+        run: |
+          set -euo pipefail
+          AICP_REPO_ROOT="${GITHUB_WORKSPACE}/aicp-repo" "${GITHUB_WORKSPACE}/aicp-repo/scripts/fetch_deps.sh" --only dxvk
+          mkdir -p "${STAGE_DIR}/dxvk"
+          cp -a "${GITHUB_WORKSPACE}/aicp-repo/deps/dxvk/." "${STAGE_DIR}/dxvk/"
+
+      - name: Normalize layout, verify ELF/PE binaries, package .tar.gz & SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Ensure FEX PE DLLs are accessible in every wine/aarch64-windows multiarch subdir.
+          for pe_dir in $(find "${STAGE_DIR}/lib" -type d -name "aarch64-windows"); do
+            for dll in libarm64ecfex.dll libwow64fex.dll; do
+              if [[ -f "${STAGE_DIR}/lib/wine/aarch64-windows/${dll}" && ! -f "${pe_dir}/${dll}" ]]; then
+                cp -f "${STAGE_DIR}/lib/wine/aarch64-windows/${dll}" "${pe_dir}/${dll}"
+              fi
+            done
+          done
+
+          WINE_BIN=""
+          for cand in "${STAGE_DIR}/bin/wine" "${STAGE_DIR}/bin/wine64"; do
+            if [[ -x "${cand}" ]]; then
+              WINE_BIN="${cand}"
+              break
+            fi
+          done
+          if [[ -z "${WINE_BIN}" ]]; then
+            echo "[ERROR] Missing compiled ARM64 wine binary in ${STAGE_DIR}/bin/" >&2
+            find "${STAGE_DIR}" -maxdepth 4 >&2
+            exit 1
+          fi
+
+          WINE_FILE_INFO="$(file -b "${WINE_BIN}")"
+          echo "[INFO] Compiled binary: ${WINE_BIN} -> ${WINE_FILE_INFO}"
+          if ! printf '%s' "${WINE_FILE_INFO}" | grep -qiE 'aarch64|arm64'; then
+            echo "[ERROR] Expected ARM64/aarch64 ELF binary, got: ${WINE_FILE_INFO}" >&2
+            exit 1
+          fi
+
+          for dll in libarm64ecfex.dll libwow64fex.dll; do
+            FOUND_DLL="$(find "${STAGE_DIR}" -type f -name "${dll}" | head -n 1 || true)"
+            if [[ -z "${FOUND_DLL}" ]]; then
+              echo "[ERROR] Missing FEX PE module ${dll} in ${STAGE_DIR}" >&2
+              exit 1
+            fi
+            DLL_INFO="$(file -b "${FOUND_DLL}")"
+            echo "[INFO] Verified DLL: ${FOUND_DLL} -> ${DLL_INFO}"
+            if ! printf '%s' "${DLL_INFO}" | grep -qiE 'PE32\+|MS Windows'; then
+              echo "[ERROR] Expected Windows PE DLL for ${dll}, got: ${DLL_INFO}" >&2
+              exit 1
+            fi
+          done
+
+          python3 - <<'PYEOF' "${STAGE_DIR}/BUILD_METADATA.json" "${{ inputs.hangover_ref }}" "${{ inputs.hangover_repo }}" "${HOVERSION}" "${{ inputs.target_mode }}" "${{ inputs.runner_type }}" "${{ runner.arch }}" "${WINE_FILE_INFO}" "${{ github.sha }}"
+          import datetime, json, sys
+          out_path, ref, repo, ver, mode, rtype, rarch, winfo, sha = sys.argv[1:10]
+          payload = {
+              "hangoverRef": ref,
+              "hangoverRepo": repo,
+              "version": ver,
+              "targetMode": mode,
+              "runnerType": rtype,
+              "runnerArch": rarch,
+              "wineBinaryInfo": winfo,
+              "gitSha": sha,
+              "builtAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2)
+              f.write("\n")
+          PYEOF
+
+          OUT_TAR="${DIST_DIR}/${ARCHIVE_NAME}"
+          tar -C "${STAGE_DIR}" -czf "${OUT_TAR}" .
+          (cd "${DIST_DIR}" && sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256")
+          cat "${OUT_TAR}.sha256"
+          ls -lh "${OUT_TAR}"
+
+      - name: Upload build artifacts to GitHub Actions workflow run
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE_NAME }}
+          path: |
+            dist/${{ env.ARCHIVE_NAME }}
+            dist/${{ env.ARCHIVE_NAME }}.sha256
+          retention-days: 30
+
+      - name: Publish GitHub Release with .tar.gz and .sha256 assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: "ARM64 Wine + FEX Runtime (${{ inputs.hangover_ref }} / ${{ inputs.target_mode }})"
+          body: |
+            Automated manual-dispatch (`workflow_dispatch`) build of **ARM64 Wine + FEX** (`${{ inputs.hangover_ref }}`, mode `${{ inputs.target_mode }}`).
+
+            ### Deployment in AICP
+            1. Update `sha256` in `configs/deps_manifest.json` using `${{ env.ARCHIVE_NAME }}.sha256` (or let `scripts/fetch_deps.sh` verify the attached `.sha256` sidecar automatically).
+            2. Run `./scripts/fetch_deps.sh --only wine` to populate `deps/wine/`.
+          files: |
+            dist/${{ env.ARCHIVE_NAME }}
+            dist/${{ env.ARCHIVE_NAME }}.sha256
+          fail_on_unmatched_files: true
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
