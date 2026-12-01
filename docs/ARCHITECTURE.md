@@ -1,0 +1,72 @@
+# AICP (Go) 架构设计规范 (`ARCHITECTURE`)
+
+## 1. 技术基线与交付定位
+
+- **Go 工具链基线**：`go 1.22`+（模块路径 `github.com/hazure/aicp`），强制纯 Go 无 CGO 编译（`CGO_ENABLED=0`）。
+- **依赖政策**：R1 阶段仅使用 Go 标准库；后续阶段如需引入第三方库，须先列明清单并获得显式授权。
+- **二进制交付边界**：AICP 以独立可执行二进制（Termux ARM64 原生 `aicp` 与 FEX + Wine 下的 Windows `amd64` `aicp.exe`）交付给 AICLauncher（AICL）调用。AICL 不直接 `import` Go 包，仓库禁止提供对外导出的 `pkg/` 目录，唯一外部契约为 CLI `--json` 协议与 `internal/contract` 定义的 JSON Schema。
+
+---
+
+## 2. 分层目录结构
+
+| 目录 | 职责与边界 |
+| --- | --- |
+| `cmd/aicp/` | CLI 主入口与子命令路由（`version`、`modules`、`validate-manifest`），仅负责参数解析、流分离与装配 |
+| `internal/contract/` | 对外稳定的 JSON 响应信封与 `PatchManifest` 结构体定义，封装 `Emitter` 强制分离 `stdout`/`stderr` |
+| `internal/registry/` | 线程安全动态能力注册表（`Register`/`Unregister`/`SetEnabled`/`Resolve`），支持模块动态参入、退出与优雅降级 |
+| `internal/config/` | 软编码配置加载器（默认值 -> 可选 JSON 配置 -> 环境变量覆盖），支持 `AICP_*` 与兼容 `AIC_GAME_DIR` |
+| `internal/manifest/` | AICP 独立补丁清单解析与 schema 校验（含路径穿越防御、SHA-256 校验与回滚元数据检查） |
+| `internal/storage/` | 跨平台路径解析抽象 `PathResolver`（兼容 POSIX、Windows 驱动器与 UNC 路径，支持 `Games/<Version>-AliceInCradle`、`Z:\` 映射与大小写容错） |
+| `internal/compat/` | 游戏版本兼容规则匹配（精确、`*` 通配与比较符）与流式 SHA-256 校验器 |
+| `internal/patcher/` | 补丁流水线接口 `Pipeline`（`Verify`/`Apply`/`Rollback`）与阶段扩展钩子 `StageHook`（为 R2/R3/R4 预留） |
+| `internal/version/` | 构建期 `-ldflags` 注入的版本与目标平台元数据 |
+| `docs/migration/` | 原 Python 项目全量盘点与 `[WINE-PATH-RISK]` 迁移基线报告 |
+| `testdata/golden/` | 原 Python 行为黄金夹具样本目录 |
+
+---
+
+## 3. 与 AICL 的 CLI JSON 通信契约
+
+### 3.1 `stdout` / `stderr` 严格流分离
+
+在 `--json` 模式下：
+- **`os.Stdout`**：仅输出一条合法的单行 JSON `ResponseEnvelope`（`schemaVersion`、`command`、`success`、`data`、`error`、`timestamp`），严禁混入任何调试打印或进度文本，确保 AICL（Kotlin / Gson）可直接零错误反序列化。
+- **`os.Stderr`**：所有 `[INFO]`、`[WARN]`、`[ERROR]` 与诊断日志统一输出至 `stderr`。
+- **错误响应**：业务或校验失败时，同时返回非零退出码并在 `stdout` 输出包含 `error.code` 与 `error.message` 的合法 JSON 信封。
+
+### 3.2 与 AICL `catalog.json` v2 及目录路由衔接
+
+- **Catalog 通道**：AICP 清单对应 AICL `catalog.json` v2 中的 `category: "AICP"`，共享 `id`、`version`、`sha256`、`compatibleGameVersions` 核心语义，并补充补丁动作声明（`actions`）与回滚元数据（`rollback`）。
+- **安装目录约定**：对接 AICL `StoragePathProvider` 下的 `Games/<Version>-AliceInCradle`（游戏启动目标 `stub.exe`）及 `Mods/aicp/<id>`，由 `internal/storage.PathResolver` 软编码解析，零硬编码路径。
+
+---
+
+## 4. FEX + Wine 跨平台路径与 Windows 交叉编译规范
+
+### 4.1 跨平台路径规则
+
+- 严禁在代码中硬编码 `/data/data/...`、`/home/...`、`C:\...` 或 `Z:\...`。
+- `internal/storage` 显式区分 POSIX 路径、Windows 盘符路径与 UNC 路径，禁止通过字符串拼 `"/"` 构造路径；对来自清单的相对路径强制执行穿越检查（拦截 `..`、NUL 字节与盘符注入）。
+- 针对 Wine 映射底层 Linux 大小写敏感文件系统造成的路径偏差，`ResolveExistingRelative` 在精确命中失败后按分段进行受控大小写不敏感回退探测。
+
+### 4.2 Windows（FEX + Wine）交叉编译标准命令
+
+通过 `-ldflags="-s -w"` 剥离符号表与 DWARF 调试信息，减小 `.exe` 体积并缩短 FEX + Wine 冷启动加载耗时：
+
+```bash
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o aicp.exe ./cmd/aicp
+```
+
+本地交叉编译及标准验证可通过仓库根目录 `Makefile` 一键执行（`make check`、`make build-windows`）。
+
+---
+
+## 5. R1 → R2 → R3 → R4 演进边界
+
+| 阶段 | 核心边界 |
+| --- | --- |
+| **R1（当前）** | 建基与规范对齐：规则重构、Go 分层骨架、动态注册表、`--json` CLI 最小入口、Python 全量盘点与黄金夹具建档（**不移植业务代码、不修改原 Python 文件**） |
+| **R2** | 等价移植：`patch_unsafeAssem.py`、`unmosaic.py`、`update_sha.py`、`launcher/*` 逐模块等价移植至 Go 并通过 `testdata/golden/` 回归对比 |
+| **R3** | 架构深化：消除历史耦合，完善热插拔应用/原子回滚、校验联动与 AICL 深度集成 |
+| **R4** | v8 专项优化：依托 `internal/patcher.StageHook` 与 `internal/registry` 扩展点实施性能与管线专项优化 |

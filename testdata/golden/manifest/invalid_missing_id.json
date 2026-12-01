@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 2,
+  "id": "",
+  "name": "Broken Manifest Fixture",
+  "version": "0.1.0a",
+  "category": "AICP",
+  "compatibleGameVersions": [],
+  "sha256": "not-a-valid-sha256",
+  "actions": [],
+  "rollback": {
+    "strategy": ""
+  }
+}

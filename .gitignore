@@ -5,3 +5,22 @@ __pycache__/
 *.log
 *.dll
 *.exe
+
+# Go build & test artifacts
+/aicp
+/aicp.exe
+/dist/
+/out/
+*.test
+*.out
+coverage.out
+
+# Local caches & editor temp files
+.DS_Store
+*.swp
+*~
+.cache/
+
+# Local AGENTS symlink mappings to shared storage
+AGENTS/
+.agents/
