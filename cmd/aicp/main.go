@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -45,8 +46,14 @@ func Run(
 		return runModules(ctx, emitter, subArgs, lookupEnv)
 	case "validate-manifest":
 		return runValidateManifest(emitter, subArgs)
+	case "verify":
+		return runPipelineCommand(ctx, emitter, "verify", subArgs, lookupEnv)
+	case "apply":
+		return runPipelineCommand(ctx, emitter, "apply", subArgs, lookupEnv)
+	case "rollback":
+		return runPipelineCommand(ctx, emitter, "rollback", subArgs, lookupEnv)
 	default:
-		if err := emitter.EmitFailure(subcmd, "UNKNOWN_COMMAND", fmt.Sprintf("unknown subcommand %q", subcmd), "supported: version, modules, validate-manifest", nil); err != nil {
+		if err := emitter.EmitFailure(subcmd, "UNKNOWN_COMMAND", fmt.Sprintf("unknown subcommand %q", subcmd), "supported: version, modules, validate-manifest, verify, apply, rollback", nil); err != nil {
 			return 2
 		}
 		return 2
@@ -54,7 +61,7 @@ func Run(
 }
 
 func runHelp(emitter *contract.Emitter, noCommand bool) int {
-	usage := "Usage: aicp <version|modules|validate-manifest> [--json] [options]"
+	usage := "Usage: aicp <version|modules|validate-manifest|verify|apply|rollback> [--json] [options]"
 	if noCommand {
 		if err := emitter.EmitFailure("aicp", "MISSING_COMMAND", "subcommand is required", usage, nil); err != nil {
 			return 2
@@ -63,7 +70,7 @@ func runHelp(emitter *contract.Emitter, noCommand bool) int {
 	}
 	if err := emitter.EmitSuccess("help", map[string]any{
 		"usage":       usage,
-		"subcommands": []string{"version", "modules", "validate-manifest"},
+		"subcommands": []string{"version", "modules", "validate-manifest", "verify", "apply", "rollback"},
 	}, usage); err != nil {
 		return 1
 	}
@@ -112,23 +119,11 @@ func runModules(
 	}
 	emitter.JSONMode = emitter.JSONMode || *jsonFlag
 
-	cfg, warnings, err := config.Load(ctx, config.LoadOptions{
-		ConfigPath: *cfgPath,
-		LookupEnv:  lookupEnv,
-	})
-	if err != nil {
-		return emitFlagOrRuntimeError(emitter, "modules", "CONFIG_LOAD_FAILED", err)
+	cfg, reg, code := loadConfigAndRegistry(ctx, emitter, "modules", *cfgPath, lookupEnv)
+	if code != 0 {
+		return code
 	}
-	for _, w := range warnings {
-		if logErr := emitter.Logf("[WARN] %s", w); logErr != nil {
-			return 1
-		}
-	}
-
-	reg, err := bootstrapRegistry(ctx, cfg)
-	if err != nil {
-		return emitFlagOrRuntimeError(emitter, "modules", "REGISTRY_INIT_FAILED", err)
-	}
+	_ = cfg
 
 	statuses := reg.Statuses(ctx, strings.TrimSpace(*capType))
 	descriptors := make([]contract.ModuleDescriptor, 0, len(statuses))
@@ -203,20 +198,314 @@ func runValidateManifest(emitter *contract.Emitter, args []string) int {
 	return 0
 }
 
+func runPipelineCommand(
+	ctx context.Context,
+	emitter *contract.Emitter,
+	cmd string,
+	args []string,
+	lookupEnv func(string) (string, bool),
+) int {
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	fs.SetOutput(emitter.Stderr)
+	jsonFlag := fs.Bool("json", false, "output JSON")
+	cfgPath := fs.String("config", "", "path to JSON config file")
+	manifestFlag := fs.String("manifest", "", "path to patch manifest JSON")
+	gameDirFlag := fs.String("game-dir", "", "target AliceInCradle directory or assembly path")
+	gameVerFlag := fs.String("game-version", "", "target game version (used for compat check and GamesRoot resolution)")
+	pkgFlag := fs.String("package", "", "optional patch archive path for SHA-256 verification")
+	patchIDFlag := fs.String("id", "", "patch ID override (used by rollback when manifest is omitted)")
+	dryRunFlag := fs.Bool("dry-run", false, "simulate execution without modifying files")
+	forceSkipSHA := fs.Bool("force-skip-sha", false, "skip binary patching and recalculate SHA-256 manifest")
+	noSHA := fs.Bool("no-sha", false, "disable StreamingAssets/_sha.txt synchronization")
+	requireStub := fs.Bool("require-stub", false, "require stub executable to exist in game directory")
+	unmosaicMode := fs.String("mode", "", "override unmosaic stub mode (auto|false|void)")
+	typeFilter := fs.String("type-filter", "", "optional declaring type filter for unmosaic")
+
+	positional, err := parseFlexibleFlags(fs, args)
+	if err != nil {
+		return emitFlagError(emitter, cmd, err)
+	}
+	emitter.JSONMode = emitter.JSONMode || *jsonFlag
+
+	manifestPath := strings.TrimSpace(*manifestFlag)
+	if manifestPath == "" && len(positional) > 0 {
+		manifestPath = strings.TrimSpace(positional[0])
+		positional = positional[1:]
+	}
+	if len(positional) > 0 {
+		if emitErr := emitter.EmitFailure(cmd, "INVALID_ARGS", "unexpected extra positional arguments", strings.Join(positional, " "), nil); emitErr != nil {
+			return 2
+		}
+		return 2
+	}
+
+	if cmd != "rollback" && manifestPath == "" {
+		if emitErr := emitter.EmitFailure(cmd, "INVALID_ARGS", "manifest path is required", fmt.Sprintf("usage: aicp %s --manifest <path> --game-dir <dir> [--json]", cmd), nil); emitErr != nil {
+			return 2
+		}
+		return 2
+	}
+
+	cfg, reg, code := loadConfigAndRegistry(ctx, emitter, cmd, *cfgPath, lookupEnv)
+	if code != 0 {
+		return code
+	}
+
+	resolvedCap, err := reg.Resolve(ctx, patcher.CapabilityTypePatcher)
+	if err != nil {
+		return emitFlagOrRuntimeError(emitter, cmd, "PATCHER_UNAVAILABLE", err)
+	}
+	if resolvedCap == nil {
+		return emitFlagOrRuntimeError(emitter, cmd, "PATCHER_UNAVAILABLE", fmt.Errorf("no enabled patcher module available"))
+	}
+	patchMod, ok := resolvedCap.(*patcher.Module)
+	if !ok {
+		return emitFlagOrRuntimeError(emitter, cmd, "PATCHER_UNAVAILABLE", fmt.Errorf("resolved capability %q is not a patcher module", resolvedCap.ID()))
+	}
+
+	var parsedManifest contract.PatchManifest
+	if manifestPath != "" {
+		if logErr := emitter.Logf("[INFO] loading manifest %s", manifestPath); logErr != nil {
+			return 1
+		}
+		valRes, valErr := manifest.ParseAndValidateFile(manifestPath, manifest.DefaultValidationOptions())
+		if valErr != nil {
+			if emitErr := emitter.EmitFailure(cmd, "MANIFEST_READ_ERROR", "failed to load manifest", valErr.Error(), valRes); emitErr != nil {
+				return 1
+			}
+			return 1
+		}
+		if !valRes.Valid || valRes.Manifest == nil {
+			if emitErr := emitter.EmitFailure(cmd, "MANIFEST_VALIDATION_FAILED", "manifest validation failed", strings.Join(valRes.Errors, "; "), valRes); emitErr != nil {
+				return 1
+			}
+			return 1
+		}
+		parsedManifest = *valRes.Manifest
+	}
+
+	targetGameDir, err := resolveTargetGameDir(cfg, *gameDirFlag, *gameVerFlag)
+	if err != nil {
+		if emitErr := emitter.EmitFailure(cmd, "GAME_DIR_REQUIRED", "target game directory could not be resolved", err.Error(), nil); emitErr != nil {
+			return 1
+		}
+		return 1
+	}
+
+	if logErr := emitter.Logf("[INFO] executing %s using module %s on %s", cmd, patchMod.ID(), targetGameDir); logErr != nil {
+		return 1
+	}
+
+	req := patcher.Request{
+		GameDir:  targetGameDir,
+		Manifest: parsedManifest,
+		DryRun:   *dryRunFlag || cmd == "verify",
+		Options: map[string]string{
+			"gameVersion":  strings.TrimSpace(*gameVerFlag),
+			"packagePath":  strings.TrimSpace(*pkgFlag),
+			"patchId":      strings.TrimSpace(*patchIDFlag),
+			"forceSkipSha": fmt.Sprintf("%t", *forceSkipSHA),
+			"noSha":        fmt.Sprintf("%t", *noSHA),
+			"requireStub":  fmt.Sprintf("%t", *requireStub),
+			"unmosaicMode": strings.TrimSpace(*unmosaicMode),
+			"typeFilter":   strings.TrimSpace(*typeFilter),
+		},
+	}
+
+	var pRes patcher.Result
+	switch cmd {
+	case "verify":
+		pRes, err = patchMod.Pipeline().Verify(ctx, req)
+	case "apply":
+		pRes, err = patchMod.Pipeline().Apply(ctx, req)
+	case "rollback":
+		pRes, err = patchMod.Pipeline().Rollback(ctx, req)
+	}
+
+	payload := buildContractResult(cmd, pRes, err)
+	if err != nil {
+		errCode, exitCode := classifyPipelineError(err)
+		if emitErr := emitter.EmitFailure(cmd, errCode, fmt.Sprintf("%s failed", cmd), err.Error(), payload); emitErr != nil {
+			return exitCode
+		}
+		return exitCode
+	}
+
+	human := formatPipelineHuman(cmd, pRes)
+	if emitErr := emitter.EmitSuccess(cmd, payload, human); emitErr != nil {
+		return 1
+	}
+	return 0
+}
+
+func loadConfigAndRegistry(
+	ctx context.Context,
+	emitter *contract.Emitter,
+	cmd string,
+	cfgPath string,
+	lookupEnv func(string) (string, bool),
+) (config.Config, *registry.Registry, int) {
+	cfg, warnings, err := config.Load(ctx, config.LoadOptions{
+		ConfigPath: cfgPath,
+		LookupEnv:  lookupEnv,
+	})
+	if err != nil {
+		return config.Config{}, nil, emitFlagOrRuntimeError(emitter, cmd, "CONFIG_LOAD_FAILED", err)
+	}
+	for _, w := range warnings {
+		if logErr := emitter.Logf("[WARN] %s", w); logErr != nil {
+			return config.Config{}, nil, 1
+		}
+	}
+	reg, err := bootstrapRegistry(ctx, cfg)
+	if err != nil {
+		return config.Config{}, nil, emitFlagOrRuntimeError(emitter, cmd, "REGISTRY_INIT_FAILED", err)
+	}
+	return cfg, reg, 0
+}
+
+func resolveTargetGameDir(cfg config.Config, gameDirFlag, gameVersion string) (string, error) {
+	if trimmed := strings.TrimSpace(gameDirFlag); trimmed != "" {
+		return trimmed, nil
+	}
+	if trimmed := strings.TrimSpace(cfg.GameDir); trimmed != "" {
+		return trimmed, nil
+	}
+	if gv := strings.TrimSpace(gameVersion); gv != "" && strings.TrimSpace(cfg.GamesRoot) != "" {
+		return cfg.PathResolver().GameDir(gv)
+	}
+	return "", fmt.Errorf("specify --game-dir, AICP_GAME_DIR / AIC_GAME_DIR, or gamesRoot with --game-version")
+}
+
+func buildContractResult(cmd string, res patcher.Result, runErr error) any {
+	var errDetail *contract.ErrorDetail
+	if runErr != nil {
+		errCode, _ := classifyPipelineError(runErr)
+		errDetail = &contract.ErrorDetail{
+			Code:    errCode,
+			Message: runErr.Error(),
+		}
+	}
+
+	files := res.Files
+	if files == nil {
+		files = []contract.FileChangeDetail{}
+	}
+	steps := make([]contract.StepDetail, 0, len(res.Steps))
+	for _, st := range res.Steps {
+		steps = append(steps, contract.StepDetail{
+			ActionID: st.ActionID,
+			Target:   st.Target,
+			Status:   st.Status,
+			Detail:   st.Detail,
+		})
+	}
+
+	switch cmd {
+	case "verify":
+		return contract.VerifyResult{
+			OK:            res.Success,
+			Command:       cmd,
+			GameDir:       res.GameDir,
+			PatchID:       res.PatchID,
+			PatchVersion:  res.PatchVersion,
+			DryRun:        res.DryRun,
+			VerifiedCount: res.VerifiedCount,
+			Files:         files,
+			Steps:         steps,
+			SHASummary:    res.SHASummary,
+			DurationMs:    res.DurationMs,
+			Error:         errDetail,
+		}
+	case "apply":
+		return contract.ApplyResult{
+			OK:             res.Success,
+			Command:        cmd,
+			GameDir:        res.GameDir,
+			PatchID:        res.PatchID,
+			PatchVersion:   res.PatchVersion,
+			DryRun:         res.DryRun,
+			ChangedCount:   res.ChangedCount,
+			Files:          files,
+			Steps:          steps,
+			SHASummary:     res.SHASummary,
+			BackupDir:      res.BackupDir,
+			AutoRolledBack: res.AutoRolledBack,
+			DurationMs:     res.DurationMs,
+			Error:          errDetail,
+		}
+	default:
+		return contract.RollbackResult{
+			OK:            res.Success,
+			Command:       cmd,
+			GameDir:       res.GameDir,
+			PatchID:       res.PatchID,
+			PatchVersion:  res.PatchVersion,
+			DryRun:        res.DryRun,
+			RestoredCount: res.RestoredCount,
+			Files:         files,
+			Steps:         steps,
+			SHASummary:    res.SHASummary,
+			DurationMs:    res.DurationMs,
+			Error:         errDetail,
+		}
+	}
+}
+
+func classifyPipelineError(err error) (code string, exitCode int) {
+	switch {
+	case errors.Is(err, patcher.ErrSecurityVerification):
+		return "SECURITY_VERIFICATION_FAILED", 2
+	case errors.Is(err, patcher.ErrIncompatibleVersion):
+		return "INCOMPATIBLE_VERSION", 2
+	case errors.Is(err, patcher.ErrPatchConflict):
+		return "PATCH_CONFLICT", 2
+	case errors.Is(err, patcher.ErrBackupNotFound):
+		return "BACKUP_NOT_FOUND", 1
+	case errors.Is(err, patcher.ErrCompatMismatch):
+		return "COMPAT_MISMATCH", 1
+	case errors.Is(err, patcher.ErrMissingGameAsset):
+		return "MISSING_GAME_ASSET", 1
+	default:
+		return "PIPELINE_FAILED", 1
+	}
+}
+
+func formatPipelineHuman(cmd string, res patcher.Result) string {
+	switch cmd {
+	case "verify":
+		return fmt.Sprintf("VERIFY OK: patch=%s dir=%s verified=%d duration=%dms", res.PatchID, res.GameDir, res.VerifiedCount, res.DurationMs)
+	case "apply":
+		return fmt.Sprintf("APPLY OK: patch=%s dir=%s changed=%d dryRun=%t duration=%dms", res.PatchID, res.GameDir, res.ChangedCount, res.DryRun, res.DurationMs)
+	default:
+		return fmt.Sprintf("ROLLBACK OK: patch=%s dir=%s restored=%d dryRun=%t duration=%dms", res.PatchID, res.GameDir, res.RestoredCount, res.DryRun, res.DurationMs)
+	}
+}
+
 func bootstrapRegistry(ctx context.Context, cfg config.Config) (*registry.Registry, error) {
 	reg, err := registry.NewRegistry(registry.NewMemoryDisabledStore(cfg.DisabledModules...))
 	if err != nil {
 		return nil, err
 	}
 
+	resolver := cfg.PathResolver()
+	corePipe := patcher.NewCorePipeline(patcher.CorePipelineOptions{
+		PatcherID: patcher.DefaultPatcherID,
+		Resolver:  resolver,
+		Verifier:  compat.SHA256Verifier{},
+		StubName:  cfg.StubName,
+	})
 	patchMod, err := patcher.NewModule(
-		"patcher.stub",
-		"R1 Stub Patcher",
-		"Placeholder patch pipeline contract for R2 migration",
-		10,
-		patcher.StubPipeline{PatcherID: "patcher.stub"},
+		patcher.DefaultPatcherID,
+		"AICP Core Patch Pipeline",
+		"PE32/PE32+ & ECMA-335 IL patcher with atomic backup, rollback, and SHA-256 sync",
+		100,
+		corePipe,
 		nil,
-		map[string]string{"stage": "R1"},
+		map[string]string{
+			"phase":        "R2",
+			"capabilities": "il_binary_patch,il_method_stub,sha_sync",
+		},
 	)
 	if err != nil {
 		return nil, err
@@ -240,7 +529,6 @@ func bootstrapRegistry(ctx context.Context, cfg config.Config) (*registry.Regist
 		return nil, err
 	}
 
-	resolver := cfg.PathResolver()
 	storageMod, err := registry.NewFuncModule(registry.FuncModuleSpec{
 		ID:             "storage.path_resolver",
 		Name:           "Cross-Platform PathResolver",

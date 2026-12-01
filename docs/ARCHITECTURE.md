@@ -12,14 +12,14 @@
 
 | 目录 | 职责与边界 |
 | --- | --- |
-| `cmd/aicp/` | CLI 主入口与子命令路由（`version`、`modules`、`validate-manifest`），仅负责参数解析、流分离与装配 |
-| `internal/contract/` | 对外稳定的 JSON 响应信封与 `PatchManifest` 结构体定义，封装 `Emitter` 强制分离 `stdout`/`stderr` |
+| `cmd/aicp/` | CLI 主入口与子命令路由（`version`、`modules`、`validate-manifest`、`verify`、`apply`、`rollback`），仅负责参数解析、流分离与装配 |
+| `internal/contract/` | 对外稳定的 JSON 响应信封、`VerifyResult`/`ApplyResult`/`RollbackResult` 与 `PatchManifest` 结构体定义，封装 `Emitter` 强制分离 `stdout`/`stderr` |
 | `internal/registry/` | 线程安全动态能力注册表（`Register`/`Unregister`/`SetEnabled`/`Resolve`），支持模块动态参入、退出与优雅降级 |
 | `internal/config/` | 软编码配置加载器（默认值 -> 可选 JSON 配置 -> 环境变量覆盖），支持 `AICP_*` 与兼容 `AIC_GAME_DIR` |
 | `internal/manifest/` | AICP 独立补丁清单解析与 schema 校验（含路径穿越防御、SHA-256 校验与回滚元数据检查） |
-| `internal/storage/` | 跨平台路径解析抽象 `PathResolver`（兼容 POSIX、Windows 驱动器与 UNC 路径，支持 `Games/<Version>-AliceInCradle`、`Z:\` 映射与大小写容错） |
-| `internal/compat/` | 游戏版本兼容规则匹配（精确、`*` 通配与比较符）与流式 SHA-256 校验器 |
-| `internal/patcher/` | 补丁流水线接口 `Pipeline`（`Verify`/`Apply`/`Rollback`）与阶段扩展钩子 `StageHook`（为 R2/R3/R4 预留） |
+| `internal/storage/` | 跨平台路径解析抽象 `PathResolver` 与流式原子写盘（兼容 POSIX、Windows 驱动器与 UNC 路径，支持 `Games/<Version>-AliceInCradle`、`Z:\` 映射与大小写容错） |
+| `internal/compat/` | 游戏版本兼容规则匹配（精确、`*` 通配与比较符）、流式 SHA-256 校验器与 `_sha.txt` 双向格式同步 |
+| `internal/patcher/` | 补丁流水线接口 `Pipeline` 与生产核心 `CorePipeline`（PE32/PE32+ CLI 解析、`patch_unsafeAssem`/`unmosaic`/`sha_sync`、原子备份/回滚与 `StageHook` 扩展点） |
 | `internal/version/` | 构建期 `-ldflags` 注入的版本与目标平台元数据 |
 | `docs/migration/` | 原 Python 项目全量盘点与 `[WINE-PATH-RISK]` 迁移基线报告 |
 | `testdata/golden/` | 原 Python 行为黄金夹具样本目录 |
@@ -66,7 +66,7 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o aicp.exe ./
 
 | 阶段 | 核心边界 |
 | --- | --- |
-| **R1（当前）** | 建基与规范对齐：规则重构、Go 分层骨架、动态注册表、`--json` CLI 最小入口、Python 全量盘点与黄金夹具建档（**不移植业务代码、不修改原 Python 文件**） |
-| **R2** | 等价移植：`patch_unsafeAssem.py`、`unmosaic.py`、`update_sha.py`、`launcher/*` 逐模块等价移植至 Go 并通过 `testdata/golden/` 回归对比 |
+| **R1** | 建基与规范对齐：规则重构、Go 分层骨架、动态注册表、`--json` CLI 最小入口、Python 全量盘点与黄金夹具建档（**不移植业务代码、不修改原 Python 文件**） |
+| **R2（当前）** | 等价移植：`patch_unsafeAssem.py`、`unmosaic.py`、`update_sha.py` 逐模块等价移植至 Go（`CorePipeline` + `verify`/`apply`/`rollback` CLI），消解全部 `[WINE-PATH-RISK]` 并通过 `testdata/golden/` 回归对比 |
 | **R3** | 架构深化：消除历史耦合，完善热插拔应用/原子回滚、校验联动与 AICL 深度集成 |
 | **R4** | v8 专项优化：依托 `internal/patcher.StageHook` 与 `internal/registry` 扩展点实施性能与管线专项优化 |

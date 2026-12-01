@@ -103,6 +103,84 @@ type ManifestValidationPayload struct {
 	Warnings []string       `json:"warnings"`
 }
 
+// FileChangeDetail describes one target file inspected, modified, or restored.
+type FileChangeDetail struct {
+	ActionID       string `json:"actionId,omitempty"`
+	Path           string `json:"path"`
+	Status         string `json:"status"`
+	OriginalSHA256 string `json:"originalSha256,omitempty"`
+	NewSHA256      string `json:"newSha256,omitempty"`
+	BackupPath     string `json:"backupPath,omitempty"`
+	Detail         string `json:"detail,omitempty"`
+}
+
+// SHASummary captures StreamingAssets/_sha.txt verification or synchronization results.
+type SHASummary struct {
+	ManifestPath   string   `json:"manifestPath,omitempty"`
+	Synced         bool     `json:"synced"`
+	TotalEntries   int      `json:"totalEntries"`
+	UpdatedEntries []string `json:"updatedEntries"`
+	SkippedMissing []string `json:"skippedMissing"`
+}
+
+// StepDetail records one action outcome in a pipeline execution payload.
+type StepDetail struct {
+	ActionID string `json:"actionId"`
+	Target   string `json:"target"`
+	Status   string `json:"status"`
+	Detail   string `json:"detail,omitempty"`
+}
+
+// VerifyResult is the stable JSON payload returned by `aicp verify`.
+type VerifyResult struct {
+	OK            bool               `json:"ok"`
+	Command       string             `json:"command"`
+	GameDir       string             `json:"gameDir"`
+	PatchID       string             `json:"patchId"`
+	PatchVersion  string             `json:"patchVersion"`
+	DryRun        bool               `json:"dryRun"`
+	VerifiedCount int                `json:"verifiedCount"`
+	Files         []FileChangeDetail `json:"files"`
+	Steps         []StepDetail       `json:"steps"`
+	SHASummary    *SHASummary        `json:"shaSummary,omitempty"`
+	DurationMs    int64              `json:"durationMs"`
+	Error         *ErrorDetail       `json:"error,omitempty"`
+}
+
+// ApplyResult is the stable JSON payload returned by `aicp apply`.
+type ApplyResult struct {
+	OK             bool               `json:"ok"`
+	Command        string             `json:"command"`
+	GameDir        string             `json:"gameDir"`
+	PatchID        string             `json:"patchId"`
+	PatchVersion   string             `json:"patchVersion"`
+	DryRun         bool               `json:"dryRun"`
+	ChangedCount   int                `json:"changedCount"`
+	Files          []FileChangeDetail `json:"files"`
+	Steps          []StepDetail       `json:"steps"`
+	SHASummary     *SHASummary        `json:"shaSummary,omitempty"`
+	BackupDir      string             `json:"backupDir,omitempty"`
+	AutoRolledBack bool               `json:"autoRolledBack,omitempty"`
+	DurationMs     int64              `json:"durationMs"`
+	Error          *ErrorDetail       `json:"error,omitempty"`
+}
+
+// RollbackResult is the stable JSON payload returned by `aicp rollback`.
+type RollbackResult struct {
+	OK            bool               `json:"ok"`
+	Command       string             `json:"command"`
+	GameDir       string             `json:"gameDir"`
+	PatchID       string             `json:"patchId"`
+	PatchVersion  string             `json:"patchVersion"`
+	DryRun        bool               `json:"dryRun"`
+	RestoredCount int                `json:"restoredCount"`
+	Files         []FileChangeDetail `json:"files"`
+	Steps         []StepDetail       `json:"steps"`
+	SHASummary    *SHASummary        `json:"shaSummary,omitempty"`
+	DurationMs    int64              `json:"durationMs"`
+	Error         *ErrorDetail       `json:"error,omitempty"`
+}
+
 // Emitter enforces strict separation between structured stdout data and stderr logs.
 type Emitter struct {
 	Stdout   io.Writer

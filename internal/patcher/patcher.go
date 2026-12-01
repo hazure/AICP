@@ -1,5 +1,5 @@
-// Package patcher defines the extensible patch pipeline interfaces, rollback hooks,
-// and R4 optimization extension points without implementing R2 business logic yet.
+// Package patcher implements the extensible patch pipeline (Verify, Apply, Rollback),
+// PE32/PE32+ & ECMA-335 IL patchers, SHA-256 synchronization, and R3/R4 stage hooks.
 package patcher
 
 import (
@@ -12,6 +12,9 @@ import (
 
 // CapabilityTypePatcher is the default capability type used by patcher modules in Registry.
 const CapabilityTypePatcher = "patcher"
+
+// DefaultPatcherID identifies the production AICP core patch pipeline in Registry.
+const DefaultPatcherID = "patcher.aicp"
 
 // Stage identifies lifecycle stages in the patch execution pipeline.
 type Stage string
@@ -40,10 +43,22 @@ type StepResult struct {
 
 // Result summarizes an Apply, Verify, or Rollback pipeline invocation.
 type Result struct {
-	PatcherID string       `json:"patcherId"`
-	Stage     Stage        `json:"stage"`
-	Success   bool         `json:"success"`
-	Steps     []StepResult `json:"steps"`
+	PatcherID      string                      `json:"patcherId"`
+	Stage          Stage                       `json:"stage"`
+	Success        bool                        `json:"success"`
+	GameDir        string                      `json:"gameDir"`
+	PatchID        string                      `json:"patchId"`
+	PatchVersion   string                      `json:"patchVersion"`
+	DryRun         bool                        `json:"dryRun"`
+	VerifiedCount  int                         `json:"verifiedCount,omitempty"`
+	ChangedCount   int                         `json:"changedCount,omitempty"`
+	RestoredCount  int                         `json:"restoredCount,omitempty"`
+	Files          []contract.FileChangeDetail `json:"files"`
+	Steps          []StepResult                `json:"steps"`
+	SHASummary     *contract.SHASummary        `json:"shaSummary,omitempty"`
+	BackupDir      string                      `json:"backupDir,omitempty"`
+	AutoRolledBack bool                        `json:"autoRolledBack,omitempty"`
+	DurationMs     int64                       `json:"durationMs"`
 }
 
 // Pipeline defines the core contract for R2 patching/verification/rollback implementations.
@@ -131,67 +146,3 @@ var (
 	_ registry.Capability       = (*Module)(nil)
 	_ registry.MetadataProvider = (*Module)(nil)
 )
-
-// StubPipeline is an R1 baseline placeholder implementation confirming contract wiring
-// before R2 business logic is ported.
-type StubPipeline struct {
-	PatcherID string
-}
-
-// Verify returns a structured dry-run verification status during R1.
-func (s StubPipeline) Verify(ctx context.Context, req Request) (Result, error) {
-	if err := ctx.Err(); err != nil {
-		return Result{}, err
-	}
-	return buildStubResult(s.PatcherID, StageVerify, req), nil
-}
-
-// Apply returns a structured dry-run status during R1; live binary mutation starts in R2.
-func (s StubPipeline) Apply(ctx context.Context, req Request) (Result, error) {
-	if err := ctx.Err(); err != nil {
-		return Result{}, err
-	}
-	if !req.DryRun {
-		return Result{
-			PatcherID: s.PatcherID,
-			Stage:     StageApply,
-			Success:   false,
-			Steps:     []StepResult{},
-		}, fmt.Errorf("patcher %q apply is not implemented in R1 baseline (dry-run only)", s.PatcherID)
-	}
-	return buildStubResult(s.PatcherID, StageApply, req), nil
-}
-
-// Rollback returns a structured dry-run status during R1; live restore starts in R2.
-func (s StubPipeline) Rollback(ctx context.Context, req Request) (Result, error) {
-	if err := ctx.Err(); err != nil {
-		return Result{}, err
-	}
-	if !req.DryRun {
-		return Result{
-			PatcherID: s.PatcherID,
-			Stage:     StageRollback,
-			Success:   false,
-			Steps:     []StepResult{},
-		}, fmt.Errorf("patcher %q rollback is not implemented in R1 baseline (dry-run only)", s.PatcherID)
-	}
-	return buildStubResult(s.PatcherID, StageRollback, req), nil
-}
-
-func buildStubResult(patcherID string, stage Stage, req Request) Result {
-	steps := make([]StepResult, 0, len(req.Manifest.Actions))
-	for _, a := range req.Manifest.Actions {
-		steps = append(steps, StepResult{
-			ActionID: a.ID,
-			Target:   a.Target,
-			Status:   "planned",
-			Detail:   "R1 contract placeholder",
-		})
-	}
-	return Result{
-		PatcherID: patcherID,
-		Stage:     stage,
-		Success:   true,
-		Steps:     steps,
-	}
-}
