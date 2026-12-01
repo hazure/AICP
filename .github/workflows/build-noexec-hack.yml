@@ -25,7 +25,7 @@ jobs:
       - name: Install aarch64-linux-gnu-gcc
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu
 
       - name: Cross-compile libnoexec_hack.so
         run: |
