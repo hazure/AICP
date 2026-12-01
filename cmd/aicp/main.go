@@ -14,8 +14,10 @@ import (
 	"github.com/hazure/aicp/internal/config"
 	"github.com/hazure/aicp/internal/contract"
 	"github.com/hazure/aicp/internal/manifest"
+	"github.com/hazure/aicp/internal/modules/builtin"
 	"github.com/hazure/aicp/internal/patcher"
 	"github.com/hazure/aicp/internal/registry"
+	"github.com/hazure/aicp/internal/storage"
 	"github.com/hazure/aicp/internal/version"
 )
 
@@ -113,13 +115,14 @@ func runModules(
 	fs.SetOutput(emitter.Stderr)
 	jsonFlag := fs.Bool("json", false, "output JSON")
 	cfgPath := fs.String("config", "", "path to JSON config file")
+	modCfgPath := fs.String("modules-config", "", "path to external modules JSON file (e.g. aicp_modules.json)")
 	capType := fs.String("type", "", "filter by capability type")
 	if _, err := parseFlexibleFlags(fs, args); err != nil {
 		return emitFlagError(emitter, "modules", err)
 	}
 	emitter.JSONMode = emitter.JSONMode || *jsonFlag
 
-	_, reg, code := loadConfigAndRegistry(ctx, emitter, "modules", *cfgPath, lookupEnv)
+	_, reg, code := loadConfigAndRegistry(ctx, emitter, "modules", *cfgPath, *modCfgPath, lookupEnv)
 	if code != 0 {
 		return code
 	}
@@ -133,12 +136,15 @@ func runModules(
 			Name:           st.Name,
 			Description:    st.Description,
 			CapabilityType: st.CapabilityType,
+			Version:        st.Version,
 			Priority:       st.Priority,
 			Enabled:        st.Enabled,
 			Available:      st.Available,
+			Dependencies:   st.Dependencies,
+			Source:         st.Source,
 			Metadata:       st.Metadata,
 		})
-		lines = append(lines, fmt.Sprintf("%s\t[%s]\tpriority=%d\tenabled=%t\tavailable=%t", st.ID, st.CapabilityType, st.Priority, st.Enabled, st.Available))
+		lines = append(lines, fmt.Sprintf("%s\t[%s]\tv=%s\tpriority=%d\tenabled=%t\tavailable=%t\tsource=%s", st.ID, st.CapabilityType, st.Version, st.Priority, st.Enabled, st.Available, st.Source))
 	}
 
 	payload := contract.ModulesPayload{
@@ -208,6 +214,7 @@ func runPipelineCommand(
 	fs.SetOutput(emitter.Stderr)
 	jsonFlag := fs.Bool("json", false, "output JSON")
 	cfgPath := fs.String("config", "", "path to JSON config file")
+	modCfgPath := fs.String("modules-config", "", "path to external modules JSON file (e.g. aicp_modules.json)")
 	manifestFlag := fs.String("manifest", "", "path to patch manifest JSON")
 	gameDirFlag := fs.String("game-dir", "", "target AliceInCradle directory or assembly path")
 	gameVerFlag := fs.String("game-version", "", "target game version (used for compat check and GamesRoot resolution)")
@@ -245,7 +252,7 @@ func runPipelineCommand(
 		return 2
 	}
 
-	cfg, reg, code := loadConfigAndRegistry(ctx, emitter, cmd, *cfgPath, lookupEnv)
+	cfg, reg, code := loadConfigAndRegistry(ctx, emitter, cmd, *cfgPath, *modCfgPath, lookupEnv)
 	if code != 0 {
 		return code
 	}
@@ -275,7 +282,17 @@ func runPipelineCommand(
 			return 1
 		}
 		if !valRes.Valid || valRes.Manifest == nil {
-			if emitErr := emitter.EmitFailure(cmd, "MANIFEST_VALIDATION_FAILED", "manifest validation failed", strings.Join(valRes.Errors, "; "), valRes); emitErr != nil {
+			codeName := "MANIFEST_VALIDATION_FAILED"
+			joinedErrs := strings.Join(valRes.Errors, "; ")
+			switch {
+			case strings.Contains(joinedErrs, manifest.ErrCyclicDependency.Error()):
+				codeName = "CYCLIC_DEPENDENCY"
+			case strings.Contains(joinedErrs, manifest.ErrMissingDependency.Error()):
+				codeName = "MISSING_DEPENDENCY"
+			case strings.Contains(joinedErrs, manifest.ErrDuplicateActionID.Error()):
+				codeName = "DUPLICATE_ACTION_ID"
+			}
+			if emitErr := emitter.EmitFailure(cmd, codeName, "manifest validation failed", joinedErrs, valRes); emitErr != nil {
 				return 1
 			}
 			return 1
@@ -342,6 +359,7 @@ func loadConfigAndRegistry(
 	emitter *contract.Emitter,
 	cmd string,
 	cfgPath string,
+	modCfgFlag string,
 	lookupEnv func(string) (string, bool),
 ) (config.Config, *registry.Registry, int) {
 	cfg, warnings, err := config.Load(ctx, config.LoadOptions{
@@ -356,7 +374,32 @@ func loadConfigAndRegistry(
 			return config.Config{}, nil, 1
 		}
 	}
-	reg, err := bootstrapRegistry(ctx, cfg)
+
+	modCfgPath := strings.TrimSpace(modCfgFlag)
+	explicitModCfg := modCfgPath != ""
+	if !explicitModCfg {
+		modCfgPath = cfg.ModulesConfigPath
+		if lookupEnv != nil {
+			if envModPath, ok := lookupEnv(config.DefaultEnvPrefix + "MODULES_CONFIG"); ok && strings.TrimSpace(envModPath) != "" {
+				explicitModCfg = true
+			}
+		}
+	}
+
+	modCfg, foundModCfg, err := config.LoadModulesConfig(ctx, config.ModulesLoadOptions{
+		Path:        modCfgPath,
+		RequireFile: explicitModCfg,
+	})
+	if err != nil {
+		return config.Config{}, nil, emitFlagOrRuntimeError(emitter, cmd, "MODULES_CONFIG_FAILED", err)
+	}
+
+	var modCfgPtr *config.ModulesConfig
+	if foundModCfg {
+		modCfgPtr = &modCfg
+	}
+
+	reg, err := bootstrapRegistry(ctx, cfg, modCfgPtr, emitter.Stderr)
 	if err != nil {
 		return config.Config{}, nil, emitFlagOrRuntimeError(emitter, cmd, "REGISTRY_INIT_FAILED", err)
 	}
@@ -459,6 +502,18 @@ func classifyPipelineError(err error) (code string, exitCode int) {
 		return "INCOMPATIBLE_VERSION", 2
 	case errors.Is(err, patcher.ErrPatchConflict):
 		return "PATCH_CONFLICT", 2
+	case errors.Is(err, patcher.ErrSandboxViolation):
+		return "SANDBOX_VIOLATION", 2
+	case errors.Is(err, patcher.ErrHookBlocked):
+		return "HOOK_BLOCKED", 2
+	case errors.Is(err, manifest.ErrCyclicDependency):
+		return "CYCLIC_DEPENDENCY", 1
+	case errors.Is(err, manifest.ErrMissingDependency):
+		return "MISSING_DEPENDENCY", 1
+	case errors.Is(err, manifest.ErrDuplicateActionID):
+		return "DUPLICATE_ACTION_ID", 1
+	case errors.Is(err, patcher.ErrModuleUnavailable):
+		return "MODULE_UNAVAILABLE", 1
 	case errors.Is(err, patcher.ErrBackupNotFound):
 		return "BACKUP_NOT_FOUND", 1
 	case errors.Is(err, patcher.ErrCompatMismatch):
@@ -481,29 +536,58 @@ func formatPipelineHuman(cmd string, res patcher.Result) string {
 	}
 }
 
-func bootstrapRegistry(ctx context.Context, cfg config.Config) (*registry.Registry, error) {
+func buildSandboxPolicy(cfg config.Config, modCfg *config.ModulesConfig) storage.SandboxPolicy {
+	policy := storage.DefaultSandboxPolicy()
+	if modCfg != nil && modCfg.Sandbox != nil {
+		if len(modCfg.Sandbox.BlockedRelativePrefixes) > 0 {
+			policy.BlockedRelativePrefixes = append([]string(nil), modCfg.Sandbox.BlockedRelativePrefixes...)
+		}
+		if len(modCfg.Sandbox.BlockedHostPrefixes) > 0 {
+			policy.BlockedHostPrefixes = append([]string(nil), modCfg.Sandbox.BlockedHostPrefixes...)
+		}
+		policy.AllowSymlinksWithinRoot = modCfg.Sandbox.AllowSymlinksWithinRoot
+	}
+	if len(cfg.ProtectedPaths) > 0 {
+		policy.BlockedRelativePrefixes = append(policy.BlockedRelativePrefixes, cfg.ProtectedPaths...)
+	}
+	return policy
+}
+
+func bootstrapRegistry(
+	ctx context.Context,
+	cfg config.Config,
+	modCfg *config.ModulesConfig,
+	logWriter io.Writer,
+) (*registry.Registry, error) {
 	reg, err := registry.NewRegistry(registry.NewMemoryDisabledStore(cfg.DisabledModules...))
 	if err != nil {
 		return nil, err
 	}
 
+	if err := builtin.RegisterAll(ctx, reg, modCfg, logWriter, cfg.DisabledModules); err != nil {
+		return nil, err
+	}
+
 	resolver := cfg.PathResolver()
+	sandbox := storage.NewSandbox(resolver, buildSandboxPolicy(cfg, modCfg))
 	corePipe := patcher.NewCorePipeline(patcher.CorePipelineOptions{
 		PatcherID: patcher.DefaultPatcherID,
+		Registry:  reg,
 		Resolver:  resolver,
+		Sandbox:   sandbox,
 		Verifier:  compat.SHA256Verifier{},
 		StubName:  cfg.StubName,
+		LogWriter: logWriter,
 	})
 	patchMod, err := patcher.NewModule(
 		patcher.DefaultPatcherID,
 		"AICP Core Patch Pipeline",
-		"PE32/PE32+ & ECMA-335 IL patcher with atomic backup, rollback, and SHA-256 sync",
+		"Configuration-driven plugin patch orchestrator with hooks, topological sort, and sandbox",
 		100,
 		corePipe,
 		nil,
 		map[string]string{
-			"phase":        "R2",
-			"capabilities": "il_binary_patch,il_method_stub,sha_sync",
+			"phase": "R3",
 		},
 	)
 	if err != nil {
@@ -518,7 +602,9 @@ func bootstrapRegistry(ctx context.Context, cfg config.Config) (*registry.Regist
 		Name:           "SHA-256 Integrity Verifier",
 		Description:    "Verifies archive and game assembly SHA-256 digests",
 		CapabilityType: "verifier",
+		Version:        "1.0.0",
 		Priority:       100,
+		Source:         "builtin",
 		Metadata:       map[string]string{"algorithm": "sha256"},
 	})
 	if err != nil {
@@ -530,10 +616,12 @@ func bootstrapRegistry(ctx context.Context, cfg config.Config) (*registry.Regist
 
 	storageMod, err := registry.NewFuncModule(registry.FuncModuleSpec{
 		ID:             "storage.path_resolver",
-		Name:           "Cross-Platform PathResolver",
-		Description:    "Resolves AICL/AICP game paths and Wine drive mappings",
+		Name:           "Cross-Platform PathResolver & Sandbox",
+		Description:    "Resolves AICL/AICP game paths, Wine drive mappings, and sandbox boundaries",
 		CapabilityType: "storage",
+		Version:        "1.0.0",
 		Priority:       100,
+		Source:         "builtin",
 		Probe: func(context.Context) (bool, error) {
 			return resolver != nil, nil
 		},
@@ -552,9 +640,11 @@ func bootstrapRegistry(ctx context.Context, cfg config.Config) (*registry.Regist
 	manifestMod, err := registry.NewFuncModule(registry.FuncModuleSpec{
 		ID:             "manifest.validator",
 		Name:           "AICP Manifest Validator",
-		Description:    "Validates standalone AICP v2 patch manifests",
+		Description:    "Validates standalone AICP v2 patch manifests and dependency graphs",
 		CapabilityType: "manifest",
+		Version:        "1.0.0",
 		Priority:       100,
+		Source:         "builtin",
 		Metadata:       map[string]string{"schemaVersion": fmt.Sprintf("%d", contract.CurrentSchemaVersion)},
 	})
 	if err != nil {

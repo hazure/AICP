@@ -159,6 +159,11 @@ func ValidateManifest(m *contract.PatchManifest, opts ValidationOptions) (errs [
 			errs = append(errs, fmt.Sprintf("actions[%d].target invalid: %v", i, err))
 		}
 	}
+	if len(m.Actions) > 0 {
+		if _, err := ResolveExecutionOrder(m.Actions); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
 
 	if strings.TrimSpace(m.Rollback.Strategy) == "" {
 		errs = append(errs, "rollback.strategy is required")

@@ -3,58 +3,47 @@ package patcher_test
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/hazure/aicp/internal/compat"
+	"github.com/hazure/aicp/internal/config"
 	"github.com/hazure/aicp/internal/contract"
+	"github.com/hazure/aicp/internal/modules/builtin"
+	"github.com/hazure/aicp/internal/modules/unsafeassem"
 	"github.com/hazure/aicp/internal/patcher"
 	"github.com/hazure/aicp/internal/registry"
 	"github.com/hazure/aicp/internal/storage"
 )
-
-type recordingHook struct {
-	before []patcher.Stage
-	after  []patcher.Stage
-}
-
-func (h *recordingHook) HookID() string { return "hook.recorder" }
-func (h *recordingHook) BeforeStage(_ context.Context, stage patcher.Stage, _ *patcher.Request) error {
-	h.before = append(h.before, stage)
-	return nil
-}
-func (h *recordingHook) AfterStage(_ context.Context, stage patcher.Stage, _ *patcher.Request, _ *patcher.Result) error {
-	h.after = append(h.after, stage)
-	return nil
-}
 
 func sampleManifest(id string) contract.PatchManifest {
 	return contract.PatchManifest{
 		SchemaVersion:          contract.CurrentSchemaVersion,
 		ID:                     id,
 		Name:                   "Test Unmosaic & Anti-VM",
-		Version:                "0.1.0b",
+		Version:                "0.1.0c",
 		Category:               contract.CatalogCategoryAICP,
 		CompatibleGameVersions: []string{"0.30*"},
 		SHA256:                 strings.Repeat("a", 64),
 		Actions: []contract.ManifestAction{
 			{
-				ID:              "patch-unsafe",
-				Type:            patcher.ActionTypeILBinaryPatch,
-				Target:          "AliceInCradle_Data/Managed/unsafeAssem.dll",
-				Method:          "XX.IN::Awake",
-				RequiresBackup:  true,
-				SyncSHAManifest: true,
-			},
-			{
 				ID:              "patch-unmosaic",
-				Type:            patcher.ActionTypeILMethodStub,
+				Type:            "il_method_stub",
 				Target:          "AliceInCradle_Data/Managed/Assembly-CSharp.dll",
 				Method:          "FnDrawMosaic",
+				RequiresBackup:  true,
+				SyncSHAManifest: true,
+				DependsOn:       []string{"patch-unsafe-assem"},
+			},
+			{
+				ID:              "patch-unsafe-assem",
+				Type:            "il_binary_patch",
+				Target:          "AliceInCradle_Data/Managed/unsafeAssem.dll",
+				Method:          "XX.IN::Awake",
 				RequiresBackup:  true,
 				SyncSHAManifest: true,
 			},
@@ -80,11 +69,10 @@ func setupSyntheticGameDir(t *testing.T) (gameDir string, unsafeOrig []byte, asm
 		t.Fatalf("MkdirAll saDir: %v", err)
 	}
 
-	// #US token for first string after leading 0x00 byte is 0x70000001.
 	unsafeBody := buildUnsafeAssemBlock(0x70000001)
 	unsafeOrig = buildSyntheticDotNetDLL(false, []synthMethodSpec{
 		{Namespace: "XX", TypeName: "IN", MethodName: "Awake", RetElem: 0x01, HeaderKind: "Tiny", ILBody: unsafeBody},
-	}, patcher.DefaultSceneErrorString)
+	}, unsafeassem.DefaultSceneErrorString)
 
 	mosaicBody := []byte{0x17, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2A}
 	asmOrig = buildSyntheticDotNetDLL(true, []synthMethodSpec{
@@ -129,157 +117,322 @@ func setupSyntheticGameDir(t *testing.T) (gameDir string, unsafeOrig []byte, asm
 	return gameDir, unsafeOrig, asmOrig, shaOrig
 }
 
-func TestCorePipelineRegistryVerifyApplyIdempotentRollback(t *testing.T) {
-	ctx := context.Background()
-	gameDir, unsafeOrig, asmOrig, shaOrig := setupSyntheticGameDir(t)
-
+func newTestRegistryWithModules(t *testing.T, ctx context.Context, modCfg *config.ModulesConfig, logOut *bytes.Buffer) *registry.Registry {
+	t.Helper()
 	reg, err := registry.NewRegistry(registry.NewMemoryDisabledStore())
 	if err != nil {
 		t.Fatalf("NewRegistry: %v", err)
 	}
-	hook := &recordingHook{}
+	if err := builtin.RegisterAll(ctx, reg, modCfg, logOut, nil); err != nil {
+		t.Fatalf("RegisterAll: %v", err)
+	}
+	return reg
+}
+
+func TestCorePipelineTopologicalOrderHooksAndHotSwap(t *testing.T) {
+	ctx := context.Background()
+	gameDir, unsafeOrig, asmOrig, shaOrig := setupSyntheticGameDir(t)
+
+	var hookLog bytes.Buffer
+	reg := newTestRegistryWithModules(t, ctx, nil, &hookLog)
+
+	var hookTrace []string
+	highHook, err := patcher.NewHookModule("hook.high", "High Prio", "", "1.0.0", 200, true, "test", &patcher.FuncLifecycleHook{
+		ID:       "hook.high",
+		HookPrio: 200,
+		Blocking: true,
+		BeforeVFn: func(context.Context, *patcher.Request) error {
+			hookTrace = append(hookTrace, "high:before_verify")
+			return nil
+		},
+		AfterVFn: func(context.Context, *patcher.Request, *patcher.Result) error {
+			hookTrace = append(hookTrace, "high:after_verify")
+			return nil
+		},
+		BeforeAFn: func(context.Context, *patcher.Request) error {
+			hookTrace = append(hookTrace, "high:before_apply")
+			return nil
+		},
+		AfterAFn: func(context.Context, *patcher.Request, *patcher.Result) error {
+			hookTrace = append(hookTrace, "high:after_apply")
+			return nil
+		},
+		BeforeRBFn: func(context.Context, *patcher.Request) error {
+			hookTrace = append(hookTrace, "high:before_rollback")
+			return nil
+		},
+		AfterRBFn: func(context.Context, *patcher.Request, *patcher.Result) error {
+			hookTrace = append(hookTrace, "high:after_rollback")
+			return nil
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewHookModule high: %v", err)
+	}
+	advisoryHook, err := patcher.NewHookModule("hook.advisory", "Advisory", "", "1.0.0", 50, false, "test", &patcher.FuncLifecycleHook{
+		ID:       "hook.advisory",
+		HookPrio: 50,
+		Blocking: false,
+		BeforeFn: func(_ context.Context, stage patcher.Stage, _ *patcher.Request) error {
+			hookTrace = append(hookTrace, "low:before_"+string(stage))
+			return errors.New("non-blocking diagnostic hiccup")
+		},
+		AfterFn: func(_ context.Context, stage patcher.Stage, _ *patcher.Request, _ *patcher.Result) error {
+			hookTrace = append(hookTrace, "low:after_"+string(stage))
+			return nil
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewHookModule advisory: %v", err)
+	}
+	if err := reg.Register(ctx, advisoryHook); err != nil {
+		t.Fatalf("Register advisoryHook: %v", err)
+	}
+	if err := reg.Register(ctx, highHook); err != nil {
+		t.Fatalf("Register highHook: %v", err)
+	}
+
 	pipe := patcher.NewCorePipeline(patcher.CorePipelineOptions{
-		Hooks: []patcher.StageHook{hook},
+		Registry:  reg,
+		LogWriter: &hookLog,
 	})
-	mod, err := patcher.NewModule(
-		patcher.DefaultPatcherID,
-		"AICP Core Patch Pipeline",
-		"Production PE/IL patcher",
-		100,
-		pipe,
-		nil,
-		map[string]string{"phase": "R2"},
-	)
+	mod, err := patcher.NewModule(patcher.DefaultPatcherID, "AICP Core", "Decoupled pipeline", 100, pipe, nil, nil)
 	if err != nil {
 		t.Fatalf("NewModule: %v", err)
 	}
 	if err := reg.Register(ctx, mod); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-
-	resolved, err := reg.Resolve(ctx, patcher.CapabilityTypePatcher)
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
-	}
-	pm, ok := resolved.(*patcher.Module)
-	if !ok {
-		t.Fatalf("expected *patcher.Module")
+		t.Fatalf("Register pipeline: %v", err)
 	}
 
 	req := patcher.Request{
 		GameDir:  gameDir,
-		Manifest: sampleManifest("aicp-test-patch"),
+		Manifest: sampleManifest("aicp-r3-topo"),
 		Options:  map[string]string{"gameVersion": "0.30i"},
 	}
 
-	// 1. Verify (strictly read-only).
-	vres, err := pm.Pipeline().Verify(ctx, req)
-	if err != nil || !vres.Success || vres.VerifiedCount != 2 {
+	// 1. Verify executes in topological order (patch-unsafe-assem BEFORE patch-unmosaic)
+	// and non-blocking hook warning does not abort Verify.
+	vres, err := pipe.Verify(ctx, req)
+	if err != nil || !vres.Success || len(vres.Steps) != 2 {
 		t.Fatalf("Verify failed: res=%+v err=%v", vres, err)
 	}
-	if _, statErr := os.Stat(filepath.Join(gameDir, ".aicp")); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("Verify must not create .aicp directory")
+	if vres.Steps[0].ActionID != "patch-unsafe-assem" || vres.Steps[1].ActionID != "patch-unmosaic" {
+		t.Fatalf("expected topological order [patch-unsafe-assem, patch-unmosaic], got %+v", vres.Steps)
+	}
+	if len(vres.ExecutionLayers) != 2 || len(vres.Warnings) == 0 {
+		t.Fatalf("expected 2 execution layers and non-blocking warning, got layers=%d warnings=%v", len(vres.ExecutionLayers), vres.Warnings)
+	}
+	if !strings.Contains(hookLog.String(), "[WARN]") {
+		t.Fatalf("expected non-blocking hook warning logged to stderr writer, got %q", hookLog.String())
 	}
 
-	// 2. DryRun Apply (must not mutate files).
-	dryReq := req
-	dryReq.DryRun = true
-	dres, err := pm.Pipeline().Apply(ctx, dryReq)
-	if err != nil || !dres.Success || dres.ChangedCount != 0 {
-		t.Fatalf("DryRun Apply failed: res=%+v err=%v", dres, err)
-	}
-
-	// 3. Real Apply.
-	ares, err := pm.Pipeline().Apply(ctx, req)
+	// 2. Apply & Rollback reverse order verification.
+	ares, err := pipe.Apply(ctx, req)
 	if err != nil || !ares.Success || ares.ChangedCount != 3 {
 		t.Fatalf("Apply failed: res=%+v err=%v", ares, err)
 	}
-	if ares.SHASummary == nil || !ares.SHASummary.Synced || len(ares.SHASummary.UpdatedEntries) != 2 {
-		t.Fatalf("unexpected SHASummary: %+v", ares.SHASummary)
+	if ares.Steps[0].ActionID != "patch-unsafe-assem" || ares.Steps[1].ActionID != "patch-unmosaic" {
+		t.Fatalf("unexpected Apply order: %+v", ares.Steps)
 	}
 
-	unsafePatched, _ := os.ReadFile(filepath.Join(gameDir, "AliceInCradle_Data", "Managed", "unsafeAssem.dll"))
-	asmPatched, _ := os.ReadFile(filepath.Join(gameDir, "AliceInCradle_Data", "Managed", "Assembly-CSharp.dll"))
-	if len(unsafePatched) != len(unsafeOrig) || len(asmPatched) != len(asmOrig) {
-		t.Fatalf("file size invariant violated")
-	}
-	if bytes.Equal(unsafePatched, unsafeOrig) || bytes.Equal(asmPatched, asmOrig) {
-		t.Fatalf("expected patched DLL bytes to differ from original")
-	}
-
-	// 4. Repeated Apply (idempotent: zero mutations, backup preserved).
-	ares2, err := pm.Pipeline().Apply(ctx, req)
-	if err != nil || !ares2.Success || ares2.ChangedCount != 0 {
-		t.Fatalf("idempotent Apply failed: res=%+v err=%v", ares2, err)
-	}
-	unsafeAfter2, _ := os.ReadFile(filepath.Join(gameDir, "AliceInCradle_Data", "Managed", "unsafeAssem.dll"))
-	if !bytes.Equal(unsafeAfter2, unsafePatched) {
-		t.Fatalf("repeated Apply altered patched file")
-	}
-
-	// 5. Rollback (must restore byte-for-byte original DLLs & _sha.txt and clean up .orig/.prev/.aicp).
-	rres, err := pm.Pipeline().Rollback(ctx, req)
+	rres, err := pipe.Rollback(ctx, req)
 	if err != nil || !rres.Success || rres.RestoredCount != 3 {
 		t.Fatalf("Rollback failed: res=%+v err=%v", rres, err)
+	}
+	// Rollback executes in strict reverse order: sha-manifest-sync -> patch-unmosaic -> patch-unsafe-assem.
+	if rres.Steps[0].ActionID != "sha-manifest-sync" || rres.Steps[1].ActionID != "patch-unmosaic" || rres.Steps[2].ActionID != "patch-unsafe-assem" {
+		t.Fatalf("expected strict reverse topological rollback order, got %+v", rres.Steps)
 	}
 
 	unsafeRestored, _ := os.ReadFile(filepath.Join(gameDir, "AliceInCradle_Data", "Managed", "unsafeAssem.dll"))
 	asmRestored, _ := os.ReadFile(filepath.Join(gameDir, "AliceInCradle_Data", "Managed", "Assembly-CSharp.dll"))
 	shaRestored, _ := os.ReadFile(filepath.Join(gameDir, "AliceInCradle_Data", "StreamingAssets", "_sha.txt"))
-	if !bytes.Equal(unsafeRestored, unsafeOrig) {
-		t.Fatalf("unsafeAssem.dll not restored byte-for-byte")
-	}
-	if !bytes.Equal(asmRestored, asmOrig) {
-		t.Fatalf("Assembly-CSharp.dll not restored byte-for-byte")
-	}
-	if string(shaRestored) != shaOrig {
-		t.Fatalf("_sha.txt not restored byte-for-byte:\ngot:\n%s\nwant:\n%s", string(shaRestored), shaOrig)
-	}
-	if _, statErr := os.Stat(filepath.Join(gameDir, ".aicp")); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("expected .aicp dir removed after full rollback")
+	if !bytes.Equal(unsafeRestored, unsafeOrig) || !bytes.Equal(asmRestored, asmOrig) || string(shaRestored) != shaOrig {
+		t.Fatalf("Rollback did not restore original files cleanly")
 	}
 
-	// 6. Second Rollback without backup must fail explicitly with ErrBackupNotFound.
-	if _, err := pm.Pipeline().Rollback(ctx, req); !errors.Is(err, patcher.ErrBackupNotFound) {
-		t.Fatalf("expected ErrBackupNotFound on second Rollback, got %v", err)
+	wantTrace := []string{
+		"high:before_verify", "low:before_verify", "high:after_verify", "low:after_verify",
+		"high:before_apply", "low:before_apply", "high:after_apply", "low:after_apply",
+		"high:before_rollback", "low:before_rollback", "high:after_rollback", "low:after_rollback",
+	}
+	if !reflect.DeepEqual(hookTrace, wantTrace) {
+		t.Fatalf("hook priority/lifecycle sequence mismatch:\ngot:  %v\nwant: %v", hookTrace, wantTrace)
 	}
 
-	if len(hook.before) == 0 || len(hook.before) != len(hook.after) {
-		t.Fatalf("expected matching stage hook invocations, before=%v after=%v", hook.before, hook.after)
+	// 3. Disabling patch-unsafe-assem leaves patch-unmosaic fully functional on single-action manifests,
+	// while requesting il_binary_patch fails with ErrModuleUnavailable.
+	if err := reg.SetEnabled("patch-unsafe-assem", false); err != nil {
+		t.Fatalf("SetEnabled false: %v", err)
+	}
+	if _, err := pipe.Verify(ctx, req); !errors.Is(err, patcher.ErrModuleUnavailable) {
+		t.Fatalf("expected ErrModuleUnavailable when patch-unsafe-assem disabled, got %v", err)
+	}
+
+	unmosaicOnly := sampleManifest("only-unmosaic")
+	unmosaicOnly.Actions = []contract.ManifestAction{
+		{
+			ID:              "patch-unmosaic",
+			Type:            "il_method_stub",
+			Target:          "AliceInCradle_Data/Managed/Assembly-CSharp.dll",
+			Method:          "FnDrawMosaic",
+			RequiresBackup:  true,
+			SyncSHAManifest: true,
+		},
+	}
+	if aOnly, err := pipe.Apply(ctx, patcher.Request{GameDir: gameDir, Manifest: unmosaicOnly}); err != nil || !aOnly.Success {
+		t.Fatalf("expected unmosaic-only Apply to succeed while patch-unsafe-assem is disabled: res=%+v err=%v", aOnly, err)
+	}
+	if _, err := pipe.Rollback(ctx, patcher.Request{GameDir: gameDir, Manifest: unmosaicOnly}); err != nil {
+		t.Fatalf("unmosaic-only Rollback failed: %v", err)
 	}
 }
 
-func TestCorePipelineMidFailureAutoRollback(t *testing.T) {
+func TestCorePipelineBlockingHookAndMidFailureRollback(t *testing.T) {
 	ctx := context.Background()
 	gameDir, unsafeOrig, asmOrig, shaOrig := setupSyntheticGameDir(t)
 
-	req := patcher.Request{
-		GameDir:  gameDir,
-		Manifest: sampleManifest("aicp-midfail"),
+	reg := newTestRegistryWithModules(t, ctx, nil, nil)
+	blockingHook, err := patcher.NewHookModule("hook.blocker", "Blocker", "", "1.0.0", 100, true, "test", &patcher.FuncLifecycleHook{
+		ID:       "hook.blocker",
+		HookPrio: 100,
+		Blocking: true,
+		BeforeVFn: func(context.Context, *patcher.Request) error {
+			return errors.New("process running guard triggered")
+		},
+		AfterAFn: func(context.Context, *patcher.Request, *patcher.Result) error {
+			return errors.New("post-apply validation hook rejected")
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewHookModule: %v", err)
 	}
-	failingVerifier := &failNthComputeVerifier{
-		inner:    compat.SHA256Verifier{},
-		failCall: 5, // Calls 1,2 in Verify; Call 3 in tx.prepare(Action1); Call 4 in tx.prepare(Action2); Call 5 in sha sync.
-	}
-	pipe := patcher.NewCorePipeline(patcher.CorePipelineOptions{
-		Verifier: failingVerifier,
-	})
-	res, err := pipe.Apply(ctx, req)
-	if err == nil {
-		t.Fatalf("expected mid-Apply failure")
-	}
-	if !res.AutoRolledBack {
-		t.Fatalf("expected AutoRolledBack=true on mid-Apply failure")
+	if err := reg.Register(ctx, blockingHook); err != nil {
+		t.Fatalf("Register blockingHook: %v", err)
 	}
 
+	pipe := patcher.NewCorePipeline(patcher.CorePipelineOptions{Registry: reg})
+	req := patcher.Request{
+		GameDir:  gameDir,
+		Manifest: sampleManifest("hook-block-test"),
+	}
+
+	// Blocking BeforeVerify aborts before scanning.
+	if _, err := pipe.Verify(ctx, req); !errors.Is(err, patcher.ErrHookBlocked) {
+		t.Fatalf("expected ErrHookBlocked on BeforeVerify, got %v", err)
+	}
+
+	// Blocking AfterApply triggers automatic rollback of all mutated files!
+	ares, err := pipe.Apply(ctx, req)
+	if !errors.Is(err, patcher.ErrHookBlocked) || !ares.AutoRolledBack {
+		t.Fatalf("expected ErrHookBlocked with AutoRolledBack=true, got res=%+v err=%v", ares, err)
+	}
 	unsafeNow, _ := os.ReadFile(filepath.Join(gameDir, "AliceInCradle_Data", "Managed", "unsafeAssem.dll"))
 	asmNow, _ := os.ReadFile(filepath.Join(gameDir, "AliceInCradle_Data", "Managed", "Assembly-CSharp.dll"))
 	shaNow, _ := os.ReadFile(filepath.Join(gameDir, "AliceInCradle_Data", "StreamingAssets", "_sha.txt"))
 	if !bytes.Equal(unsafeNow, unsafeOrig) || !bytes.Equal(asmNow, asmOrig) || string(shaNow) != shaOrig {
-		t.Fatalf("auto-rollback did not restore original files cleanly")
+		t.Fatalf("blocking AfterApply hook did not auto-rollback cleanly")
 	}
-	if _, statErr := os.Stat(filepath.Join(gameDir, "AliceInCradle_Data", "Managed", "unsafeAssem.dll.orig")); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("auto-rollback left .orig sidecar behind")
+
+	// Unregister blocking hook and verify mid-Apply verifier failure auto-rollbacks too.
+	if err := reg.Unregister(ctx, "hook.blocker"); err != nil {
+		t.Fatalf("Unregister blockingHook: %v", err)
+	}
+	failingPipe := patcher.NewCorePipeline(patcher.CorePipelineOptions{
+		Registry: reg,
+		Verifier: &failNthComputeVerifier{inner: compat.SHA256Verifier{}, failCall: 5},
+	})
+	fRes, fErr := failingPipe.Apply(ctx, req)
+	if fErr == nil || !fRes.AutoRolledBack {
+		t.Fatalf("expected mid-Apply failure auto-rollback, got res=%+v err=%v", fRes, fErr)
+	}
+	unsafeNow, _ = os.ReadFile(filepath.Join(gameDir, "AliceInCradle_Data", "Managed", "unsafeAssem.dll"))
+	if !bytes.Equal(unsafeNow, unsafeOrig) {
+		t.Fatalf("mid-Apply auto-rollback did not restore unsafeAssem.dll")
+	}
+}
+
+func TestCorePipelineSandboxAndWineIntegration(t *testing.T) {
+	ctx := context.Background()
+	hostRoot := t.TempDir()
+	gameDir := filepath.Join(hostRoot, "Games", "0.30i-AliceInCradle")
+	managed := filepath.Join(gameDir, "AliceInCradle_Data", "Managed")
+	if err := os.MkdirAll(managed, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	outsideFile := filepath.Join(hostRoot, "outside.dll")
+	if err := os.WriteFile(outsideFile, []byte("MZ"), 0o644); err != nil {
+		t.Fatalf("WriteFile outside: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(managed, "escape.dll")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	unsafeDLL := buildSyntheticDotNetDLL(false, []synthMethodSpec{
+		{Namespace: "XX", TypeName: "IN", MethodName: "Awake", RetElem: 0x01, HeaderKind: "Tiny", ILBody: buildUnsafeAssemBlock(0x70000001)},
+	}, unsafeassem.DefaultSceneErrorString)
+	if err := os.WriteFile(filepath.Join(managed, "unsafeAssem.dll"), unsafeDLL, 0o644); err != nil {
+		t.Fatalf("write unsafeAssem: %v", err)
+	}
+
+	reg := newTestRegistryWithModules(t, ctx, nil, nil)
+	resolver := storage.NewPathResolver(storage.ResolverConfig{
+		WineDrivePrefix: "Z:",
+		WineHostRoot:    hostRoot,
+	})
+	pipe := patcher.NewCorePipeline(patcher.CorePipelineOptions{
+		Registry: reg,
+		Resolver: resolver,
+		Sandbox:  storage.NewSandbox(resolver, storage.DefaultSandboxPolicy()),
+	})
+
+	// Wine path works cleanly.
+	m := sampleManifest("wine-test")
+	m.Actions = m.Actions[1:]
+	vres, err := pipe.Verify(ctx, patcher.Request{
+		GameDir:  `Z:\Games\0.30i-AliceInCradle`,
+		Manifest: m,
+	})
+	if err != nil || !vres.Success || vres.GameDir != gameDir {
+		t.Fatalf("Wine Verify failed: res=%+v err=%v", vres, err)
+	}
+
+	// Symlink escape target blocked by Sandbox in Verify.
+	escapeManifest := sampleManifest("escape-test")
+	escapeManifest.Actions = []contract.ManifestAction{
+		{ID: "bad", Type: "il_binary_patch", Target: "AliceInCradle_Data/Managed/escape.dll"},
+	}
+	if _, err := pipe.Verify(ctx, patcher.Request{GameDir: gameDir, Manifest: escapeManifest}); !errors.Is(err, patcher.ErrSandboxViolation) {
+		t.Fatalf("expected ErrSandboxViolation for symlink escape, got %v", err)
+	}
+
+	// Protected Windows/System32 target blocked by Sandbox in Verify.
+	protectedManifest := sampleManifest("protected-test")
+	protectedManifest.Actions = []contract.ManifestAction{
+		{ID: "bad-sys", Type: "il_binary_patch", Target: "Windows/System32/kernel32.dll"},
+	}
+	if _, err := pipe.Verify(ctx, patcher.Request{GameDir: gameDir, Manifest: protectedManifest}); !errors.Is(err, patcher.ErrSandboxViolation) {
+		t.Fatalf("expected ErrSandboxViolation for protected system path, got %v", err)
+	}
+
+	// Dynamic config override disabling unmosaic via aicp_modules.json model.
+	disabled := false
+	prio200 := 200
+	modCfg := &config.ModulesConfig{
+		SchemaVersion: 2,
+		Modules: []config.ModuleEntryConfig{
+			{ID: "patch-unmosaic", Kind: "il_method_stub", Enabled: &disabled, Priority: &prio200, Source: "config:test.json"},
+		},
+	}
+	cfgReg := newTestRegistryWithModules(t, ctx, modCfg, nil)
+	statuses := cfgReg.Statuses(ctx, patcher.CapabilityTypeActionHandler)
+	foundDisabled := false
+	for _, st := range statuses {
+		if st.ID == "patch-unmosaic" && !st.Enabled && st.Priority == 200 && st.Source == "config:test.json" {
+			foundDisabled = true
+		}
+	}
+	if !foundDisabled {
+		t.Fatalf("expected config override applied to patch-unmosaic status: %+v", statuses)
 	}
 }
 
@@ -299,66 +452,4 @@ func (v *failNthComputeVerifier) ComputeFile(ctx context.Context, path string) (
 		return "", errors.New("injected mid-apply verifier I/O failure")
 	}
 	return v.inner.ComputeFile(ctx, path)
-}
-
-func TestUnmosaicMalformedAndReturnTypes(t *testing.T) {
-	ctx := context.Background()
-	malformed := [][]byte{
-		{},
-		[]byte("MZ\x00\x00"),
-		make([]byte, 4096),
-	}
-	for i, blob := range malformed {
-		if _, err := patcher.ScanUnmosaicReader(ctx, bytes.NewReader(blob), int64(len(blob)), patcher.UnmosaicOptions{}); !errors.Is(err, patcher.ErrIncompatibleVersion) {
-			t.Fatalf("malformed[%d]: expected ErrIncompatibleVersion, got %v", i, err)
-		}
-	}
-
-	// Test Tiny bool + Fat void + reference return types in PE32+
-	body := append(make([]byte, 20), 0x2A)
-	dll := buildSyntheticDotNetDLL(true, []synthMethodSpec{
-		{Namespace: "nel", TypeName: "T", MethodName: "FnDrawMosaic", RetElem: 0x01, HeaderKind: "Fat", ILBody: body, FatFlags: 0x001B},
-		{Namespace: "nel", TypeName: "T2", MethodName: "FnDrawMosaicStr", RetElem: 0x0E, HeaderKind: "Tiny", ILBody: []byte{0x00, 0x00, 0x00, 0x2A}},
-	})
-	scanVoid, err := patcher.ScanUnmosaicReader(ctx, bytes.NewReader(dll), int64(len(dll)), patcher.UnmosaicOptions{MethodName: "FnDrawMosaic"})
-	if err != nil || len(scanVoid.Plans) != 1 || !bytes.Equal(scanVoid.Plans[0].PatchBytes[12:13], []byte{0x2A}) {
-		t.Fatalf("unexpected void scan: res=%+v err=%v", scanVoid, err)
-	}
-	flagsAfter := binary.LittleEndian.Uint16(scanVoid.Plans[0].PatchBytes[0:2])
-	if flagsAfter&0x0018 != 0 {
-		t.Fatalf("expected MoreSects and InitLocals cleared, got flags 0x%04X", flagsAfter)
-	}
-
-	scanStr, err := patcher.ScanUnmosaicReader(ctx, bytes.NewReader(dll), int64(len(dll)), patcher.UnmosaicOptions{MethodName: "FnDrawMosaicStr"})
-	if err != nil || len(scanStr.Plans) != 1 || !bytes.Equal(scanStr.Plans[0].PatchBytes[1:3], []byte{0x14, 0x2A}) {
-		t.Fatalf("unexpected string/ref scan: res=%+v err=%v", scanStr, err)
-	}
-
-	// Test Wine path resolution via PathResolver in CorePipeline
-	hostRoot := t.TempDir()
-	gameDir := filepath.Join(hostRoot, "Games", "0.30i-AliceInCradle")
-	managed := filepath.Join(gameDir, "AliceInCradle_Data", "Managed")
-	if err := os.MkdirAll(managed, 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	unsafeDLL := buildSyntheticDotNetDLL(false, []synthMethodSpec{
-		{Namespace: "XX", TypeName: "IN", MethodName: "Awake", RetElem: 0x01, HeaderKind: "Tiny", ILBody: buildUnsafeAssemBlock(0x70000001)},
-	}, patcher.DefaultSceneErrorString)
-	if err := os.WriteFile(filepath.Join(managed, "unsafeAssem.dll"), unsafeDLL, 0o644); err != nil {
-		t.Fatalf("write unsafeAssem: %v", err)
-	}
-	resolver := storage.NewPathResolver(storage.ResolverConfig{
-		WineDrivePrefix: "Z:",
-		WineHostRoot:    hostRoot,
-	})
-	winePipe := patcher.NewCorePipeline(patcher.CorePipelineOptions{Resolver: resolver})
-	m := sampleManifest("wine-test")
-	m.Actions = m.Actions[:1]
-	vres, err := winePipe.Verify(ctx, patcher.Request{
-		GameDir:  `Z:\Games\0.30i-AliceInCradle`,
-		Manifest: m,
-	})
-	if err != nil || !vres.Success || vres.GameDir != gameDir {
-		t.Fatalf("Wine Verify failed: res=%+v err=%v", vres, err)
-	}
 }

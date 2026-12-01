@@ -15,4 +15,10 @@ var (
 	ErrCompatMismatch = errors.New("game version compatibility mismatch")
 	// ErrMissingGameAsset indicates a required game directory, DLL, or SHA manifest is missing.
 	ErrMissingGameAsset = errors.New("required game asset not found")
+	// ErrModuleUnavailable indicates no enabled and available module handles the requested action type.
+	ErrModuleUnavailable = errors.New("required patch module unavailable or disabled")
+	// ErrHookBlocked indicates a blocking lifecycle hook aborted pipeline execution.
+	ErrHookBlocked = errors.New("execution blocked by lifecycle hook")
+	// ErrSandboxViolation indicates a manifest target violated path traversal, symlink, or protected-path rules.
+	ErrSandboxViolation = errors.New("sandbox policy violation")
 )

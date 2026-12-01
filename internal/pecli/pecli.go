@@ -1,8 +1,11 @@
-package patcher
+// Package pecli provides streaming bounds-checked PE32/PE32+ and ECMA-335 CLI
+// metadata parsing without loading whole assemblies into memory.
+package pecli
 
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -15,6 +18,9 @@ const (
 	cliMetadataSig    = 0x424A5342 // "BSJB"
 	maxCLIStreamBytes = 32 << 20   // 32 MiB safety bound for metadata heap slices
 )
+
+// ErrIncompatibleMetadata indicates invalid PE headers or unsupported ECMA-335 metadata.
+var ErrIncompatibleMetadata = errors.New("incompatible PE/CLI metadata")
 
 // SectionHeader describes a single PE section entry.
 type SectionHeader struct {
@@ -61,9 +67,10 @@ type MethodPatchPlan struct {
 	IsAlreadyPatched bool
 }
 
-func readAtExact(r io.ReaderAt, size int64, off int64, n int) ([]byte, error) {
+// ReadAtExact reads exactly n bytes at off within size, failing on out-of-bounds reads.
+func ReadAtExact(r io.ReaderAt, size int64, off int64, n int) ([]byte, error) {
 	if off < 0 || n < 0 || off+int64(n) > size {
-		return nil, fmt.Errorf("%w: out-of-bounds read at 0x%X (len=%d, size=%d)", ErrIncompatibleVersion, off, n, size)
+		return nil, fmt.Errorf("%w: out-of-bounds read at 0x%X (len=%d, size=%d)", ErrIncompatibleMetadata, off, n, size)
 	}
 	if n == 0 {
 		return nil, nil
@@ -74,7 +81,7 @@ func readAtExact(r io.ReaderAt, size int64, off int64, n int) ([]byte, error) {
 		return nil, fmt.Errorf("read at 0x%X: %w", off, err)
 	}
 	if readN != n {
-		return nil, fmt.Errorf("%w: short read at 0x%X: expected %d, got %d", ErrIncompatibleVersion, off, n, readN)
+		return nil, fmt.Errorf("%w: short read at 0x%X: expected %d, got %d", ErrIncompatibleMetadata, off, n, readN)
 	}
 	return buf, nil
 }
@@ -106,34 +113,34 @@ func (m *CLIMetadata) RVAToOffsetAndLimit(rva uint32, fileSize int64) (int64, in
 // ParseCLIMetadata parses PE32/PE32+ headers, section table, CLR header, and CLI metadata streams.
 func ParseCLIMetadata(r io.ReaderAt, size int64) (*CLIMetadata, error) {
 	if r == nil || size < 0x40 {
-		return nil, fmt.Errorf("%w: invalid PE format: file too small", ErrIncompatibleVersion)
+		return nil, fmt.Errorf("%w: invalid PE format: file too small", ErrIncompatibleMetadata)
 	}
-	dosHdr, err := readAtExact(r, size, 0, 0x40)
+	dosHdr, err := ReadAtExact(r, size, 0, 0x40)
 	if err != nil {
 		return nil, err
 	}
 	if dosHdr[0] != 'M' || dosHdr[1] != 'Z' {
-		return nil, fmt.Errorf("%w: invalid PE format: missing MZ signature", ErrIncompatibleVersion)
+		return nil, fmt.Errorf("%w: invalid PE format: missing MZ signature", ErrIncompatibleMetadata)
 	}
 	peOff := int64(binary.LittleEndian.Uint32(dosHdr[0x3C:0x40]))
 	if peOff+0x18 > size {
-		return nil, fmt.Errorf("%w: invalid PE format: out-of-bounds PE header offset", ErrIncompatibleVersion)
+		return nil, fmt.Errorf("%w: invalid PE format: out-of-bounds PE header offset", ErrIncompatibleMetadata)
 	}
-	coffHdr, err := readAtExact(r, size, peOff, 0x18)
+	coffHdr, err := ReadAtExact(r, size, peOff, 0x18)
 	if err != nil {
 		return nil, err
 	}
 	if string(coffHdr[0:4]) != "PE\x00\x00" {
-		return nil, fmt.Errorf("%w: invalid PE format: missing PE signature", ErrIncompatibleVersion)
+		return nil, fmt.Errorf("%w: invalid PE format: missing PE signature", ErrIncompatibleMetadata)
 	}
 
 	numSections := int(binary.LittleEndian.Uint16(coffHdr[0x06:0x08]))
 	optHdrSize := int(binary.LittleEndian.Uint16(coffHdr[0x14:0x16]))
 	optOff := peOff + 0x18
 	if optHdrSize < 0x60 || optOff+int64(optHdrSize) > size {
-		return nil, fmt.Errorf("%w: invalid PE format: truncated Optional Header", ErrIncompatibleVersion)
+		return nil, fmt.Errorf("%w: invalid PE format: truncated Optional Header", ErrIncompatibleMetadata)
 	}
-	optHdr, err := readAtExact(r, size, optOff, optHdrSize)
+	optHdr, err := ReadAtExact(r, size, optOff, optHdrSize)
 	if err != nil {
 		return nil, err
 	}
@@ -148,28 +155,28 @@ func ParseCLIMetadata(r io.ReaderAt, size int64) (*CLIMetadata, error) {
 		numRVAOff = 108
 		clrDirOff = 224
 	default:
-		return nil, fmt.Errorf("%w: unsupported PE Optional Header magic 0x%04X", ErrIncompatibleVersion, magic)
+		return nil, fmt.Errorf("%w: unsupported PE Optional Header magic 0x%04X", ErrIncompatibleMetadata, magic)
 	}
 
 	if numRVAOff+4 > optHdrSize {
-		return nil, fmt.Errorf("%w: invalid PE format: truncated NumberOfRvaAndSizes", ErrIncompatibleVersion)
+		return nil, fmt.Errorf("%w: invalid PE format: truncated NumberOfRvaAndSizes", ErrIncompatibleMetadata)
 	}
 	numRVA := binary.LittleEndian.Uint32(optHdr[numRVAOff : numRVAOff+4])
 	if numRVA < 15 || clrDirOff+8 > optHdrSize {
-		return nil, fmt.Errorf("%w: not a valid .NET assembly: missing CLR Data Directory", ErrIncompatibleVersion)
+		return nil, fmt.Errorf("%w: not a valid .NET assembly: missing CLR Data Directory", ErrIncompatibleMetadata)
 	}
 
 	clrRVA := binary.LittleEndian.Uint32(optHdr[clrDirOff : clrDirOff+4])
 	clrSize := binary.LittleEndian.Uint32(optHdr[clrDirOff+4 : clrDirOff+8])
 	if clrRVA == 0 || clrSize < 72 {
-		return nil, fmt.Errorf("%w: not a valid .NET assembly: empty or invalid CLR header", ErrIncompatibleVersion)
+		return nil, fmt.Errorf("%w: not a valid .NET assembly: empty or invalid CLR header", ErrIncompatibleMetadata)
 	}
 
 	secHdrOff := optOff + int64(optHdrSize)
 	if numSections == 0 || secHdrOff+int64(numSections)*40 > size {
-		return nil, fmt.Errorf("%w: invalid PE format: truncated or empty section table", ErrIncompatibleVersion)
+		return nil, fmt.Errorf("%w: invalid PE format: truncated or empty section table", ErrIncompatibleMetadata)
 	}
-	secBytes, err := readAtExact(r, size, secHdrOff, numSections*40)
+	secBytes, err := ReadAtExact(r, size, secHdrOff, numSections*40)
 	if err != nil {
 		return nil, err
 	}
@@ -191,9 +198,9 @@ func ParseCLIMetadata(r io.ReaderAt, size int64) (*CLIMetadata, error) {
 
 	clrOff, clrSecEnd, ok := meta.RVAToOffsetAndLimit(clrRVA, size)
 	if !ok || clrOff+72 > clrSecEnd {
-		return nil, fmt.Errorf("%w: unable to resolve CLR Runtime Header within PE sections", ErrIncompatibleVersion)
+		return nil, fmt.Errorf("%w: unable to resolve CLR Runtime Header within PE sections", ErrIncompatibleMetadata)
 	}
-	clrHdr, err := readAtExact(r, size, clrOff, 72)
+	clrHdr, err := ReadAtExact(r, size, clrOff, 72)
 	if err != nil {
 		return nil, err
 	}
@@ -202,18 +209,18 @@ func ParseCLIMetadata(r io.ReaderAt, size int64) (*CLIMetadata, error) {
 
 	metaOff, metaSecEnd, ok := meta.RVAToOffsetAndLimit(metaRVA, size)
 	if !ok || metaSize < 16 || metaOff+16 > metaSecEnd {
-		return nil, fmt.Errorf("%w: unable to resolve CLI Metadata Root within PE sections", ErrIncompatibleVersion)
+		return nil, fmt.Errorf("%w: unable to resolve CLI Metadata Root within PE sections", ErrIncompatibleMetadata)
 	}
-	metaHdr, err := readAtExact(r, size, metaOff, 16)
+	metaHdr, err := ReadAtExact(r, size, metaOff, 16)
 	if err != nil {
 		return nil, err
 	}
 	if binary.LittleEndian.Uint32(metaHdr[0:4]) != cliMetadataSig {
-		return nil, fmt.Errorf("%w: invalid CLI Metadata Root signature (expected BSJB)", ErrIncompatibleVersion)
+		return nil, fmt.Errorf("%w: invalid CLI Metadata Root signature (expected BSJB)", ErrIncompatibleMetadata)
 	}
 	vlen := binary.LittleEndian.Uint32(metaHdr[12:16])
 	if vlen > 256 {
-		return nil, fmt.Errorf("%w: malformed CLI Metadata version string length %d", ErrIncompatibleVersion, vlen)
+		return nil, fmt.Errorf("%w: malformed CLI Metadata version string length %d", ErrIncompatibleMetadata, vlen)
 	}
 
 	metaEnd := metaOff + int64(metaSize)
@@ -226,15 +233,14 @@ func ParseCLIMetadata(r io.ReaderAt, size int64) (*CLIMetadata, error) {
 		streamsLimit = metaSecEnd
 	}
 	if streamsOff+4 > streamsLimit {
-		return nil, fmt.Errorf("%w: truncated CLI Metadata Streams Header", ErrIncompatibleVersion)
+		return nil, fmt.Errorf("%w: truncated CLI Metadata Streams Header", ErrIncompatibleMetadata)
 	}
 
-	// Read only the metadata header region (bounded to metaEnd - metaOff, max 64 KiB for stream headers).
 	hdrSpanLen := int(metaEnd - streamsOff)
 	if hdrSpanLen > 65536 {
 		hdrSpanLen = 65536
 	}
-	streamHdrBuf, err := readAtExact(r, size, streamsOff, hdrSpanLen)
+	streamHdrBuf, err := ReadAtExact(r, size, streamsOff, hdrSpanLen)
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +248,7 @@ func ParseCLIMetadata(r io.ReaderAt, size int64) (*CLIMetadata, error) {
 	p := 4
 	for i := 0; i < numStreams; i++ {
 		if p+8 > len(streamHdrBuf) {
-			return nil, fmt.Errorf("%w: truncated CLI Metadata stream descriptor", ErrIncompatibleVersion)
+			return nil, fmt.Errorf("%w: truncated CLI Metadata stream descriptor", ErrIncompatibleMetadata)
 		}
 		sRelOff := binary.LittleEndian.Uint32(streamHdrBuf[p : p+4])
 		sSize := binary.LittleEndian.Uint32(streamHdrBuf[p+4 : p+8])
@@ -260,7 +266,7 @@ func ParseCLIMetadata(r io.ReaderAt, size int64) (*CLIMetadata, error) {
 			nameBuf = append(nameBuf, ch)
 		}
 		if !foundNul {
-			return nil, fmt.Errorf("%w: malformed CLI Metadata stream name", ErrIncompatibleVersion)
+			return nil, fmt.Errorf("%w: malformed CLI Metadata stream name", ErrIncompatibleMetadata)
 		}
 
 		absPosFromMeta := int(streamsOff-metaOff) + p
@@ -268,12 +274,12 @@ func ParseCLIMetadata(r io.ReaderAt, size int64) (*CLIMetadata, error) {
 			p += 4 - rem
 		}
 		if p > len(streamHdrBuf) {
-			return nil, fmt.Errorf("%w: truncated CLI Metadata stream header padding", ErrIncompatibleVersion)
+			return nil, fmt.Errorf("%w: truncated CLI Metadata stream header padding", ErrIncompatibleMetadata)
 		}
 
 		absStreamOff := metaOff + int64(sRelOff)
 		if uint64(sRelOff)+uint64(sSize) > uint64(metaSize) || absStreamOff+int64(sSize) > size {
-			return nil, fmt.Errorf("%w: CLI stream %q out of bounds", ErrIncompatibleVersion, string(nameBuf))
+			return nil, fmt.Errorf("%w: CLI stream %q out of bounds", ErrIncompatibleMetadata, string(nameBuf))
 		}
 		meta.Streams[string(nameBuf)] = StreamSpan{Offset: absStreamOff, Size: sSize}
 	}
@@ -302,7 +308,7 @@ func ExtractUserStringToken(r io.ReaderAt, size int64, meta *CLIMetadata, target
 	usStart := span.Offset
 	usEnd := span.Offset + int64(span.Size)
 	if usEnd > size {
-		return 0, false, fmt.Errorf("%w: #US stream exceeds file size", ErrIncompatibleVersion)
+		return 0, false, fmt.Errorf("%w: #US stream exceeds file size", ErrIncompatibleMetadata)
 	}
 
 	const chunkBytes = 64 * 1024
@@ -316,7 +322,7 @@ func ExtractUserStringToken(r io.ReaderAt, size int64, meta *CLIMetadata, target
 		if winEnd > usEnd {
 			winEnd = usEnd
 		}
-		buf, err := readAtExact(r, size, winStart, int(winEnd-winStart))
+		buf, err := ReadAtExact(r, size, winStart, int(winEnd-winStart))
 		if err != nil {
 			return 0, false, err
 		}
@@ -371,14 +377,14 @@ func encodeUTF16LE(s string) []byte {
 
 func readStreamBytes(r io.ReaderAt, size int64, span StreamSpan, name string) ([]byte, error) {
 	if span.Size > maxCLIStreamBytes {
-		return nil, fmt.Errorf("%w: CLI stream %q size (%d) exceeds safety limit", ErrIncompatibleVersion, name, span.Size)
+		return nil, fmt.Errorf("%w: CLI stream %q size (%d) exceeds safety limit", ErrIncompatibleMetadata, name, span.Size)
 	}
-	return readAtExact(r, size, span.Offset, int(span.Size))
+	return ReadAtExact(r, size, span.Offset, int(span.Size))
 }
 
 func readCompressedUint(buf []byte, pos, end int) (uint32, int, error) {
 	if pos >= end {
-		return 0, pos, fmt.Errorf("%w: truncated compressed integer in #Blob", ErrIncompatibleVersion)
+		return 0, pos, fmt.Errorf("%w: truncated compressed integer in #Blob", ErrIncompatibleMetadata)
 	}
 	b0 := buf[pos]
 	if (b0 & 0x80) == 0 {
@@ -386,22 +392,22 @@ func readCompressedUint(buf []byte, pos, end int) (uint32, int, error) {
 	}
 	if (b0 & 0xC0) == 0x80 {
 		if pos+2 > end {
-			return 0, pos, fmt.Errorf("%w: truncated 2-byte compressed integer in #Blob", ErrIncompatibleVersion)
+			return 0, pos, fmt.Errorf("%w: truncated 2-byte compressed integer in #Blob", ErrIncompatibleMetadata)
 		}
 		return (uint32(b0&0x3F) << 8) | uint32(buf[pos+1]), pos + 2, nil
 	}
 	if (b0 & 0xE0) == 0xC0 {
 		if pos+4 > end {
-			return 0, pos, fmt.Errorf("%w: truncated 4-byte compressed integer in #Blob", ErrIncompatibleVersion)
+			return 0, pos, fmt.Errorf("%w: truncated 4-byte compressed integer in #Blob", ErrIncompatibleMetadata)
 		}
 		val := (uint32(b0&0x1F) << 24) | (uint32(buf[pos+1]) << 16) | (uint32(buf[pos+2]) << 8) | uint32(buf[pos+3])
 		return val, pos + 4, nil
 	}
-	return 0, pos, fmt.Errorf("%w: invalid compressed integer leading byte 0x%02X", ErrIncompatibleVersion, b0)
+	return 0, pos, fmt.Errorf("%w: invalid compressed integer leading byte 0x%02X", ErrIncompatibleMetadata, b0)
 }
 
 // DecodeReturnTypeStub inspects a MethodDefSig inside #Blob (or applies forceMode)
-// to emit a stack-safe CIL return stub matching unmosaic.py.
+// to emit a stack-safe CIL return stub.
 func DecodeReturnTypeStub(blob []byte, sigIdx uint32, forceMode string) (stub []byte, reqStack uint16, retLabel string, err error) {
 	switch strings.ToLower(strings.TrimSpace(forceMode)) {
 	case "", "auto":
@@ -411,11 +417,11 @@ func DecodeReturnTypeStub(blob []byte, sigIdx uint32, forceMode string) (stub []
 	case "void":
 		return []byte{0x2A}, 0, "forced:void(ret)", nil
 	default:
-		return nil, 0, "", fmt.Errorf("%w: unsupported unmosaic mode %q", ErrIncompatibleVersion, forceMode)
+		return nil, 0, "", fmt.Errorf("%w: unsupported unmosaic mode %q", ErrIncompatibleMetadata, forceMode)
 	}
 
 	if sigIdx == 0 || int(sigIdx) >= len(blob) {
-		return nil, 0, "", fmt.Errorf("%w: invalid MethodDef signature #Blob index 0x%X", ErrIncompatibleVersion, sigIdx)
+		return nil, 0, "", fmt.Errorf("%w: invalid MethodDef signature #Blob index 0x%X", ErrIncompatibleMetadata, sigIdx)
 	}
 	sigLen, p, err := readCompressedUint(blob, int(sigIdx), len(blob))
 	if err != nil {
@@ -423,7 +429,7 @@ func DecodeReturnTypeStub(blob []byte, sigIdx uint32, forceMode string) (stub []
 	}
 	sigEnd := p + int(sigLen)
 	if sigLen < 3 || sigEnd > len(blob) {
-		return nil, 0, "", fmt.Errorf("%w: malformed or truncated MethodDefSig blob", ErrIncompatibleVersion)
+		return nil, 0, "", fmt.Errorf("%w: malformed or truncated MethodDefSig blob", ErrIncompatibleMetadata)
 	}
 
 	callConv := blob[p]
@@ -434,7 +440,7 @@ func DecodeReturnTypeStub(blob []byte, sigIdx uint32, forceMode string) (stub []
 			return nil, 0, "", err
 		}
 	}
-	_, p, err = readCompressedUint(blob, p, sigEnd) // ParamCount
+	_, p, err = readCompressedUint(blob, p, sigEnd)
 	if err != nil {
 		return nil, 0, "", err
 	}
@@ -446,7 +452,7 @@ func DecodeReturnTypeStub(blob []byte, sigIdx uint32, forceMode string) (stub []
 		}
 	}
 	if p >= sigEnd {
-		return nil, 0, "", fmt.Errorf("%w: truncated RetType in MethodDefSig", ErrIncompatibleVersion)
+		return nil, 0, "", fmt.Errorf("%w: truncated RetType in MethodDefSig", ErrIncompatibleMetadata)
 	}
 
 	elemType := blob[p]
@@ -472,26 +478,26 @@ func DecodeReturnTypeStub(blob []byte, sigIdx uint32, forceMode string) (stub []
 	case 0x0F, 0x18, 0x19, 0x1B:
 		return []byte{0x16, 0xD3, 0x2A}, 1, "nint (ldc.i4.0; conv.i; ret)", nil
 	}
-	return nil, 0, "", fmt.Errorf("%w: unsupported MethodDef return ELEMENT_TYPE 0x%02X", ErrIncompatibleVersion, elemType)
+	return nil, 0, "", fmt.Errorf("%w: unsupported MethodDef return ELEMENT_TYPE 0x%02X", ErrIncompatibleMetadata, elemType)
 }
 
 // LocateMethodDefs walks TypeDef (0x02) and MethodDef (0x06) CLI tables to locate
 // concrete CIL implementations matching methodName and optional typeFilter.
 func LocateMethodDefs(r io.ReaderAt, size int64, meta *CLIMetadata, methodName, typeFilter string) ([]MethodDefInfo, []byte, error) {
 	if meta == nil {
-		return nil, nil, fmt.Errorf("%w: CLI metadata is nil", ErrIncompatibleVersion)
+		return nil, nil, fmt.Errorf("%w: CLI metadata is nil", ErrIncompatibleMetadata)
 	}
 	tildeSpan, ok := meta.Streams["#~"]
 	if !ok {
 		tildeSpan, ok = meta.Streams["#-"]
 	}
 	if !ok {
-		return nil, nil, fmt.Errorf("%w: CLI metadata missing '#~' / '#-' tables stream", ErrIncompatibleVersion)
+		return nil, nil, fmt.Errorf("%w: CLI metadata missing '#~' / '#-' tables stream", ErrIncompatibleMetadata)
 	}
 	strSpan, hasStrings := meta.Streams["#Strings"]
 	blobSpan, hasBlob := meta.Streams["#Blob"]
 	if !hasStrings || !hasBlob {
-		return nil, nil, fmt.Errorf("%w: CLI metadata missing '#Strings' or '#Blob' heap", ErrIncompatibleVersion)
+		return nil, nil, fmt.Errorf("%w: CLI metadata missing '#Strings' or '#Blob' heap", ErrIncompatibleMetadata)
 	}
 
 	tilde, err := readStreamBytes(r, size, tildeSpan, "#~")
@@ -508,7 +514,7 @@ func LocateMethodDefs(r io.ReaderAt, size int64, meta *CLIMetadata, methodName, 
 	}
 
 	if len(tilde) < 24 {
-		return nil, nil, fmt.Errorf("%w: truncated CLI '#~' metadata table header", ErrIncompatibleVersion)
+		return nil, nil, fmt.Errorf("%w: truncated CLI '#~' metadata table header", ErrIncompatibleMetadata)
 	}
 	heapSizes := tilde[6]
 	validMask := binary.LittleEndian.Uint64(tilde[8:16])
@@ -531,7 +537,7 @@ func LocateMethodDefs(r io.ReaderAt, size int64, meta *CLIMetadata, methodName, 
 	for tblID := 0; tblID < 64; tblID++ {
 		if (validMask>>tblID)&1 != 0 {
 			if tp+4 > len(tilde) {
-				return nil, nil, fmt.Errorf("%w: truncated CLI table row-count array", ErrIncompatibleVersion)
+				return nil, nil, fmt.Errorf("%w: truncated CLI table row-count array", ErrIncompatibleMetadata)
 			}
 			rows[tblID] = binary.LittleEndian.Uint32(tilde[tp : tp+4])
 			tp += 4
@@ -539,7 +545,7 @@ func LocateMethodDefs(r io.ReaderAt, size int64, meta *CLIMetadata, methodName, 
 	}
 	if heapSizes&0x40 != 0 {
 		if tp+4 > len(tilde) {
-			return nil, nil, fmt.Errorf("%w: truncated CLI ExtraData header", ErrIncompatibleVersion)
+			return nil, nil, fmt.Errorf("%w: truncated CLI ExtraData header", ErrIncompatibleMetadata)
 		}
 		tp += 4
 	}
@@ -570,11 +576,11 @@ func LocateMethodDefs(r io.ReaderAt, size int64, meta *CLIMetadata, methodName, 
 			return "", nil
 		}
 		if int(idx) >= len(stringsHeap) {
-			return "", fmt.Errorf("%w: #Strings index 0x%X out of bounds", ErrIncompatibleVersion, idx)
+			return "", fmt.Errorf("%w: #Strings index 0x%X out of bounds", ErrIncompatibleMetadata, idx)
 		}
 		rel := bytes.IndexByte(stringsHeap[idx:], 0)
 		if rel < 0 {
-			return "", fmt.Errorf("%w: unterminated string in #Strings at 0x%X", ErrIncompatibleVersion, idx)
+			return "", fmt.Errorf("%w: unterminated string in #Strings at 0x%X", ErrIncompatibleMetadata, idx)
 		}
 		return string(stringsHeap[idx : int(idx)+rel]), nil
 	}
@@ -595,7 +601,7 @@ func LocateMethodDefs(r io.ReaderAt, size int64, meta *CLIMetadata, methodName, 
 	mdefOff64 := tdefEnd64 + int64(rows[0x03])*fptrRowSz + int64(rows[0x04])*fldRowSz + int64(rows[0x05])*mptrRowSz
 	mdefEnd64 := mdefOff64 + int64(rows[0x06])*mdefRowSz
 	if cursor < 0 || tdefOff64 < 0 || mdefOff64 < 0 || mdefEnd64 > int64(len(tilde)) {
-		return nil, nil, fmt.Errorf("%w: CLI MethodDef table extends beyond '#~' stream bounds", ErrIncompatibleVersion)
+		return nil, nil, fmt.Errorf("%w: CLI MethodDef table extends beyond '#~' stream bounds", ErrIncompatibleMetadata)
 	}
 	tdefOff := int(tdefOff64)
 	mdefOff := int(mdefOff64)
@@ -700,7 +706,7 @@ func LocateMethodDefs(r io.ReaderAt, size int64, meta *CLIMetadata, methodName, 
 		matched = ciHits
 	}
 	if len(matched) == 0 {
-		return nil, nil, fmt.Errorf("%w: unable to locate concrete CIL method %q", ErrIncompatibleVersion, methodName)
+		return nil, nil, fmt.Errorf("%w: unable to locate concrete CIL method %q", ErrIncompatibleMetadata, methodName)
 	}
 
 	seenRVA := make(map[uint32]struct{}, len(matched))
@@ -719,9 +725,9 @@ func LocateMethodDefs(r io.ReaderAt, size int64, meta *CLIMetadata, methodName, 
 // and constructs an equal-length zero-shift replacement plan.
 func BuildMethodPatchPlan(r io.ReaderAt, size int64, info MethodDefInfo, stub []byte, reqStack uint16, retLabel string) (MethodPatchPlan, error) {
 	if info.FileOffset < 0 || info.FileOffset >= info.SecEnd {
-		return MethodPatchPlan{}, fmt.Errorf("%w: method %s RVA 0x%X could not be mapped to file", ErrIncompatibleVersion, info.FullName, info.RVA)
+		return MethodPatchPlan{}, fmt.Errorf("%w: method %s RVA 0x%X could not be mapped to file", ErrIncompatibleMetadata, info.FullName, info.RVA)
 	}
-	firstByteBuf, err := readAtExact(r, size, info.FileOffset, 1)
+	firstByteBuf, err := ReadAtExact(r, size, info.FileOffset, 1)
 	if err != nil {
 		return MethodPatchPlan{}, err
 	}
@@ -734,9 +740,9 @@ func BuildMethodPatchPlan(r io.ReaderAt, size int64, info MethodDefInfo, stub []
 		origCodeSize := uint32(b0 >> 2)
 		totalLen := 1 + int(origCodeSize)
 		if info.FileOffset+int64(totalLen) > info.SecEnd {
-			return MethodPatchPlan{}, fmt.Errorf("%w: tiny method %s body (%d B) exceeds section bounds", ErrIncompatibleVersion, info.FullName, origCodeSize)
+			return MethodPatchPlan{}, fmt.Errorf("%w: tiny method %s body (%d B) exceeds section bounds", ErrIncompatibleMetadata, info.FullName, origCodeSize)
 		}
-		origSlice, err := readAtExact(r, size, info.FileOffset, totalLen)
+		origSlice, err := ReadAtExact(r, size, info.FileOffset, totalLen)
 		if err != nil {
 			return MethodPatchPlan{}, err
 		}
@@ -753,7 +759,7 @@ func BuildMethodPatchPlan(r io.ReaderAt, size int64, info MethodDefInfo, stub []
 			}, nil
 		}
 		if int(origCodeSize) < stubLen {
-			return MethodPatchPlan{}, fmt.Errorf("%w: tiny method %s body (%d B) smaller than required stub (%d B)", ErrIncompatibleVersion, info.FullName, origCodeSize, stubLen)
+			return MethodPatchPlan{}, fmt.Errorf("%w: tiny method %s body (%d B) smaller than required stub (%d B)", ErrIncompatibleMetadata, info.FullName, origCodeSize, stubLen)
 		}
 		newPayload := make([]byte, totalLen)
 		newPayload[0] = byte((stubLen << 2) | 0x02)
@@ -770,9 +776,9 @@ func BuildMethodPatchPlan(r io.ReaderAt, size int64, info MethodDefInfo, stub []
 
 	case 0x03: // CorILMethod_FatFormat
 		if info.FileOffset+12 > info.SecEnd {
-			return MethodPatchPlan{}, fmt.Errorf("%w: fat method %s header truncated at 0x%X", ErrIncompatibleVersion, info.FullName, info.FileOffset)
+			return MethodPatchPlan{}, fmt.Errorf("%w: fat method %s header truncated at 0x%X", ErrIncompatibleMetadata, info.FullName, info.FileOffset)
 		}
-		hdr, err := readAtExact(r, size, info.FileOffset, 12)
+		hdr, err := ReadAtExact(r, size, info.FileOffset, 12)
 		if err != nil {
 			return MethodPatchPlan{}, err
 		}
@@ -781,14 +787,14 @@ func BuildMethodPatchPlan(r io.ReaderAt, size int64, info MethodDefInfo, stub []
 		origCodeSize := binary.LittleEndian.Uint32(hdr[4:8])
 		hdrDwords := flagsAndSize >> 12
 		if hdrDwords != 3 {
-			return MethodPatchPlan{}, fmt.Errorf("%w: fat method %s unexpected header dwords %d", ErrIncompatibleVersion, info.FullName, hdrDwords)
+			return MethodPatchPlan{}, fmt.Errorf("%w: fat method %s unexpected header dwords %d", ErrIncompatibleMetadata, info.FullName, hdrDwords)
 		}
 		flags := flagsAndSize & 0x0FFF
 		totalLen := 12 + int64(origCodeSize)
 		if info.FileOffset+totalLen > info.SecEnd || totalLen > maxCLIStreamBytes {
-			return MethodPatchPlan{}, fmt.Errorf("%w: fat method %s body (%d B) exceeds section bounds", ErrIncompatibleVersion, info.FullName, origCodeSize)
+			return MethodPatchPlan{}, fmt.Errorf("%w: fat method %s body (%d B) exceeds section bounds", ErrIncompatibleMetadata, info.FullName, origCodeSize)
 		}
-		origSlice, err := readAtExact(r, size, info.FileOffset, int(totalLen))
+		origSlice, err := ReadAtExact(r, size, info.FileOffset, int(totalLen))
 		if err != nil {
 			return MethodPatchPlan{}, err
 		}
@@ -806,10 +812,10 @@ func BuildMethodPatchPlan(r io.ReaderAt, size int64, info MethodDefInfo, stub []
 			}, nil
 		}
 		if int(origCodeSize) < stubLen {
-			return MethodPatchPlan{}, fmt.Errorf("%w: fat method %s body (%d B) smaller than required stub (%d B)", ErrIncompatibleVersion, info.FullName, origCodeSize, stubLen)
+			return MethodPatchPlan{}, fmt.Errorf("%w: fat method %s body (%d B) smaller than required stub (%d B)", ErrIncompatibleMetadata, info.FullName, origCodeSize, stubLen)
 		}
 
-		newFlags := flags &^ (0x0008 | 0x0010) // Clear MoreSects (EH) and InitLocals
+		newFlags := flags &^ (0x0008 | 0x0010)
 		newMaxStack := maxStack
 		if reqStack > newMaxStack {
 			newMaxStack = reqStack
@@ -818,7 +824,7 @@ func BuildMethodPatchPlan(r io.ReaderAt, size int64, info MethodDefInfo, stub []
 		binary.LittleEndian.PutUint16(newPayload[0:2], (hdrDwords<<12)|newFlags)
 		binary.LittleEndian.PutUint16(newPayload[2:4], newMaxStack)
 		binary.LittleEndian.PutUint32(newPayload[4:8], uint32(stubLen))
-		binary.LittleEndian.PutUint32(newPayload[8:12], 0) // LocalVarSigTok = 0
+		binary.LittleEndian.PutUint32(newPayload[8:12], 0)
 		copy(newPayload[12:], stub)
 		return MethodPatchPlan{
 			Method:           info,
@@ -831,7 +837,7 @@ func BuildMethodPatchPlan(r io.ReaderAt, size int64, info MethodDefInfo, stub []
 		}, nil
 	}
 
-	return MethodPatchPlan{}, fmt.Errorf("%w: unrecognized CIL method header format bits 0x%02X for %s", ErrIncompatibleVersion, formatBits, info.FullName)
+	return MethodPatchPlan{}, fmt.Errorf("%w: unrecognized CIL method header format bits 0x%02X for %s", ErrIncompatibleMetadata, formatBits, info.FullName)
 }
 
 func allZeroBytes(b []byte) bool {

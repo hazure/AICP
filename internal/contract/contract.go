@@ -49,9 +49,12 @@ type ModuleDescriptor struct {
 	Name           string            `json:"name"`
 	Description    string            `json:"description"`
 	CapabilityType string            `json:"capabilityType"`
+	Version        string            `json:"version,omitempty"`
 	Priority       int               `json:"priority"`
 	Enabled        bool              `json:"enabled"`
 	Available      bool              `json:"available"`
+	Dependencies   []string          `json:"dependencies,omitempty"`
+	Source         string            `json:"source,omitempty"`
 	Metadata       map[string]string `json:"metadata,omitempty"`
 }
 
@@ -69,6 +72,9 @@ type ManifestAction struct {
 	Method          string            `json:"method,omitempty"`
 	RequiresBackup  bool              `json:"requiresBackup"`
 	SyncSHAManifest bool              `json:"syncShaManifest"`
+	DependsOn       []string          `json:"dependsOn,omitempty"`
+	Before          []string          `json:"before,omitempty"`
+	After           []string          `json:"after,omitempty"`
 	Params          map[string]string `json:"params,omitempty"`
 }
 

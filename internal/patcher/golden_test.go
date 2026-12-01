@@ -12,7 +12,10 @@ import (
 	"github.com/hazure/aicp/internal/compat"
 	"github.com/hazure/aicp/internal/contract"
 	"github.com/hazure/aicp/internal/manifest"
+	"github.com/hazure/aicp/internal/modules/builtin"
+	"github.com/hazure/aicp/internal/modules/shasync"
 	"github.com/hazure/aicp/internal/patcher"
+	"github.com/hazure/aicp/internal/registry"
 	"github.com/hazure/aicp/internal/storage"
 )
 
@@ -100,12 +103,21 @@ func TestGoldenPythonEquivalenceVerifyApplyRollback(t *testing.T) {
 	gameDir, unsafePath, asmPath, firstpassPath, shaPath := stageGoldenGameDir(t, hostRoot)
 
 	// Verify via Wine Z:\ mapped path to exercise cross-platform resolution end-to-end.
+	reg, err := registry.NewRegistry(registry.NewMemoryDisabledStore())
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	if err := builtin.RegisterAll(ctx, reg, nil, nil, nil); err != nil {
+		t.Fatalf("RegisterAll: %v", err)
+	}
 	resolver := storage.NewPathResolver(storage.ResolverConfig{
 		WineDrivePrefix: "Z:",
 		WineHostRoot:    hostRoot,
 	})
 	pipe := patcher.NewCorePipeline(patcher.CorePipelineOptions{
+		Registry: reg,
 		Resolver: resolver,
+		Sandbox:  storage.NewSandbox(resolver, storage.DefaultSandboxPolicy()),
 	})
 	verifier := compat.SHA256Verifier{}
 	wineGameDir := `Z:\Games\0.30i-AliceInCradle`
@@ -214,7 +226,16 @@ func TestGoldenEdgeCasesAndSHARefreshAction(t *testing.T) {
 	hostRoot := t.TempDir()
 	gameDir, _, asmPath, _, shaPath := stageGoldenGameDir(t, hostRoot)
 
-	pipe := patcher.NewCorePipeline(patcher.CorePipelineOptions{})
+	reg, err := registry.NewRegistry(registry.NewMemoryDisabledStore())
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	if err := builtin.RegisterAll(ctx, reg, nil, nil, nil); err != nil {
+		t.Fatalf("RegisterAll: %v", err)
+	}
+	pipe := patcher.NewCorePipeline(patcher.CorePipelineOptions{
+		Registry: reg,
+	})
 
 	// 1. Incompatible game version rejected before touching files.
 	if _, err := pipe.Apply(ctx, patcher.Request{
@@ -261,7 +282,7 @@ func TestGoldenEdgeCasesAndSHARefreshAction(t *testing.T) {
 		Actions: []contract.ManifestAction{
 			{
 				ID:             "refresh-sha",
-				Type:           patcher.ActionTypeSHASync,
+				Type:           shasync.ActionType,
 				Target:         "AliceInCradle_Data/StreamingAssets/_sha.txt",
 				RequiresBackup: true,
 			},

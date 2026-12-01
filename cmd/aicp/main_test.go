@@ -14,6 +14,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/hazure/aicp/internal/contract"
+	"github.com/hazure/aicp/internal/modules/unsafeassem"
 	"github.com/hazure/aicp/internal/patcher"
 )
 
@@ -138,7 +139,7 @@ func TestCLIVerifyApplyRollbackJSONEndToEnd(t *testing.T) {
 		t.Fatalf("MkdirAll saDir: %v", err)
 	}
 
-	unsafeOrig := buildCLISynthDLL(false, "XX", "IN", "Awake", 0x01, buildCLIUnsafeBody(0x70000001), patcher.DefaultSceneErrorString)
+	unsafeOrig := buildCLISynthDLL(false, "XX", "IN", "Awake", 0x01, buildCLIUnsafeBody(0x70000001), unsafeassem.DefaultSceneErrorString)
 	asmOrig := buildCLISynthDLL(true, "nel", "MosaicShower", "FnDrawMosaic", 0x02, []byte{0x17, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2A}, "")
 
 	unsafePath := filepath.Join(managed, "unsafeAssem.dll")
@@ -266,6 +267,173 @@ func TestCLIVerifyApplyRollbackJSONEndToEnd(t *testing.T) {
 	disEnv := decodeEnvelope(t, stdout.Bytes())
 	if disEnv.Error == nil || disEnv.Error.Code != "PATCHER_UNAVAILABLE" {
 		t.Fatalf("expected PATCHER_UNAVAILABLE, got %+v", disEnv)
+	}
+}
+
+func TestCLIModulesConfigHooksSandboxAndCyclicManifest(t *testing.T) {
+	hostRoot := t.TempDir()
+	gameDir := filepath.Join(hostRoot, "Games", "0.30i-AliceInCradle")
+	managed := filepath.Join(gameDir, "AliceInCradle_Data", "Managed")
+	saDir := filepath.Join(gameDir, "AliceInCradle_Data", "StreamingAssets")
+	if err := os.MkdirAll(managed, 0o755); err != nil {
+		t.Fatalf("MkdirAll managed: %v", err)
+	}
+	if err := os.MkdirAll(saDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll saDir: %v", err)
+	}
+
+	asmOrig := buildCLISynthDLL(true, "nel", "MosaicShower", "FnDrawMosaic", 0x02, []byte{0x17, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2A}, "")
+	asmPath := filepath.Join(managed, "Assembly-CSharp.dll")
+	if err := os.WriteFile(asmPath, asmOrig, 0o644); err != nil {
+		t.Fatalf("write asm: %v", err)
+	}
+	shaPath := filepath.Join(saDir, "_sha.txt")
+	if err := os.WriteFile(shaPath, []byte("Managed/Assembly-CSharp.dll\n"+sha256Hex(asmOrig)+"\n"), 0o644); err != nil {
+		t.Fatalf("write sha: %v", err)
+	}
+
+	// Write aicp_modules.json disabling patch-unsafe-assem and enabling diagnostic_logger hook.
+	modCfgPath := filepath.Join(hostRoot, "aicp_modules.json")
+	modCfgJSON := `{
+  "schemaVersion": 2,
+  "hooks": [
+    {
+      "id": "hook.diagnostic_logger",
+      "kind": "diagnostic_logger",
+      "enabled": true,
+      "priority": 100,
+      "blocking": false
+    }
+  ],
+  "modules": [
+    {
+      "id": "patch-unsafe-assem",
+      "kind": "il_binary_patch",
+      "version": "1.2.3",
+      "enabled": false,
+      "priority": 50
+    }
+  ]
+}`
+	if err := os.WriteFile(modCfgPath, []byte(modCfgJSON), 0o644); err != nil {
+		t.Fatalf("write modules config: %v", err)
+	}
+
+	lookup := func(string) (string, bool) { return "", false }
+
+	// 1. aicp modules --modules-config <path> --json reflects disabled state, version, dependencies, and config source.
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{"modules", "--modules-config", modCfgPath, "--json"}, &stdout, &stderr, lookup)
+	if code != 0 {
+		t.Fatalf("modules exit=%d stderr=%s", code, stderr.String())
+	}
+	env := decodeEnvelope(t, stdout.Bytes())
+	modsPayload := decodeData[contract.ModulesPayload](t, env)
+	var sawUnsafe, sawUnmosaic bool
+	for _, m := range modsPayload.Modules {
+		if m.ID == "patch-unsafe-assem" {
+			sawUnsafe = !m.Enabled && m.Version == "1.2.3" && strings.HasPrefix(m.Source, "config:")
+		}
+		if m.ID == "patch-unmosaic" {
+			sawUnmosaic = m.Enabled && len(m.Dependencies) == 1 && m.Dependencies[0] == "patch-unsafe-assem"
+		}
+	}
+	if !sawUnsafe || !sawUnmosaic {
+		t.Fatalf("unexpected modules payload: %+v", modsPayload.Modules)
+	}
+
+	// 2. Single-action unmosaic manifest succeeds even with patch-unsafe-assem disabled,
+	// and diagnostic_logger hook writes [HOOK] exclusively to stderr while stdout remains pure JSON.
+	unmosaicManifest := filepath.Join(hostRoot, "unmosaic_only.json")
+	if err := os.WriteFile(unmosaicManifest, []byte(`{
+  "schemaVersion": 2,
+  "id": "unmosaic-only",
+  "name": "Unmosaic Only",
+  "version": "1.0.0",
+  "category": "AICP",
+  "compatibleGameVersions": ["*"],
+  "sha256": "`+strings.Repeat("a", 64)+`",
+  "actions": [
+    {
+      "id": "act-unmosaic",
+      "type": "il_method_stub",
+      "target": "AliceInCradle_Data/Managed/Assembly-CSharp.dll",
+      "method": "FnDrawMosaic",
+      "requiresBackup": true,
+      "syncShaManifest": true
+    }
+  ],
+  "rollback": { "strategy": "restore_orig_backup", "backupSuffix": ".orig", "resyncSha": true }
+}`), 0o644); err != nil {
+		t.Fatalf("write unmosaic manifest: %v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(context.Background(), []string{"apply", "--modules-config", modCfgPath, "--manifest", unmosaicManifest, "--game-dir", gameDir, "--json"}, &stdout, &stderr, lookup)
+	if code != 0 {
+		t.Fatalf("apply with disabled peer exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	applyEnv := decodeEnvelope(t, stdout.Bytes())
+	if !applyEnv.Success || !strings.Contains(stderr.String(), "[HOOK] before apply") || !strings.Contains(stderr.String(), "[HOOK] after apply") {
+		t.Fatalf("expected [HOOK] diagnostics on stderr and clean JSON on stdout: stderr=%q env=%+v", stderr.String(), applyEnv)
+	}
+
+	// 3. Cyclic dependency manifest returns CYCLIC_DEPENDENCY JSON error.
+	cyclicManifest := filepath.Join(hostRoot, "cyclic.json")
+	if err := os.WriteFile(cyclicManifest, []byte(`{
+  "schemaVersion": 2,
+  "id": "cyclic",
+  "name": "Cyclic",
+  "version": "1.0.0",
+  "category": "AICP",
+  "compatibleGameVersions": ["*"],
+  "sha256": "`+strings.Repeat("a", 64)+`",
+  "actions": [
+    {"id": "a", "type": "il_method_stub", "target": "AliceInCradle_Data/Managed/Assembly-CSharp.dll", "dependsOn": ["b"]},
+    {"id": "b", "type": "il_binary_patch", "target": "AliceInCradle_Data/Managed/unsafeAssem.dll", "dependsOn": ["a"]}
+  ],
+  "rollback": { "strategy": "restore_orig_backup" }
+}`), 0o644); err != nil {
+		t.Fatalf("write cyclic manifest: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(context.Background(), []string{"verify", "--manifest", cyclicManifest, "--game-dir", gameDir, "--json"}, &stdout, &stderr, lookup)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for cyclic manifest")
+	}
+	cycEnv := decodeEnvelope(t, stdout.Bytes())
+	if cycEnv.Error == nil || cycEnv.Error.Code != "CYCLIC_DEPENDENCY" {
+		t.Fatalf("expected CYCLIC_DEPENDENCY, got %+v", cycEnv)
+	}
+
+	// 4. Protected system target triggers SANDBOX_VIOLATION JSON error.
+	sandboxManifest := filepath.Join(hostRoot, "sandbox_evil.json")
+	if err := os.WriteFile(sandboxManifest, []byte(`{
+  "schemaVersion": 2,
+  "id": "evil-sys",
+  "name": "Evil Sys",
+  "version": "1.0.0",
+  "category": "AICP",
+  "compatibleGameVersions": ["*"],
+  "sha256": "`+strings.Repeat("a", 64)+`",
+  "actions": [
+    {"id": "evil", "type": "il_method_stub", "target": "Windows/System32/kernel32.dll"}
+  ],
+  "rollback": { "strategy": "restore_orig_backup" }
+}`), 0o644); err != nil {
+		t.Fatalf("write sandbox manifest: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(context.Background(), []string{"verify", "--manifest", sandboxManifest, "--game-dir", gameDir, "--json"}, &stdout, &stderr, lookup)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for protected system path")
+	}
+	sbEnv := decodeEnvelope(t, stdout.Bytes())
+	if sbEnv.Error == nil || sbEnv.Error.Code != "SANDBOX_VIOLATION" {
+		t.Fatalf("expected SANDBOX_VIOLATION, got %+v", sbEnv)
 	}
 }
 

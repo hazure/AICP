@@ -16,18 +16,23 @@ import (
 // DefaultEnvPrefix is the environment variable namespace for AICP configuration overrides.
 const DefaultEnvPrefix = "AICP_"
 
+// DefaultModulesConfigName is the soft-coded default filename for runtime module overrides.
+const DefaultModulesConfigName = "aicp_modules.json"
+
 // Config holds soft-coded paths, runtime toggles, and registry controls.
 type Config struct {
-	GameDir         string            `json:"gameDir"`
-	GamesRoot       string            `json:"gamesRoot"`
-	ModsRoot        string            `json:"modsRoot"`
-	ConfigRoot      string            `json:"configRoot"`
-	LogsRoot        string            `json:"logsRoot"`
-	StubName        string            `json:"stubName"`
-	DisabledModules []string          `json:"disabledModules"`
-	WineDrivePrefix string            `json:"wineDrivePrefix"`
-	WineHostRoot    string            `json:"wineHostRoot"`
-	Extra           map[string]string `json:"extra,omitempty"`
+	GameDir           string            `json:"gameDir"`
+	GamesRoot         string            `json:"gamesRoot"`
+	ModsRoot          string            `json:"modsRoot"`
+	ConfigRoot        string            `json:"configRoot"`
+	LogsRoot          string            `json:"logsRoot"`
+	StubName          string            `json:"stubName"`
+	ModulesConfigPath string            `json:"modulesConfigPath"`
+	DisabledModules   []string          `json:"disabledModules"`
+	ProtectedPaths    []string          `json:"protectedPaths,omitempty"`
+	WineDrivePrefix   string            `json:"wineDrivePrefix"`
+	WineHostRoot      string            `json:"wineHostRoot"`
+	Extra             map[string]string `json:"extra,omitempty"`
 }
 
 // LoadOptions configures soft-coded config loading and env resolution.
@@ -41,16 +46,18 @@ type LoadOptions struct {
 // DefaultConfig returns relative, platform-neutral baseline settings.
 func DefaultConfig() Config {
 	return Config{
-		GameDir:         "",
-		GamesRoot:       "Games",
-		ModsRoot:        "Mods",
-		ConfigRoot:      "config",
-		LogsRoot:        "logs",
-		StubName:        "stub.exe",
-		DisabledModules: []string{},
-		WineDrivePrefix: "Z:",
-		WineHostRoot:    "",
-		Extra:           map[string]string{},
+		GameDir:           "",
+		GamesRoot:         "Games",
+		ModsRoot:          "Mods",
+		ConfigRoot:        "config",
+		LogsRoot:          "logs",
+		StubName:          "stub.exe",
+		ModulesConfigPath: DefaultModulesConfigName,
+		DisabledModules:   []string{},
+		ProtectedPaths:    []string{},
+		WineDrivePrefix:   "Z:",
+		WineHostRoot:      "",
+		Extra:             map[string]string{},
 	}
 }
 
@@ -132,8 +139,14 @@ func mergeJSONConfig(cfg *Config, raw []byte) error {
 	if fileCfg.StubName != "" {
 		cfg.StubName = fileCfg.StubName
 	}
+	if fileCfg.ModulesConfigPath != "" {
+		cfg.ModulesConfigPath = fileCfg.ModulesConfigPath
+	}
 	if len(fileCfg.DisabledModules) > 0 {
 		cfg.DisabledModules = append([]string(nil), fileCfg.DisabledModules...)
+	}
+	if len(fileCfg.ProtectedPaths) > 0 {
+		cfg.ProtectedPaths = append([]string(nil), fileCfg.ProtectedPaths...)
 	}
 	if fileCfg.WineDrivePrefix != "" {
 		cfg.WineDrivePrefix = fileCfg.WineDrivePrefix
@@ -165,8 +178,22 @@ func applyEnvOverrides(cfg *Config, prefix string, lookup func(string) (string, 
 	applyStr(prefix+"CONFIG_ROOT", &cfg.ConfigRoot)
 	applyStr(prefix+"LOGS_ROOT", &cfg.LogsRoot)
 	applyStr(prefix+"STUB_NAME", &cfg.StubName)
+	applyStr(prefix+"MODULES_CONFIG", &cfg.ModulesConfigPath)
 	applyStr(prefix+"WINE_DRIVE_PREFIX", &cfg.WineDrivePrefix)
 	applyStr(prefix+"WINE_HOST_ROOT", &cfg.WineHostRoot)
+
+	if rawProt, ok := lookup(prefix + "PROTECTED_PATHS"); ok {
+		parts := strings.Split(rawProt, ",")
+		var cleaned []string
+		for _, p := range parts {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				cleaned = append(cleaned, trimmed)
+			}
+		}
+		if len(cleaned) > 0 {
+			cfg.ProtectedPaths = cleaned
+		}
+	}
 
 	if rawDis, ok := lookup(prefix + "DISABLED_MODULES"); ok {
 		parts := strings.Split(rawDis, ",")

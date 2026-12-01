@@ -1,5 +1,6 @@
-// Package patcher implements the extensible patch pipeline (Verify, Apply, Rollback),
-// PE32/PE32+ & ECMA-335 IL patchers, SHA-256 synchronization, and R3/R4 stage hooks.
+// Package patcher defines the decoupled patch pipeline (Verify, Apply, Rollback),
+// pluggable ActionHandler/ModuleFactory contracts, lifecycle StageHook chains,
+// and R4 optimization extension points without hardcoding concrete patch logic.
 package patcher
 
 import (
@@ -7,10 +8,11 @@ import (
 	"fmt"
 
 	"github.com/hazure/aicp/internal/contract"
+	"github.com/hazure/aicp/internal/manifest"
 	"github.com/hazure/aicp/internal/registry"
 )
 
-// CapabilityTypePatcher is the default capability type used by patcher modules in Registry.
+// CapabilityTypePatcher is the default capability type used by patcher pipeline modules in Registry.
 const CapabilityTypePatcher = "patcher"
 
 // DefaultPatcherID identifies the production AICP core patch pipeline in Registry.
@@ -43,36 +45,31 @@ type StepResult struct {
 
 // Result summarizes an Apply, Verify, or Rollback pipeline invocation.
 type Result struct {
-	PatcherID      string                      `json:"patcherId"`
-	Stage          Stage                       `json:"stage"`
-	Success        bool                        `json:"success"`
-	GameDir        string                      `json:"gameDir"`
-	PatchID        string                      `json:"patchId"`
-	PatchVersion   string                      `json:"patchVersion"`
-	DryRun         bool                        `json:"dryRun"`
-	VerifiedCount  int                         `json:"verifiedCount,omitempty"`
-	ChangedCount   int                         `json:"changedCount,omitempty"`
-	RestoredCount  int                         `json:"restoredCount,omitempty"`
-	Files          []contract.FileChangeDetail `json:"files"`
-	Steps          []StepResult                `json:"steps"`
-	SHASummary     *contract.SHASummary        `json:"shaSummary,omitempty"`
-	BackupDir      string                      `json:"backupDir,omitempty"`
-	AutoRolledBack bool                        `json:"autoRolledBack,omitempty"`
-	DurationMs     int64                       `json:"durationMs"`
+	PatcherID       string                      `json:"patcherId"`
+	Stage           Stage                       `json:"stage"`
+	Success         bool                        `json:"success"`
+	GameDir         string                      `json:"gameDir"`
+	PatchID         string                      `json:"patchId"`
+	PatchVersion    string                      `json:"patchVersion"`
+	DryRun          bool                        `json:"dryRun"`
+	VerifiedCount   int                         `json:"verifiedCount,omitempty"`
+	ChangedCount    int                         `json:"changedCount,omitempty"`
+	RestoredCount   int                         `json:"restoredCount,omitempty"`
+	Files           []contract.FileChangeDetail `json:"files"`
+	Steps           []StepResult                `json:"steps"`
+	SHASummary      *contract.SHASummary        `json:"shaSummary,omitempty"`
+	BackupDir       string                      `json:"backupDir,omitempty"`
+	AutoRolledBack  bool                        `json:"autoRolledBack,omitempty"`
+	Warnings        []string                    `json:"warnings,omitempty"`
+	ExecutionLayers []manifest.ActionLayer      `json:"executionLayers,omitempty"`
+	DurationMs      int64                       `json:"durationMs"`
 }
 
-// Pipeline defines the core contract for R2 patching/verification/rollback implementations.
+// Pipeline defines the core contract for patching/verification/rollback implementations.
 type Pipeline interface {
 	Verify(ctx context.Context, req Request) (Result, error)
 	Apply(ctx context.Context, req Request) (Result, error)
 	Rollback(ctx context.Context, req Request) (Result, error)
-}
-
-// StageHook reserves extension points for R3 rollback orchestration and R4 v8 pipeline optimizations.
-type StageHook interface {
-	HookID() string
-	BeforeStage(ctx context.Context, stage Stage, req *Request) error
-	AfterStage(ctx context.Context, stage Stage, req *Request, res *Result) error
 }
 
 // Module binds a Pipeline implementation into internal/registry.Capability.
@@ -80,6 +77,7 @@ type Module struct {
 	id          string
 	name        string
 	description string
+	version     string
 	priority    int
 	pipeline    Pipeline
 	availProbe  func(context.Context) (bool, error)
@@ -104,6 +102,7 @@ func NewModule(
 		id:          id,
 		name:        name,
 		description: description,
+		version:     "1.0.0",
 		priority:    priority,
 		pipeline:    pipeline,
 		availProbe:  availProbe,
@@ -126,6 +125,15 @@ func (m *Module) CapabilityType() string { return CapabilityTypePatcher }
 // Priority returns the scheduling priority within Registry.
 func (m *Module) Priority() int { return m.priority }
 
+// Version returns the pipeline module version.
+func (m *Module) Version() string { return m.version }
+
+// Dependencies returns pipeline dependencies (none).
+func (m *Module) Dependencies() []string { return nil }
+
+// Source returns the registration source label.
+func (m *Module) Source() string { return "builtin" }
+
 // IsAvailable probes runtime readiness.
 func (m *Module) IsAvailable(ctx context.Context) (bool, error) { return m.availProbe(ctx) }
 
@@ -141,8 +149,10 @@ func (m *Module) Metadata() map[string]string { return m.metadata }
 // Pipeline returns the underlying patch execution pipeline.
 func (m *Module) Pipeline() Pipeline { return m.pipeline }
 
-// Ensure Module satisfies registry.Capability and registry.MetadataProvider at compile time.
 var (
-	_ registry.Capability       = (*Module)(nil)
-	_ registry.MetadataProvider = (*Module)(nil)
+	_ registry.Capability         = (*Module)(nil)
+	_ registry.MetadataProvider   = (*Module)(nil)
+	_ registry.VersionProvider    = (*Module)(nil)
+	_ registry.DependencyProvider = (*Module)(nil)
+	_ registry.SourceProvider     = (*Module)(nil)
 )

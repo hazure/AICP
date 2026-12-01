@@ -38,9 +38,12 @@ type ModuleStatus struct {
 	Name           string            `json:"name"`
 	Description    string            `json:"description"`
 	CapabilityType string            `json:"capabilityType"`
+	Version        string            `json:"version,omitempty"`
 	Priority       int               `json:"priority"`
 	Enabled        bool              `json:"enabled"`
 	Available      bool              `json:"available"`
+	Dependencies   []string          `json:"dependencies,omitempty"`
+	Source         string            `json:"source,omitempty"`
 	ProbeError     string            `json:"probeError,omitempty"`
 	Metadata       map[string]string `json:"metadata,omitempty"`
 }
@@ -48,6 +51,21 @@ type ModuleStatus struct {
 // MetadataProvider is an optional interface modules may implement to expose diagnostic metadata.
 type MetadataProvider interface {
 	Metadata() map[string]string
+}
+
+// VersionProvider is an optional interface modules may implement to expose semantic version info.
+type VersionProvider interface {
+	Version() string
+}
+
+// DependencyProvider is an optional interface modules may implement to declare module dependencies.
+type DependencyProvider interface {
+	Dependencies() []string
+}
+
+// SourceProvider is an optional interface modules may implement to report loading source ("builtin", config path, etc.).
+type SourceProvider interface {
+	Source() string
 }
 
 // DisabledStore persists the set of disabled module IDs across runs.
@@ -331,6 +349,37 @@ func (r *Registry) Resolve(ctx context.Context, capabilityType string) (Capabili
 	return nil, nil
 }
 
+// ResolveAll returns all enabled and available capabilities matching capabilityType sorted by priority.
+func (r *Registry) ResolveAll(ctx context.Context, capabilityType string) ([]Capability, error) {
+	r.mu.RLock()
+	candidates := make([]Capability, 0, len(r.modules))
+	for _, m := range r.modules {
+		if m.CapabilityType() == capabilityType && !r.disabled[m.ID()] {
+			candidates = append(candidates, m)
+		}
+	}
+	r.mu.RUnlock()
+
+	sortCapabilities(candidates)
+
+	available := make([]Capability, 0, len(candidates))
+	var probeErrors []string
+	for _, m := range candidates {
+		ok, err := m.IsAvailable(ctx)
+		if err != nil {
+			probeErrors = append(probeErrors, fmt.Sprintf("%s: %v", m.ID(), err))
+			continue
+		}
+		if ok {
+			available = append(available, m)
+		}
+	}
+	if len(available) == 0 && len(probeErrors) > 0 {
+		return nil, fmt.Errorf("no available module for %q (probe failures: %s)", capabilityType, strings.Join(probeErrors, "; "))
+	}
+	return available, nil
+}
+
 // Statuses returns sorted snapshots of registered capabilities, optionally filtered by capabilityType.
 func (r *Registry) Statuses(ctx context.Context, capabilityType string) []ModuleStatus {
 	r.mu.RLock()
@@ -358,11 +407,7 @@ func (r *Registry) Statuses(ctx context.Context, capabilityType string) []Module
 			avail = false
 			probeErr = err.Error()
 		}
-		var meta map[string]string
-		if mp, ok := m.(MetadataProvider); ok {
-			meta = mp.Metadata()
-		}
-		statuses = append(statuses, ModuleStatus{
+		st := ModuleStatus{
 			ID:             m.ID(),
 			Name:           m.Name(),
 			Description:    m.Description(),
@@ -370,9 +415,22 @@ func (r *Registry) Statuses(ctx context.Context, capabilityType string) []Module
 			Priority:       m.Priority(),
 			Enabled:        !disabledCopy[m.ID()],
 			Available:      avail,
+			Source:         "builtin",
 			ProbeError:     probeErr,
-			Metadata:       meta,
-		})
+		}
+		if mp, ok := m.(MetadataProvider); ok {
+			st.Metadata = mp.Metadata()
+		}
+		if vp, ok := m.(VersionProvider); ok {
+			st.Version = vp.Version()
+		}
+		if dp, ok := m.(DependencyProvider); ok {
+			st.Dependencies = append([]string(nil), dp.Dependencies()...)
+		}
+		if sp, ok := m.(SourceProvider); ok && strings.TrimSpace(sp.Source()) != "" {
+			st.Source = sp.Source()
+		}
+		statuses = append(statuses, st)
 	}
 	return statuses
 }

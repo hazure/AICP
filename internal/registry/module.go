@@ -11,7 +11,10 @@ type FuncModuleSpec struct {
 	Name           string
 	Description    string
 	CapabilityType string
+	Version        string
 	Priority       int
+	Dependencies   []string
+	Source         string
 	Probe          func(context.Context) (bool, error)
 	OnRegisterFn   func(context.Context) error
 	OnUnregisterFn func(context.Context) error
@@ -39,6 +42,11 @@ func (m *FuncModule) Name() string           { return m.spec.Name }
 func (m *FuncModule) Description() string    { return m.spec.Description }
 func (m *FuncModule) CapabilityType() string { return m.spec.CapabilityType }
 func (m *FuncModule) Priority() int          { return m.spec.Priority }
+func (m *FuncModule) Version() string        { return m.spec.Version }
+func (m *FuncModule) Dependencies() []string {
+	return append([]string(nil), m.spec.Dependencies...)
+}
+func (m *FuncModule) Source() string { return m.spec.Source }
 
 func (m *FuncModule) IsAvailable(ctx context.Context) (bool, error) {
 	if m.spec.Probe == nil {
