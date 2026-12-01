@@ -39,6 +39,7 @@ type Config struct {
 	Concurrency       int               `json:"concurrency,omitempty"`
 	StreamBufferSize  int               `json:"streamBufferSize,omitempty"`
 	EnableProgress    bool              `json:"enableProgress,omitempty"`
+	Runtime           RuntimeEnvConfig  `json:"runtime,omitempty"`
 	Extra             map[string]string `json:"extra,omitempty"`
 }
 
@@ -71,6 +72,7 @@ func DefaultConfig() Config {
 		Concurrency:       workers,
 		StreamBufferSize:  perf.DefaultBufferSize,
 		EnableProgress:    false,
+		Runtime:           DefaultRuntimeEnvConfig(),
 		Extra:             map[string]string{},
 	}
 }
@@ -192,6 +194,7 @@ func mergeConfigFields(cfg *Config, fileCfg Config) {
 	if fileCfg.EnableProgress {
 		cfg.EnableProgress = true
 	}
+	mergeRuntimeEnvConfig(&cfg.Runtime, fileCfg.Runtime)
 	for k, v := range fileCfg.Extra {
 		if cfg.Extra == nil {
 			cfg.Extra = map[string]string{}
@@ -260,4 +263,6 @@ func applyEnvOverrides(cfg *Config, prefix string, lookup func(string) (string, 
 			cfg.DisabledModules = cleaned
 		}
 	}
+
+	applyRuntimeEnvOverrides(&cfg.Runtime, prefix, lookup)
 }
