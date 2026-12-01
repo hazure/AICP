@@ -47,11 +47,11 @@
       "required": false,
       "tolerant": true,
       "targetDir": "deps/wine",
-      "archiveName": "aicp-wine-fex-arm64-proot-ubuntu2404-11.16.tar.gz",
-      "url": "https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-proot-ubuntu2404-11.16.tar.gz",
+      "archiveName": "aicp-wine-fex-arm64-proot-bookworm-11.16.tar.gz",
+      "url": "https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-proot-bookworm-11.16.tar.gz",
       "mirrors": [
-        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-proot-ubuntu2404-11.16.tar.gz",
-        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-proot-ubuntu2404-11.16.tar.gz"
+        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-proot-bookworm-11.16.tar.gz",
+        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-proot-bookworm-11.16.tar.gz"
       ],
       "sha256": "",
       "sha256Sidecar": true,
@@ -64,13 +64,14 @@
       ],
       "metadataOnly": {
         "ciWorkflow": ".github/workflows/build-wine-arm64.yml",
+        "ciRunner": "ubuntu-24.04-arm",
+        "ciBaseImage": "debian:bookworm-slim",
         "releaseRepo": "https://github.com/hazure/AICP/releases",
         "releaseTag": "wine-arm64-hangover-11.16",
-        "bionicNdkVariantUrl": "https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-bionic-ndk-11.16.tar.gz",
-        "containerQemuVariantUrl": "https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-container-qemu-arm64-11.16.tar.gz",
+        "bookwormDebVariantUrl": "https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-bookworm-deb-11.16.tar.gz",
         "upstreamSource": "https://github.com/AndreRH/hangover/releases/tag/hangover-11.16",
         "fexArm64ecGuide": "https://github.com/FEX-Emu/FEX/wiki/Development:ARM64EC",
-        "notes": "Self-hosted CI archive includes Wine ARM64 ELF runtime + libarm64ecfex.dll + libwow64fex.dll + BUILD_METADATA.json. Tolerant before first manual workflow_dispatch release; see wine-fex-dlls entry for immediate upstream PE DLL fallback."
+        "notes": "Self-hosted CI archive built natively on ubuntu-24.04-arm inside debian:bookworm-slim. Includes Wine ARM64 ELF runtime + libarm64ecfex.dll + libwow64fex.dll + BUILD_METADATA.json. Tolerant before first manual workflow_dispatch release; see wine-fex-dlls entry for immediate upstream PE DLL fallback."
       }
     },
     {
