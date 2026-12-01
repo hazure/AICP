@@ -73,21 +73,24 @@ AICP_GITHUB_MIRROR="https://ghfast.top/" AICP_MIRROR_FIRST=1 ./scripts/fetch_dep
 
 仓库在 [.github/workflows/build-wine-arm64.yml](file:///data/data/com.termux/files/home/aicp/.github/workflows/build-wine-arm64.yml) 提供**严格仅限手动触发**（`on: workflow_dispatch:`，严禁任何 `push` / `pull_request` / `schedule` 自动触发）的云端编译工作流：
 
-1. **构建模式选择（`target_mode`）**：
-   - `proot-ubuntu2404`（默认推荐）：在 Docker 中复用 Hangover 官方 `ubuntu2404` / `ubuntu2204` 容器交叉编译配方，产出 ARM64 `hangover-wine` 与 `libarm64ecfex.dll` / `libwow64fex.dll`，解包规整为可重定位便携目录后打包 `aicp-wine-fex-arm64-proot-ubuntu2404-<ver>.tar.gz`（适合 Termux PRoot / `proot-distro` Ubuntu 24.04 直接解压运行）。
-   - `container-qemu-arm64`：结合 `docker/setup-qemu-action@v3`（在 `ubuntu-latest` 启用 ARM64 用户态模拟，或直接调度原生 ARM64 Runner `ubuntu-24.04-arm`）与 `ubuntu:24.04` ARM64 容器执行 `configure` / `make` / CMake MinGW 构建（容器化退路，防交叉编译环境变量死锁）。
-   - `bionic-ndk`：先编出宿主机 Wine 工具链（`__tooldeps__` 与 `nls`），再调用 Runner 上的 Android NDK（`aarch64-linux-android28-clang`）编译面向 Bionic libc 的无头 Wine ELF，并联动 Docker `fexpe` / `fexpeec` 产出 PE 模块。
-2. **手动触发方式**：
-   - Web UI：打开 GitHub 仓库 `Actions` → `Build ARM64 Wine & FEX Runtime` → `Run workflow`，按需选择 `hangover_ref`、`target_mode`、`runner_type`、`release_tag`（默认 `wine-arm64-hangover-11.16`）。
+1. **原生 ARM64 Runner 与极致磁盘/速度优化**：
+   - 固定调度原生 ARM64 Runner `ubuntu-24.04-arm`（无需 QEMU 用户态模拟或跨架构双份宿主机工具链编译）。
+   - `checkout` 后立即清理宿主机无用大型目录（`/usr/share/dotnet`、`/usr/local/lib/android`、`/opt/ghc`、`/usr/local/share/boost`、`/usr/share/swift`、`/opt/hostedtoolcache/CodeQL`、`/usr/local/julia*` 及旧 Docker 缓存），并在构建完成各阶段即时删除中间编译目录。
+   - 默认基础镜像采用 `debian:bookworm-slim`（内含 `apt-cache` 动态包名兼容适配，如自动处理 `libgnutls30-dev -> libgnutls28-dev`、`libfreetype6-dev -> libfreetype-dev`、`libfontconfig1-dev -> libfontconfig-dev`、`libgl1-mesa-dev -> libgl-dev`、`libncurses6-dev -> libncurses-dev`），仅拉取单一原生 `llvm-mingw-*-ucrt-ubuntu-22.04-aarch64` 工具链（约 74 MiB）。
+2. **构建模式选择（`target_mode`）**：
+   - `proot-bookworm`（默认推荐）：在 `debian:bookworm-slim` 容器内直接原生编译 Hangover ARM64 Wine 与 `libwow64fex.dll`/`libarm64ecfex.dll`，跳过冗余 `.deb` 打包开销，产出最小化便携目录 `aicp-wine-fex-arm64-proot-bookworm-<ver>.tar.gz`（适合 Termux PRoot / `proot-distro` Debian/Ubuntu ARM64 直接解压使用）。
+   - `bookworm-deb`：在 `debian:bookworm-slim` 内生成适配原生 ARM64 的 `debian/rules` 并执行 `dpkg-buildpackage -d -b -us -uc -ui`，同步保留 `.deb` 并规整为便携 `.tar.gz`。
+3. **手动触发方式**：
+   - Web UI：打开 GitHub 仓库 `Actions` → `Build ARM64 Wine & FEX Runtime` → `Run workflow`，按需调整 `hangover_ref`、`target_mode`、`container_image`（默认 `debian:bookworm-slim`）、`release_tag`（默认 `wine-arm64-hangover-11.16`）。
    - GitHub CLI 命令行：
      ```sh
      gh workflow run build-wine-arm64.yml \
        -f hangover_ref=hangover-11.16 \
-       -f target_mode=proot-ubuntu2404 \
-       -f runner_type=ubuntu-latest \
+       -f target_mode=proot-bookworm \
+       -f container_image=debian:bookworm-slim \
        -f release_tag=wine-arm64-hangover-11.16
      ```
-3. **发布后本地拉取与 SHA-256 固化**：
+4. **发布后本地拉取与 SHA-256 固化**：
    - 工作流打包校验 ELF（`aarch64`）与 PE DLL 后，自动上传 `aicp-wine-fex-arm64-*.tar.gz` 及其 `.sha256` 校验文件到目标 Release。
    - **首次发布后即可立即执行**：
      ```sh
