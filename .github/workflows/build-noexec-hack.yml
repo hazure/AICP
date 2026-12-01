@@ -1,0 +1,50 @@
+name: Build libnoexec_hack.so (ARM64 glibc)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Target GitHub Release tag to attach libnoexec_hack.so"
+        required: false
+        default: "wine-arm64-hangover-11.16"
+  push:
+    paths:
+      - "native/noexec_hack.c"
+      - ".github/workflows/build-noexec-hack.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-noexec-hack:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install aarch64-linux-gnu-gcc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Cross-compile libnoexec_hack.so
+        run: |
+          aarch64-linux-gnu-gcc -O2 -shared -fPIC -Wall -Wextra -Werror \
+            -o libnoexec_hack.so native/noexec_hack.c
+          file libnoexec_hack.so
+          aarch64-linux-gnu-readelf -d libnoexec_hack.so | grep -E "NEEDED|SONAME" || true
+          aarch64-linux-gnu-readelf --version-info libnoexec_hack.so | grep -E "GLIBC_" || true
+          sha256sum libnoexec_hack.so
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libnoexec_hack-arm64-glibc
+          path: libnoexec_hack.so
+
+      - name: Upload libnoexec_hack.so to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'wine-arm64-hangover-11.16' }}
+        run: |
+          gh release upload "${RELEASE_TAG}" libnoexec_hack.so --clobber
