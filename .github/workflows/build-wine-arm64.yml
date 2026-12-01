@@ -33,6 +33,16 @@ on:
         required: true
         default: '20260826'
         type: string
+      max_jobs:
+        description: 'Override max parallel build jobs (0 = auto memory-aware OOM-safe limit)'
+        required: true
+        default: '0'
+        type: string
+      enable_swap:
+        description: 'Create temporary 4 GiB swap cushion if >= 18 GiB disk free (mitigates C++/lld OOM)'
+        required: true
+        default: true
+        type: boolean
       release_tag:
         description: 'GitHub Release tag in this repository to publish the .tar.gz asset'
         required: true
@@ -88,6 +98,34 @@ jobs:
           echo "=== Disk usage AFTER cleanup ==="
           df -h /
 
+      - name: Provision disk-aware swap cushion for OOM safety
+        if: inputs.enable_swap
+        shell: bash
+        run: |
+          set -euo pipefail
+          AVAIL_GB="$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')"
+          SWAP_KB="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)"
+          MEM_MB="$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo)"
+          echo "[INFO] Runner RAM=${MEM_MB} MiB, Swap=$((SWAP_KB / 1024)) MiB, FreeDisk=${AVAIL_GB} GiB"
+          if (( SWAP_KB >= 2097152 )); then
+            echo "[INFO] Sufficient swap already configured; skipping swapfile creation."
+            echo "CREATED_SWAPFILE=0" >> "${GITHUB_ENV}"
+          elif (( AVAIL_GB < 18 )); then
+            echo "[WARN] Free disk (${AVAIL_GB} GiB) < 18 GiB; skipping 4 GiB swapfile to preserve build space." >&2
+            echo "CREATED_SWAPFILE=0" >> "${GITHUB_ENV}"
+          else
+            echo "[INFO] Provisioning 4 GiB temporary /swapfile to guard against C++/lld OOM spikes..."
+            if ! sudo fallocate -l 4G /swapfile; then
+              sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
+            fi
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+            sudo sysctl -w vm.swappiness=20
+            echo "CREATED_SWAPFILE=1" >> "${GITHUB_ENV}"
+            free -h
+          fi
+
       - name: Validate workflow inputs and native ARM64 environment
         shell: bash
         run: |
@@ -97,6 +135,10 @@ jobs:
           test -n "${{ inputs.container_image }}"
           test -n "${{ inputs.llvm_mingw_version }}"
           test -n "${{ inputs.release_tag }}"
+          if ! [[ "${{ inputs.max_jobs }}" =~ ^[0-9]+$ ]]; then
+            echo "[ERROR] max_jobs must be a non-negative integer, got: ${{ inputs.max_jobs }}" >&2
+            exit 1
+          fi
 
           HOST_ARCH="$(uname -m)"
           echo "[INFO] Runner host architecture: ${HOST_ARCH}"
@@ -134,6 +176,7 @@ jobs:
           ARG BASE_IMAGE=debian:bookworm-slim
           FROM ${BASE_IMAGE}
 
+          # Debian slim defaults /bin/sh to dash (which rejects `set -o pipefail`).
           SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
           ARG LLVMMINGW_VER=20260826
@@ -141,65 +184,88 @@ jobs:
           ENV DEBIAN_FRONTEND=noninteractive
 
           # Adaptive Debian Bookworm dependency installation:
-          # Uses canonical Bookworm arm64 package names (no Ubuntu-only -arm64-cross or t64 names)
-          # and translates legacy/Ubuntu package aliases dynamically via apt-cache if overridden.
-          RUN apt-get update; \
+          # - Uses canonical Bookworm arm64 package names (omitting Ubuntu 24.04 t64 & x86_64-to-arm64 cross packages).
+          # - Supports pipe-delimited candidate preference lists + alias fallback via `apt-cache show`,
+          #   emitting explicit [ADAPT] logs on fallback and failing loudly if a dependency is missing.
+          RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update; \
             resolve_pkg() { \
-              local req="$1"; \
-              if apt-cache show "${req}" >/dev/null 2>&1; then \
-                echo "${req}"; \
-                return 0; \
-              fi; \
+              local spec="$1"; \
+              local primary="${spec%%|*}"; \
+              local IFS='|'; \
+              read -ra cands <<< "${spec}"; \
+              local c; \
+              for c in "${cands[@]}"; do \
+                if apt-cache show "${c}" >/dev/null 2>&1; then \
+                  if [[ "${c}" != "${primary}" ]]; then \
+                    echo "[ADAPT] Package fallback: ${primary} -> ${c}" >&2; \
+                  fi; \
+                  echo "${c}"; \
+                  return 0; \
+                fi; \
+              done; \
               local alt=""; \
-              case "${req}" in \
-                libgnutls30-dev) alt="libgnutls28-dev" ;; \
+              case "${primary}" in \
+                libgnutls30-dev|libgnutls-dev) alt="libgnutls28-dev" ;; \
                 libfreetype6-dev) alt="libfreetype-dev" ;; \
                 libfontconfig1-dev) alt="libfontconfig-dev" ;; \
                 libgl1-mesa-dev) alt="libgl-dev" ;; \
+                libegl1-mesa-dev) alt="libegl-dev" ;; \
                 libncurses6-dev|libncurses5-dev) alt="libncurses-dev" ;; \
                 libasound2t64) alt="libasound2" ;; \
                 libglib2.0-0t64) alt="libglib2.0-0" ;; \
+                libssl3t64) alt="libssl3" ;; \
+                libjpeg8-dev|libjpeg62-turbo-dev) alt="libjpeg-dev" ;; \
+                libopencl-dev) alt="ocl-icd-opencl-dev" ;; \
+                libgphoto2-6-dev) alt="libgphoto2-dev" ;; \
+                libldap2-dev) alt="libldap-dev" ;; \
+                libstdc++-13-dev|libstdc++-14-dev) alt="libstdc++-12-dev" ;; \
                 pkg-config) alt="pkgconf" ;; \
               esac; \
-              if [ -n "${alt}" ] && apt-cache show "${alt}" >/dev/null 2>&1; then \
-                echo "[INFO] Adapted package name: ${req} -> ${alt}" >&2; \
+              if [[ -n "${alt}" ]] && apt-cache show "${alt}" >/dev/null 2>&1; then \
+                echo "[ADAPT] Debian Bookworm alias: ${primary} -> ${alt}" >&2; \
                 echo "${alt}"; \
                 return 0; \
               fi; \
-              echo "[ERROR] Required Debian package not found in apt index: ${req}" >&2; \
+              echo "[ERROR] Required package unresolved in apt index: ${spec}" >&2; \
               return 1; \
             }; \
-            RAW_PKGS=" \
-              ca-certificates curl git xz-utils file python3 \
-              build-essential binutils gcc g++ clang llvm lld \
-              cmake ninja-build pkg-config make autoconf automake libtool \
-              flex bison nasm gettext zlib1g-dev \
-              libx11-dev libxext-dev libxrender-dev libxrandr-dev libxcursor-dev \
-              libxinerama-dev libxcomposite-dev libxfixes-dev libxi-dev libxcb1-dev \
-              libxshmfence-dev libxxf86vm-dev libxkbcommon-dev libxkbregistry-dev \
-              libwayland-dev wayland-protocols libwayland-bin \
-              libfreetype-dev libfontconfig-dev libgnutls28-dev \
-              libgl-dev libvulkan-dev libepoxy-dev libsdl2-dev \
-              libasound2-dev libpulse-dev libdbus-1-dev libudev-dev libunwind-dev \
-              libkrb5-dev libcups2-dev libusb-1.0-0-dev libv4l-dev \
-              libglib2.0-dev libltdl-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-              libpcap-dev libacl1-dev libncurses-dev libidn2-0 \
-            "; \
-            if [ "${TARGET_MODE}" = "bookworm-deb" ]; then \
-              RAW_PKGS="${RAW_PKGS} dpkg-dev fakeroot debhelper"; \
+            RAW_SPECS=( \
+              "ca-certificates" "curl" "git" "xz-utils" "gzip" "bzip2" "tar" \
+              "file" "patch" "gawk" "perl" "procps" "python3" "python3-setuptools" \
+              "build-essential" "binutils" "gcc" "g++" "clang" "llvm" "lld" \
+              "cmake" "ninja-build" "pkg-config|pkgconf" "make" "autoconf" "automake" "libtool" \
+              "flex" "bison" "nasm" "gettext" \
+              "zlib1g-dev" "libzstd1" "libxml2" "libtinfo6|libtinfo6t64" \
+              "libx11-dev" "libxext-dev" "libxrender-dev" "libxrandr-dev" "libxcursor-dev" \
+              "libxinerama-dev" "libxcomposite-dev" "libxfixes-dev" "libxi-dev" "libxcb1-dev" \
+              "libxshmfence-dev" "libxxf86vm-dev" "libxkbcommon-dev" "libxkbregistry-dev" \
+              "libwayland-dev" "wayland-protocols" "libwayland-bin" \
+              "libgl-dev|libgl1-mesa-dev" "libegl-dev|libegl1-mesa-dev" \
+              "libvulkan-dev" "libepoxy-dev" "libsdl2-dev" \
+              "libfreetype-dev|libfreetype6-dev" "libfontconfig-dev|libfontconfig1-dev" \
+              "libjpeg-dev|libjpeg62-turbo-dev" "libpng-dev" \
+              "libgnutls28-dev|libgnutls30-dev" "libasound2-dev" "libpulse-dev" \
+              "libdbus-1-dev" "libudev-dev" "libunwind-dev" "libkrb5-dev" "libcups2-dev" \
+              "libusb-1.0-0-dev" "libv4l-dev" "libglib2.0-dev" "libltdl-dev" \
+              "libgstreamer1.0-dev" "libgstreamer-plugins-base1.0-dev" \
+              "libpcap-dev" "libacl1-dev" "libncurses-dev|libncurses6-dev" "libidn2-0" \
+            ); \
+            if [[ "${TARGET_MODE}" == "bookworm-deb" ]]; then \
+              RAW_SPECS+=("dpkg-dev" "fakeroot" "debhelper"); \
             fi; \
-            RESOLVED_PKGS=""; \
-            for pkg in ${RAW_PKGS}; do \
-              resolved="$(resolve_pkg "${pkg}")"; \
-              RESOLVED_PKGS="${RESOLVED_PKGS} ${resolved}"; \
+            RESOLVED_PKGS=(); \
+            for spec in "${RAW_SPECS[@]}"; do \
+              RESOLVED_PKGS+=("$(resolve_pkg "${spec}")"); \
             done; \
-            apt-get install -y --no-install-recommends ${RESOLVED_PKGS}; \
+            apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends "${RESOLVED_PKGS[@]}"; \
             apt-get clean; \
             rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
           # Install native aarch64 llvm-mingw UCRT toolchain (~74 MiB compressed, glibc 2.35+ compatible with Bookworm glibc 2.36)
           RUN LLVMMINGW_PKG="llvm-mingw-${LLVMMINGW_VER}-ucrt-ubuntu-22.04-aarch64"; \
-            curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVMMINGW_VER}/${LLVMMINGW_PKG}.tar.xz" -o /tmp/llvm-mingw.tar.xz; \
+            curl -fsSL --retry 3 --retry-delay 3 \
+              "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVMMINGW_VER}/${LLVMMINGW_PKG}.tar.xz" \
+              -o /tmp/llvm-mingw.tar.xz; \
             mkdir -p /opt/llvm-mingw; \
             tar -xJf /tmp/llvm-mingw.tar.xz -C /opt/llvm-mingw --strip-components=1; \
             rm -f /tmp/llvm-mingw.tar.xz; \
@@ -217,13 +283,14 @@ jobs:
             "${GITHUB_WORKSPACE}/docker-builder"
           df -h /
 
-      - name: Compile ARM64 Wine & FEX PE DLLs inside debian:bookworm-slim container
+      - name: Compile ARM64 Wine & FEX PE DLLs with memory-aware OOM throttling
         shell: bash
         run: |
           set -euo pipefail
           docker run --rm \
             -e "HOVERSION=${HOVERSION}" \
             -e "TARGET_MODE=${{ inputs.target_mode }}" \
+            -e "MAX_JOBS=${{ inputs.max_jobs }}" \
             -e "HOST_UID=$(id -u)" \
             -e "HOST_GID=$(id -g)" \
             -v "${GITHUB_WORKSPACE}:/work" \
@@ -232,9 +299,36 @@ jobs:
             bash -lc '
               set -euo pipefail
               NPROC="$(nproc)"
-              echo "[INFO] Native ARM64 build starting in Debian $(cat /etc/debian_version) (CPUs=${NPROC}, mode=${TARGET_MODE})"
+              MEM_MB="$(awk '\''/^MemTotal:/ {printf "%d", $2/1024}'\'' /proc/meminfo)"
+              MEM_GB=$(( MEM_MB / 1024 ))
+              SWAP_MB="$(awk '\''/^SwapTotal:/ {printf "%d", $2/1024}'\'' /proc/meminfo)"
 
-              # Step 1: Build FEX ARM64EC & WoW64 PE DLLs first and reclaim intermediate build dirs immediately.
+              # Memory-aware OOM concurrency throttling:
+              # - FEX C++20 IR/Arm64Emitter units + lld-link spike ~2-3 GiB per job -> cap at floor((RAM-2)/3), <= 3.
+              # - Wine multi-arch C/PE build averages ~1.5-2 GiB per job -> cap at floor((RAM-1)/2), <= NPROC.
+              if (( MAX_JOBS > 0 )); then
+                FEX_JOBS="${MAX_JOBS}"
+                WINE_JOBS="${MAX_JOBS}"
+              else
+                FEX_JOBS=$(( (MEM_GB - 2) / 3 ))
+                if (( FEX_JOBS < 1 )); then FEX_JOBS=1; fi
+                if (( FEX_JOBS > NPROC )); then FEX_JOBS="${NPROC}"; fi
+                if (( FEX_JOBS > 3 )); then FEX_JOBS=3; fi
+
+                WINE_JOBS=$(( (MEM_GB - 1) / 2 ))
+                if (( WINE_JOBS < 1 )); then WINE_JOBS=1; fi
+                if (( WINE_JOBS > NPROC )); then WINE_JOBS="${NPROC}"; fi
+              fi
+
+              # Strip DWARF debug info (-g0) to halve RAM peak and intermediate .o disk footprint.
+              export CFLAGS="-O2 -g0"
+              export CXXFLAGS="-O2 -g0"
+              export DEB_BUILD_OPTIONS="parallel=${WINE_JOBS} noddebs"
+
+              echo "[INFO] Debian $(cat /etc/debian_version) native ARM64 build: CPUs=${NPROC}, RAM=${MEM_MB}MiB, Swap=${SWAP_MB}MiB, FEX_JOBS=${FEX_JOBS}, WINE_JOBS=${WINE_JOBS}, mode=${TARGET_MODE}"
+              printf "FEX_JOBS=%s\nWINE_JOBS=%s\nMEM_TOTAL_MIB=%s\n" "${FEX_JOBS}" "${WINE_JOBS}" "${MEM_MB}" > /work/stage/build_stats.env
+
+              # Step 1: Build FEX ARM64EC & WoW64 PE DLLs with automatic -j1 OOM retry fallback.
               for mod_cpp in \
                 /work/hangover-src/fex/Source/Windows/ARM64EC/Module.cpp \
                 /work/hangover-src/fex/Source/Windows/WOW64/Module.cpp; do
@@ -257,13 +351,22 @@ jobs:
                   -DMINGW_TRIPLE="${triple}" \
                   -DTUNE_CPU=none \
                   -DBUILD_TESTING=False
-                cmake --build "${bdir}" --target "${target}" -j"${NPROC}"
+
+                if ! cmake --build "${bdir}" --target "${target}" -j"${FEX_JOBS}" -- -l "${NPROC}"; then
+                  if (( FEX_JOBS > 1 )); then
+                    echo "[WARN] Parallel FEX build (${target}, -j${FEX_JOBS}) failed (possible OOM); retrying remaining units with -j1..." >&2
+                    cmake --build "${bdir}" --target "${target}" -j1
+                  else
+                    exit 1
+                  fi
+                fi
+
                 "${triple}-strip" --strip-unneeded "${bdir}/Bin/${dll}"
                 install -Dm644 "${bdir}/Bin/${dll}" "/work/stage/wine-arm64/lib/wine/aarch64-windows/${dll}"
                 rm -rf "${bdir}"
               done
 
-              # Step 2: Build native ARM64 Hangover Wine (zero QEMU, zero x86 host-tools duplication).
+              # Step 2: Build native ARM64 Hangover Wine with load limit + automatic -j1 OOM retry.
               if [[ "${TARGET_MODE}" == "proot-bookworm" ]]; then
                 rm -rf /work/build-wine /work/wine-dest
                 mkdir -p /work/build-wine /work/wine-dest
@@ -274,7 +377,16 @@ jobs:
                   --enable-archs=arm64ec,aarch64,i386 \
                   --enable-tools \
                   --disable-tests
-                make -j"${NPROC}"
+
+                if ! make -j"${WINE_JOBS}" -l"${NPROC}"; then
+                  if (( WINE_JOBS > 1 )); then
+                    echo "[WARN] Parallel Wine build (-j${WINE_JOBS}) failed (possible OOM); retrying remaining objects with -j1..." >&2
+                    make -j1
+                  else
+                    exit 1
+                  fi
+                fi
+
                 make DESTDIR=/work/wine-dest install
                 cp -a /work/wine-dest/usr/. /work/stage/wine-arm64/
                 rm -rf /work/build-wine /work/wine-dest
@@ -287,10 +399,11 @@ jobs:
                   "#!/usr/bin/make -f" \
                   "export DEB_CFLAGS_MAINT_STRIP = -fstack-protector-strong -fcf-protection=full" \
                   "export DEB_BUILD_MAINT_OPTIONS = optimize=-lto hardening=-relro" \
+                  "export CFLAGS = -O2 -g0" \
                   "export PATH = /opt/llvm-mingw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
                   "" \
                   "%:" \
-                  "\tdh \$@ --parallel" \
+                  "\tdh \$@ --max-parallel=${WINE_JOBS}" \
                   "" \
                   "override_dh_update_autotools_config:" \
                   "\t:" \
@@ -326,7 +439,14 @@ jobs:
                 rm -f /work/build-wine-deb/debian/changelog.old
 
                 cd /work/build-wine-deb
-                dpkg-buildpackage -d -b -us -uc -ui
+                if ! dpkg-buildpackage -d -b -us -uc -ui -j"${WINE_JOBS}"; then
+                  if (( WINE_JOBS > 1 )); then
+                    echo "[WARN] Parallel dpkg-buildpackage (-j${WINE_JOBS}) failed (possible OOM); retrying with -nc -j1..." >&2
+                    DEB_BUILD_OPTIONS="parallel=1 noddebs" dpkg-buildpackage -d -b -us -uc -ui -nc -j1
+                  else
+                    exit 1
+                  fi
+                fi
                 DEB_FILE="$(ls /work/hangover-wine_*_arm64.deb | head -n 1)"
                 cp -f "${DEB_FILE}" /work/dist/
                 mkdir -p /work/deb-extract
@@ -344,8 +464,12 @@ jobs:
 
               chown -R "${HOST_UID}:${HOST_GID}" /work/stage /work/dist
             '
-          # Reclaim cloned source tree before tar compression for maximum disk headroom.
+          # Reclaim cloned source tree and optional swapfile before tar compression.
           rm -rf "${GITHUB_WORKSPACE}/hangover-src"
+          if [[ "${CREATED_SWAPFILE:-0}" == "1" && -f /swapfile ]]; then
+            sudo swapoff /swapfile
+            sudo rm -f /swapfile
+          fi
           df -h /
 
       - name: Optionally bundle DXVK DLLs matching configs/deps_manifest.json
@@ -361,6 +485,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Load memory-aware concurrency metrics recorded by the container build.
+          if [[ -f "${GITHUB_WORKSPACE}/stage/build_stats.env" ]]; then
+            # shellcheck disable=SC1091
+            source "${GITHUB_WORKSPACE}/stage/build_stats.env"
+          fi
+
           # Ensure FEX PE DLLs are accessible in every wine/aarch64-windows multiarch subdir.
           for pe_dir in $(find "${STAGE_DIR}/lib" -type d -name "aarch64-windows"); do
             for dll in libarm64ecfex.dll libwow64fex.dll; do
@@ -404,9 +534,9 @@ jobs:
             fi
           done
 
-          python3 - <<'PYEOF' "${STAGE_DIR}/BUILD_METADATA.json" "${{ inputs.hangover_ref }}" "${{ inputs.hangover_repo }}" "${HOVERSION}" "${{ inputs.target_mode }}" "${{ inputs.container_image }}" "${{ runner.arch }}" "${WINE_FILE_INFO}" "${{ github.sha }}"
+          python3 - <<'PYEOF' "${STAGE_DIR}/BUILD_METADATA.json" "${{ inputs.hangover_ref }}" "${{ inputs.hangover_repo }}" "${HOVERSION}" "${{ inputs.target_mode }}" "${{ inputs.container_image }}" "${{ runner.arch }}" "${WINE_FILE_INFO}" "${{ github.sha }}" "${FEX_JOBS:-0}" "${WINE_JOBS:-0}" "${MEM_TOTAL_MIB:-0}"
           import datetime, json, sys
-          out_path, ref, repo, ver, mode, base_img, rarch, winfo, sha = sys.argv[1:10]
+          out_path, ref, repo, ver, mode, base_img, rarch, winfo, sha, fex_jobs, wine_jobs, mem_mb = sys.argv[1:13]
           payload = {
               "hangoverRef": ref,
               "hangoverRepo": repo,
@@ -415,6 +545,9 @@ jobs:
               "runner": "ubuntu-24.04-arm",
               "containerImage": base_img,
               "runnerArch": rarch,
+              "memTotalMiB": int(mem_mb),
+              "fexBuildJobs": int(fex_jobs),
+              "wineBuildJobs": int(wine_jobs),
               "wineBinaryInfo": winfo,
               "gitSha": sha,
               "builtAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

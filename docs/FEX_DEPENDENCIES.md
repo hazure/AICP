@@ -73,10 +73,11 @@ AICP_GITHUB_MIRROR="https://ghfast.top/" AICP_MIRROR_FIRST=1 ./scripts/fetch_dep
 
 仓库在 [.github/workflows/build-wine-arm64.yml](file:///data/data/com.termux/files/home/aicp/.github/workflows/build-wine-arm64.yml) 提供**严格仅限手动触发**（`on: workflow_dispatch:`，严禁任何 `push` / `pull_request` / `schedule` 自动触发）的云端编译工作流：
 
-1. **原生 ARM64 Runner 与极致磁盘/速度优化**：
+1. **原生 ARM64 Runner、磁盘清理与防 OOM 并发限流**：
    - 固定调度原生 ARM64 Runner `ubuntu-24.04-arm`（无需 QEMU 用户态模拟或跨架构双份宿主机工具链编译）。
    - `checkout` 后立即清理宿主机无用大型目录（`/usr/share/dotnet`、`/usr/local/lib/android`、`/opt/ghc`、`/usr/local/share/boost`、`/usr/share/swift`、`/opt/hostedtoolcache/CodeQL`、`/usr/local/julia*` 及旧 Docker 缓存），并在构建完成各阶段即时删除中间编译目录。
-   - 默认基础镜像采用 `debian:bookworm-slim`（内含 `apt-cache` 动态包名兼容适配，如自动处理 `libgnutls30-dev -> libgnutls28-dev`、`libfreetype6-dev -> libfreetype-dev`、`libfontconfig1-dev -> libfontconfig-dev`、`libgl1-mesa-dev -> libgl-dev`、`libncurses6-dev -> libncurses-dev`），仅拉取单一原生 `llvm-mingw-*-ucrt-ubuntu-22.04-aarch64` 工具链（约 74 MiB）。
+   - **多层防 OOM 机制**：支持 `enable_swap`（可用磁盘 `>= 18 GiB` 时自动创建临时 4 GiB `/swapfile`，编译后即刻回收）；容器内通过 `/proc/meminfo` 按内存动态计算并发度（`FEX_JOBS = clamp(floor((RAM_GB - 2) / 3), 1, min(NPROC, 3))`、`WINE_JOBS = clamp(floor((RAM_GB - 1) / 2), 1, NPROC)`，亦可通过 `max_jobs` 手动覆盖），默认开启 `CFLAGS/CXXFLAGS="-O2 -g0"` 与 `DEB_BUILD_OPTIONS="parallel=... noddebs"`，并在 FEX/Wine 并行编译触发 OOM 失败时自动回退 `-j1` 增量续编。
+   - 默认基础镜像采用 `debian:bookworm-slim`（Dockerfile 启用 `bash` 以支持 `pipefail`，并内置 `apt-cache show` 候选链表 + 别名映射自动适配 Debian 12 vs Ubuntu 24.04 包名差异，如 `libgnutls30-dev -> libgnutls28-dev`、`libncurses6-dev -> libncurses-dev`、`libfreetype6-dev -> libfreetype-dev`、`libfontconfig1-dev -> libfontconfig-dev`、`libgl1-mesa-dev -> libgl-dev`、`libegl1-mesa-dev -> libegl-dev`、`libasound2t64 -> libasound2`、`libjpeg8-dev -> libjpeg-dev`、`libopencl-dev -> ocl-icd-opencl-dev`、`pkg-config -> pkgconf`），仅拉取单一原生 `llvm-mingw-*-ucrt-ubuntu-22.04-aarch64` 工具链（约 `74 MiB`）。
 2. **构建模式选择（`target_mode`）**：
    - `proot-bookworm`（默认推荐）：在 `debian:bookworm-slim` 容器内直接原生编译 Hangover ARM64 Wine 与 `libwow64fex.dll`/`libarm64ecfex.dll`，跳过冗余 `.deb` 打包开销，产出最小化便携目录 `aicp-wine-fex-arm64-proot-bookworm-<ver>.tar.gz`（适合 Termux PRoot / `proot-distro` Debian/Ubuntu ARM64 直接解压使用）。
    - `bookworm-deb`：在 `debian:bookworm-slim` 内生成适配原生 ARM64 的 `debian/rules` 并执行 `dpkg-buildpackage -d -b -us -uc -ui`，同步保留 `.deb` 并规整为便携 `.tar.gz`。
