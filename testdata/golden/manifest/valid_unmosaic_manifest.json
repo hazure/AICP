@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 2,
+  "id": "aicp-unmosaic-v1",
+  "name": "AliceInCradle Unmosaic & Anti-VM Patch",
+  "version": "0.1.0a",
+  "category": "AICP",
+  "compatibleGameVersions": ["0.30", "0.30i", "0.31*"],
+  "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "actions": [
+    {
+      "id": "patch-unsafe-assem",
+      "type": "il_binary_patch",
+      "target": "AliceInCradle_Data/Managed/unsafeAssem.dll",
+      "method": "XX.IN::Awake",
+      "requiresBackup": true,
+      "syncShaManifest": true
+    },
+    {
+      "id": "patch-unmosaic",
+      "type": "il_method_stub",
+      "target": "AliceInCradle_Data/Managed/Assembly-CSharp.dll",
+      "method": "FnDrawMosaic",
+      "requiresBackup": true,
+      "syncShaManifest": true
+    }
+  ],
+  "rollback": {
+    "strategy": "restore_orig_backup",
+    "backupSuffix": ".orig",
+    "resyncSha": true
+  }
+}

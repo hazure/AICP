@@ -1,0 +1,5 @@
+Managed/Assembly-CSharp-firstpass.dll
+dd70a4436e884a798948348d6300df467308a780796c1f7239e32847b735600e
+Managed/Assembly-CSharp.dll
+6cca2963f1efe60c6a7d3cbacb3b05349b3225f1505ad407c0a61a09355ad5f5
+1a8160f6283c376ef3ab169691cba28fd5845d57ce77edf63f0510c991cfa11f  Managed/unsafeAssem.dll
