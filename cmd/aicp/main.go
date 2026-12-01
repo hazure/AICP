@@ -119,11 +119,10 @@ func runModules(
 	}
 	emitter.JSONMode = emitter.JSONMode || *jsonFlag
 
-	cfg, reg, code := loadConfigAndRegistry(ctx, emitter, "modules", *cfgPath, lookupEnv)
+	_, reg, code := loadConfigAndRegistry(ctx, emitter, "modules", *cfgPath, lookupEnv)
 	if code != 0 {
 		return code
 	}
-	_ = cfg
 
 	statuses := reg.Statuses(ctx, strings.TrimSpace(*capType))
 	descriptors := make([]contract.ModuleDescriptor, 0, len(statuses))
