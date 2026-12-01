@@ -159,6 +159,7 @@ jobs:
                 libncurses6-dev|libncurses5-dev) alt="libncurses-dev" ;; \
                 libasound2t64) alt="libasound2" ;; \
                 libglib2.0-0t64) alt="libglib2.0-0" ;; \
+                pkg-config) alt="pkgconf" ;; \
               esac; \
               if [ -n "${alt}" ] && apt-cache show "${alt}" >/dev/null 2>&1; then \
                 echo "[INFO] Adapted package name: ${req} -> ${alt}" >&2; \
