@@ -24,3 +24,9 @@ coverage.out
 # Local AGENTS symlink mappings to shared storage
 AGENTS/
 .agents/
+
+# External FEX / Wine / Proton / DXVK runtime dependencies (never commit binaries)
+deps/**
+!deps/
+!deps/*/
+!deps/*/.gitkeep

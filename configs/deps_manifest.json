@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-01",
+  "depsRoot": "deps",
+  "cacheDir": "deps/_cache",
+  "defaults": {
+    "connectTimeoutSec": 15,
+    "timeoutSec": 180,
+    "retries": 2
+  },
+  "dependencies": [
+    {
+      "id": "dxvk",
+      "name": "DXVK (Vulkan D3D11/DXGI/D3D10/D3D9 Translation Layer)",
+      "version": "v3.2",
+      "kind": "archive_extract",
+      "required": true,
+      "tolerant": false,
+      "targetDir": "deps/dxvk",
+      "archiveName": "dxvk-3.2.tar.gz",
+      "url": "https://github.com/doitsujin/dxvk/releases/download/v3.2/dxvk-3.2.tar.gz",
+      "mirrors": [
+        "https://ghfast.top/https://github.com/doitsujin/dxvk/releases/download/v3.2/dxvk-3.2.tar.gz",
+        "https://gh-proxy.com/https://github.com/doitsujin/dxvk/releases/download/v3.2/dxvk-3.2.tar.gz"
+      ],
+      "sha256": "17449ed21602377971289eb2984750699825ac1bac3bbfa2426b2bba0f355692",
+      "sizeBytes": 18662088,
+      "extractFiles": [
+        "dxvk-3.2/x64/d3d11.dll",
+        "dxvk-3.2/x64/dxgi.dll",
+        "dxvk-3.2/x64/d3d10core.dll",
+        "dxvk-3.2/x64/d3d9.dll"
+      ],
+      "expectedOutputs": [
+        "d3d11.dll",
+        "dxgi.dll",
+        "d3d10core.dll",
+        "d3d9.dll"
+      ],
+      "notes": "Extracts 64-bit Windows PE DLLs into deps/dxvk/ for Wine system32 override (WINEDLLOVERRIDES=d3d11,dxgi=n,b)."
+    },
+    {
+      "id": "wine",
+      "name": "Hangover FEX ARM64EC / WoW64 PE DLLs & Wine Runtime Metadata",
+      "version": "hangover-11.16",
+      "kind": "archive_extract",
+      "required": false,
+      "tolerant": true,
+      "targetDir": "deps/wine",
+      "archiveName": "hangover_11.16_dlls.tar",
+      "url": "https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_dlls.tar",
+      "mirrors": [
+        "https://ghfast.top/https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_dlls.tar",
+        "https://gh-proxy.com/https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_dlls.tar"
+      ],
+      "sha256": "645bcdf861db157b9057854c98797cedb477a00723429a1b996450dfb28fc6d2",
+      "sizeBytes": 30126080,
+      "extractBasenames": [
+        "libarm64ecfex.dll",
+        "libwow64fex.dll"
+      ],
+      "fallbackAllPattern": ".dll",
+      "expectedOutputs": [
+        "libarm64ecfex.dll",
+        "libwow64fex.dll"
+      ],
+      "metadataOnly": {
+        "officialSourceRepo": "https://github.com/AndreRH/hangover/releases/tag/hangover-11.16",
+        "fexArm64ecGuide": "https://github.com/FEX-Emu/FEX/wiki/Development:ARM64EC",
+        "fullLinuxArm64Packages": [
+          {
+            "distro": "ubuntu24.04_noble_arm64",
+            "url": "https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_ubuntu2404_noble_arm64.tar",
+            "sha256": "94611dad2b23978d35825a018c81b3947caaec174aa04c052849d37bc6a39e72",
+            "sizeBytes": 307138560
+          },
+          {
+            "distro": "debian12_bookworm_arm64",
+            "url": "https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_debian12_bookworm_arm64.tar",
+            "sha256": "dd7373202a168b7200cc36627a25b588511f3783756c2661bf4c022be8380aa8",
+            "sizeBytes": 293027840
+          }
+        ],
+        "notes": "Upstream FEX-2611.1 does not publish standalone Termux/ARM64 binary releases. Hangover 11.16 supplies FEX ARM64EC/WoW64 DLLs (~28.7 MiB) and glibc ARM64 tarballs (~280-293 MiB); Termux Bionic builds must come from Android/Termux community CI artifacts or Hangover Termux packaging."
+      }
+    },
+    {
+      "id": "fex",
+      "name": "FEX-Emu Release Metadata & RootFS Index (Opt-in Large SquashFS)",
+      "version": "FEX-2611.1 / Ubuntu 24.04 (2026-08-11)",
+      "kind": "metadata_index",
+      "required": false,
+      "tolerant": true,
+      "targetDir": "deps/fex",
+      "archiveName": "RootFS_links.json",
+      "url": "https://rootfs.fex-emu.gg/RootFS_links.json",
+      "mirrors": [],
+      "sha256": "",
+      "expectedOutputs": [
+        "RootFS_links.json"
+      ],
+      "optionalLargeAsset": {
+        "flag": "--download-rootfs",
+        "archiveName": "Ubuntu_24_04.sqsh",
+        "url": "https://rootfs.fex-emu.gg/Ubuntu_24_04/2026-08-11/Ubuntu_24_04.sqsh",
+        "xxHash": "3517e0e5ea25a473",
+        "sizeBytes": 525615104,
+        "notes": "x86_64 Linux SquashFS rootfs (~501 MiB). Only needed when running x86_64 Linux Wine inside a FEX Linux rootfs (FEX_ROOTFS); omitted by default in ARM64EC/WoW64 mode."
+      },
+      "metadataOnly": {
+        "officialReleaseTag": "FEX-2611.1",
+        "officialReleaseUrl": "https://github.com/FEX-Emu/FEX/releases/tag/FEX-2611.1",
+        "hasOfficialBinaryAssets": false,
+        "notes": "FEX-Emu GitHub releases publish source tags only. Ubuntu PPAs (fex-emu-wine) target Linux ARM64; Termux requires PRoot/container or Wine ARM64EC DLLs."
+      }
+    }
+  ]
+}
