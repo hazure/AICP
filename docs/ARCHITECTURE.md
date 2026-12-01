@@ -30,11 +30,14 @@
 
 ## 3. 与 AICL 的 CLI JSON 通信契约
 
-### 3.1 `stdout` / `stderr` 严格流分离
+### 3.1 `stdout` / `stderr` 严格流分离与进度流协议
 
 在 `--json` 模式下：
-- **`os.Stdout`**：仅输出一条合法的单行 JSON `ResponseEnvelope`（`schemaVersion`、`command`、`success`、`data`、`error`、`timestamp`），严禁混入任何调试打印或进度文本，确保 AICL（Kotlin / Gson）可直接零错误反序列化。
-- **`os.Stderr`**：所有 `[INFO]`、`[WARN]`、`[ERROR]` 与诊断日志统一输出至 `stderr`。
+- **`os.Stdout`**：仅输出一条合法的单行 JSON `ResponseEnvelope`（`schemaVersion`、`command`、`success`、`data`、`error`、`timestamp`），严禁混入任何调试打印、进度条或普通日志，确保 AICL（Kotlin / Gson）可直接零错误反序列化。
+- **`os.Stderr`**：所有 `[INFO]`、`[WARN]`、`[ERROR]`、`[HOOK]` 与 `[PROGRESS]` 进度输出统一写入 `stderr`。
+- **AICL `stderr` 进度条协议（R4）**：开启 `--progress` 或 `AICP_PROGRESS=true` 时，向 `stderr` 输出节流、单调递增的 `[PROGRESS]` 行（从 `0%` 至 `100%`），推荐 AICL Kotlin 端正则解析规则：
+  - 正则：`^\[PROGRESS\]\s+(\d{1,3})%(?:\s+\(([^)]+)\))?$`
+  - 分组 1：整数百分比（`0`–`100`）；分组 2（可选）：当前阶段与计数（如 `apply 1/2`、`sha-check 4/4`）。
 - **错误响应**：业务或校验失败时，同时返回非零退出码并在 `stdout` 输出包含 `error.code` 与 `error.message` 的合法 JSON 信封。
 
 ### 3.2 与 AICL `catalog.json` v2 及目录路由衔接
@@ -54,13 +57,13 @@
 
 ### 4.2 Windows（FEX + Wine）交叉编译标准命令
 
-通过 `-ldflags="-s -w"` 剥离符号表与 DWARF 调试信息，减小 `.exe` 体积并缩短 FEX + Wine 冷启动加载耗时：
+通过 `-trimpath -ldflags="-s -w"` 剥离本地构建路径、符号表与 DWARF 调试信息，减小 `.exe` 体积并缩短 FEX + Wine 冷启动加载耗时（无 `init()` 重型初始化）：
 
 ```bash
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o aicp.exe ./cmd/aicp
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o aicp.exe ./cmd/aicp
 ```
 
-本地交叉编译及标准验证可通过仓库根目录 `Makefile` 一键执行（`make check`、`make build-windows`）。
+本地交叉编译、可选 UPX 打包与标准验证可通过仓库根目录 `Makefile` 执行（`make check`、`make build-windows`、`make build-windows-upx`、`make bench`、`make test-race`）。
 
 ---
 
@@ -70,5 +73,5 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o aicp.exe ./
 | --- | --- |
 | **R1** | 建基与规范对齐：规则重构、Go 分层骨架、动态注册表、`--json` CLI 最小入口、Python 全量盘点与黄金夹具建档（**不移植业务代码、不修改原 Python 文件**） |
 | **R2** | 等价移植：`patch_unsafeAssem.py`、`unmosaic.py`、`update_sha.py` 逐模块等价移植至 Go（`CorePipeline` + `verify`/`apply`/`rollback` CLI），消解全部 `[WINE-PATH-RISK]` 并通过 `testdata/golden/` 回归对比 |
-| **R3（当前）** | 架构深化：业务模块（`unsafeassem`/`unmosaic`/`shasync`）彻底剥离出 `CorePipeline`，引入 `aicp_modules.json` 热插拔、`StageHook` 链、Kahn 拓扑依赖排序与 `Sandbox` 深度防御 |
-| **R4** | v8 专项优化：依托 `internal/patcher.StageHook` 与 `internal/registry` 扩展点实施性能与管线专项优化 |
+| **R3** | 架构深化：业务模块（`unsafeassem`/`unmosaic`/`shasync`）彻底剥离出 `CorePipeline`，引入 `aicp_modules.json` 热插拔、`StageHook` 链、Kahn 拓扑依赖排序与 `Sandbox` 深度防御 |
+| **R4（当前）** | v8 性能优化：全链路流式 I/O、`sync.Pool` 缓冲复用（`internal/perf`）、同层受控 Goroutine 并发与并行 `_sha.txt` 校验、`stderr` `[PROGRESS]` 协议、`-trimpath` 极简构建与基准/压力报告（`docs/perf/r4-v8-benchmark.md`） |

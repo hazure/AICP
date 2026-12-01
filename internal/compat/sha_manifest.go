@@ -8,8 +8,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 
+	"github.com/hazure/aicp/internal/perf"
 	"github.com/hazure/aicp/internal/storage"
 )
 
@@ -22,6 +26,12 @@ type SHASyncResult struct {
 	MatchedEntries []string `json:"matchedEntries"`
 	SkippedMissing []string `json:"skippedMissing"`
 	TotalEntries   int      `json:"totalEntries"`
+}
+
+// SHAOptions controls concurrency and progress reporting for _sha.txt operations.
+type SHAOptions struct {
+	Concurrency int
+	Progress    *perf.ProgressReporter
 }
 
 type shaLine struct {
@@ -104,7 +114,6 @@ func SyncTargetSHA(ctx context.Context, shaFilePath, targetName, newHash string,
 		line := lines[i]
 		trimmed := strings.TrimSpace(line.content)
 
-		// Two-line format: <relative_path>\n<sha256>
 		if trimmed != "" && !strings.ContainsAny(trimmed, " \t") &&
 			storage.MatchManifestEntry(trimmed, targetName) &&
 			i+1 < len(lines) {
@@ -131,7 +140,6 @@ func SyncTargetSHA(ctx context.Context, shaFilePath, targetName, newHash string,
 			continue
 		}
 
-		// Single-line format: <sha256>  <relative_path>
 		if oldHash, entryPath, ok := splitSingleLineSHA(trimmed); ok && storage.MatchManifestEntry(entryPath, targetName) {
 			res.TotalEntries++
 			res.MatchedEntries = append(res.MatchedEntries, entryPath)
@@ -166,8 +174,13 @@ func SyncTargetSHA(ctx context.Context, shaFilePath, targetName, newHash string,
 }
 
 // RefreshAllSHA recalculates SHA-256 digests for all entries listed in StreamingAssets/_sha.txt
-// using path traversal defense and case-insensitive file lookup inside dataDir.
+// using bounded concurrent workers, path traversal defense, and case-insensitive file lookup.
 func RefreshAllSHA(ctx context.Context, dataDir, shaFilePath string, createPrevBackup bool) (SHASyncResult, error) {
+	return RefreshAllSHAWithOptions(ctx, dataDir, shaFilePath, createPrevBackup, SHAOptions{})
+}
+
+// RefreshAllSHAWithOptions refreshes all _sha.txt entries with configurable worker concurrency and progress reporting.
+func RefreshAllSHAWithOptions(ctx context.Context, dataDir, shaFilePath string, createPrevBackup bool, opts SHAOptions) (SHASyncResult, error) {
 	if err := ctx.Err(); err != nil {
 		return SHASyncResult{}, err
 	}
@@ -182,113 +195,74 @@ func RefreshAllSHA(ctx context.Context, dataDir, shaFilePath string, createPrevB
 		return SHASyncResult{}, err
 	}
 
+	segments, tasks, err := parseSHASegments(lines)
+	if err != nil {
+		return SHASyncResult{}, err
+	}
+
 	res := SHASyncResult{
 		ManifestPath:   cleanSHA,
 		UpdatedEntries: []string{},
-		MatchedEntries: []string{},
+		MatchedEntries: make([]string, 0, len(tasks)),
 		SkippedMissing: []string{},
+		TotalEntries:   len(tasks),
 	}
 
-	verifier := SHA256Verifier{}
-	var outLines []string
-	changed := false
+	taskResults, err := evaluateSHATasksParallel(ctx, cleanData, tasks, opts, true)
+	if err != nil {
+		return SHASyncResult{}, err
+	}
 
-	for i := 0; i < len(lines); {
-		if err := ctx.Err(); err != nil {
-			return SHASyncResult{}, err
+	outLines := make([]string, 0, len(lines))
+	changed := false
+	for _, seg := range segments {
+		if seg.taskIdx < 0 {
+			outLines = append(outLines, seg.rawLine)
+			continue
 		}
-		line := lines[i]
-		trimmed := strings.TrimSpace(line.content)
-		if trimmed == "" {
-			outLines = append(outLines, line.raw)
-			i++
+		t := tasks[seg.taskIdx]
+		tr := taskResults[seg.taskIdx]
+		res.MatchedEntries = append(res.MatchedEntries, t.relPath)
+
+		if tr.missing {
+			res.SkippedMissing = append(res.SkippedMissing, t.relPath)
+			if t.twoLine {
+				outLines = append(outLines, t.pathLine.raw, t.hashLine.raw)
+			} else {
+				outLines = append(outLines, t.pathLine.raw)
+			}
 			continue
 		}
 
-		// Two-line entry: <relPath>\n<oldHash>
-		if !strings.ContainsAny(trimmed, " \t") && i+1 < len(lines) {
-			next := lines[i+1]
-			oldHash := strings.TrimSpace(next.content)
-			if _, err := storage.ValidateRelativePath(trimmed); err != nil {
-				return SHASyncResult{}, fmt.Errorf("unsafe path in _sha.txt entry %q: %w", trimmed, err)
-			}
-			res.TotalEntries++
-			res.MatchedEntries = append(res.MatchedEntries, trimmed)
-
-			resolvedFile, findErr := storage.ResolveExistingRelative(cleanData, trimmed)
-			if findErr != nil {
-				if errors.Is(findErr, os.ErrNotExist) {
-					res.SkippedMissing = append(res.SkippedMissing, trimmed)
-					outLines = append(outLines, line.raw, next.raw)
-					i += 2
-					continue
-				}
-				return SHASyncResult{}, fmt.Errorf("resolve _sha.txt entry %q: %w", trimmed, findErr)
-			}
-
-			newHash, hashErr := verifier.ComputeFile(ctx, resolvedFile)
-			if hashErr != nil {
-				return SHASyncResult{}, hashErr
-			}
-			outLines = append(outLines, line.raw)
-			if !strings.EqualFold(newHash, oldHash) {
-				eol := next.eol
+		if t.twoLine {
+			outLines = append(outLines, t.pathLine.raw)
+			if !strings.EqualFold(tr.newHash, t.oldHash) {
+				eol := t.hashLine.eol
 				if eol == "" {
-					eol = line.eol
+					eol = t.pathLine.eol
 					if eol == "" {
 						eol = "\n"
 					}
 				}
-				outLines = append(outLines, newHash+eol)
-				res.UpdatedEntries = append(res.UpdatedEntries, trimmed)
+				outLines = append(outLines, tr.newHash+eol)
+				res.UpdatedEntries = append(res.UpdatedEntries, t.relPath)
 				changed = true
 			} else {
-				outLines = append(outLines, next.raw)
+				outLines = append(outLines, t.hashLine.raw)
 			}
-			i += 2
-			continue
-		}
-
-		// Single-line entry: <oldHash>  <relPath>
-		if oldHash, relPath, ok := splitSingleLineSHA(trimmed); ok {
-			if _, err := storage.ValidateRelativePath(relPath); err != nil {
-				return SHASyncResult{}, fmt.Errorf("unsafe path in _sha.txt entry %q: %w", relPath, err)
-			}
-			res.TotalEntries++
-			res.MatchedEntries = append(res.MatchedEntries, relPath)
-
-			resolvedFile, findErr := storage.ResolveExistingRelative(cleanData, relPath)
-			if findErr != nil {
-				if errors.Is(findErr, os.ErrNotExist) {
-					res.SkippedMissing = append(res.SkippedMissing, relPath)
-					outLines = append(outLines, line.raw)
-					i++
-					continue
-				}
-				return SHASyncResult{}, fmt.Errorf("resolve _sha.txt entry %q: %w", relPath, findErr)
-			}
-
-			newHash, hashErr := verifier.ComputeFile(ctx, resolvedFile)
-			if hashErr != nil {
-				return SHASyncResult{}, hashErr
-			}
-			if !strings.EqualFold(newHash, oldHash) {
-				eol := line.eol
+		} else {
+			if !strings.EqualFold(tr.newHash, t.oldHash) {
+				eol := t.pathLine.eol
 				if eol == "" {
 					eol = "\n"
 				}
-				outLines = append(outLines, newHash+"  "+relPath+eol)
-				res.UpdatedEntries = append(res.UpdatedEntries, relPath)
+				outLines = append(outLines, tr.newHash+"  "+t.relPath+eol)
+				res.UpdatedEntries = append(res.UpdatedEntries, t.relPath)
 				changed = true
 			} else {
-				outLines = append(outLines, line.raw)
+				outLines = append(outLines, t.pathLine.raw)
 			}
-			i++
-			continue
 		}
-
-		outLines = append(outLines, line.raw)
-		i++
 	}
 
 	if !changed {
@@ -304,6 +278,11 @@ func RefreshAllSHA(ctx context.Context, dataDir, shaFilePath string, createPrevB
 
 // ValidateSHAManifest checks _sha.txt syntax and verifies that no entry contains traversal paths.
 func ValidateSHAManifest(ctx context.Context, dataDir, shaFilePath string) (SHASyncResult, error) {
+	return ValidateSHAManifestWithOptions(ctx, dataDir, shaFilePath, SHAOptions{})
+}
+
+// ValidateSHAManifestWithOptions validates _sha.txt syntax and entry existence concurrently.
+func ValidateSHAManifestWithOptions(ctx context.Context, dataDir, shaFilePath string, opts SHAOptions) (SHASyncResult, error) {
 	if err := ctx.Err(); err != nil {
 		return SHASyncResult{}, err
 	}
@@ -319,42 +298,208 @@ func ValidateSHAManifest(ctx context.Context, dataDir, shaFilePath string) (SHAS
 		MatchedEntries: []string{},
 		SkippedMissing: []string{},
 	}
-	for i := 0; i < len(lines); {
-		if err := ctx.Err(); err != nil {
-			return SHASyncResult{}, err
+
+	_, tasks, err := parseSHASegmentsStrict(lines)
+	if err != nil {
+		return SHASyncResult{}, err
+	}
+	res.TotalEntries = len(tasks)
+	for _, t := range tasks {
+		res.MatchedEntries = append(res.MatchedEntries, t.relPath)
+	}
+
+	cleanData := strings.TrimSpace(dataDir)
+	if cleanData != "" && len(tasks) > 0 {
+		results, evalErr := evaluateSHATasksParallel(ctx, cleanData, tasks, opts, false)
+		if evalErr != nil {
+			return SHASyncResult{}, evalErr
 		}
-		trimmed := strings.TrimSpace(lines[i].content)
+		for i, tr := range results {
+			if tr.missing {
+				res.SkippedMissing = append(res.SkippedMissing, tasks[i].relPath)
+			}
+		}
+	}
+	return res, nil
+}
+
+type shaSegment struct {
+	taskIdx int
+	rawLine string
+}
+
+type shaTask struct {
+	twoLine  bool
+	relPath  string
+	oldHash  string
+	pathLine shaLine
+	hashLine shaLine
+}
+
+type shaTaskResult struct {
+	newHash string
+	missing bool
+	err     error
+}
+
+func parseSHASegments(lines []shaLine) ([]shaSegment, []shaTask, error) {
+	return parseSHASegmentsCore(lines, false)
+}
+
+func parseSHASegmentsStrict(lines []shaLine) ([]shaSegment, []shaTask, error) {
+	return parseSHASegmentsCore(lines, true)
+}
+
+func parseSHASegmentsCore(lines []shaLine, strict bool) ([]shaSegment, []shaTask, error) {
+	var segments []shaSegment
+	var tasks []shaTask
+	for i := 0; i < len(lines); {
+		line := lines[i]
+		trimmed := strings.TrimSpace(line.content)
 		if trimmed == "" {
+			segments = append(segments, shaSegment{taskIdx: -1, rawLine: line.raw})
 			i++
 			continue
 		}
-		var relPath string
-		step := 1
 		if !strings.ContainsAny(trimmed, " \t") && i+1 < len(lines) {
-			relPath = trimmed
-			step = 2
-		} else if _, p, ok := splitSingleLineSHA(trimmed); ok {
-			relPath = p
-		} else {
-			return SHASyncResult{}, fmt.Errorf("malformed _sha.txt line: %q", trimmed)
+			next := lines[i+1]
+			if _, err := storage.ValidateRelativePath(trimmed); err != nil {
+				return nil, nil, fmt.Errorf("unsafe path in _sha.txt entry %q: %w", trimmed, err)
+			}
+			idx := len(tasks)
+			tasks = append(tasks, shaTask{
+				twoLine:  true,
+				relPath:  trimmed,
+				oldHash:  strings.TrimSpace(next.content),
+				pathLine: line,
+				hashLine: next,
+			})
+			segments = append(segments, shaSegment{taskIdx: idx})
+			i += 2
+			continue
 		}
-		if _, err := storage.ValidateRelativePath(relPath); err != nil {
-			return SHASyncResult{}, fmt.Errorf("unsafe path in _sha.txt entry %q: %w", relPath, err)
+		if oldHash, relPath, ok := splitSingleLineSHA(trimmed); ok {
+			if _, err := storage.ValidateRelativePath(relPath); err != nil {
+				return nil, nil, fmt.Errorf("unsafe path in _sha.txt entry %q: %w", relPath, err)
+			}
+			idx := len(tasks)
+			tasks = append(tasks, shaTask{
+				twoLine:  false,
+				relPath:  relPath,
+				oldHash:  oldHash,
+				pathLine: line,
+			})
+			segments = append(segments, shaSegment{taskIdx: idx})
+			i++
+			continue
 		}
-		res.TotalEntries++
-		res.MatchedEntries = append(res.MatchedEntries, relPath)
-		if strings.TrimSpace(dataDir) != "" {
-			if _, findErr := storage.ResolveExistingRelative(dataDir, relPath); findErr != nil {
-				if errors.Is(findErr, os.ErrNotExist) {
-					res.SkippedMissing = append(res.SkippedMissing, relPath)
-				} else {
-					return SHASyncResult{}, fmt.Errorf("resolve _sha.txt entry %q: %w", relPath, findErr)
+		if strict {
+			return nil, nil, fmt.Errorf("malformed _sha.txt line: %q", trimmed)
+		}
+		segments = append(segments, shaSegment{taskIdx: -1, rawLine: line.raw})
+		i++
+	}
+	return segments, tasks, nil
+}
+
+func evaluateSHATasksParallel(
+	ctx context.Context,
+	dataDir string,
+	tasks []shaTask,
+	opts SHAOptions,
+	computeHashes bool,
+) ([]shaTaskResult, error) {
+	results := make([]shaTaskResult, len(tasks))
+	if len(tasks) == 0 {
+		return results, nil
+	}
+
+	workers := opts.Concurrency
+	if workers <= 0 {
+		workers = runtime.NumCPU()
+		if workers < 1 {
+			workers = 1
+		}
+	}
+	if workers > len(tasks) {
+		workers = len(tasks)
+	}
+
+	if opts.Progress != nil {
+		if err := opts.Progress.Report(0, fmt.Sprintf("sha-check 0/%d", len(tasks))); err != nil {
+			return nil, err
+		}
+	}
+
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobCh := make(chan int, len(tasks))
+	for i := range tasks {
+		jobCh <- i
+	}
+	close(jobCh)
+
+	var doneCount atomic.Int64
+	total := len(tasks)
+	verifier := SHA256Verifier{}
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobCh {
+				if err := workerCtx.Err(); err != nil {
+					results[idx].err = err
+					continue
+				}
+				t := tasks[idx]
+				resolvedFile, findErr := storage.ResolveExistingRelative(dataDir, t.relPath)
+				if findErr != nil {
+					if errors.Is(findErr, os.ErrNotExist) {
+						results[idx].missing = true
+					} else {
+						results[idx].err = fmt.Errorf("resolve _sha.txt entry %q: %w", t.relPath, findErr)
+						cancel()
+						return
+					}
+				} else if computeHashes {
+					hashHex, hashErr := verifier.ComputeFile(workerCtx, resolvedFile)
+					if hashErr != nil {
+						results[idx].err = hashErr
+						cancel()
+						return
+					}
+					results[idx].newHash = hashHex
+				}
+
+				completed := int(doneCount.Add(1))
+				if opts.Progress != nil {
+					if pErr := opts.Progress.ReportFraction(completed, total, fmt.Sprintf("sha-check %d/%d", completed, total)); pErr != nil {
+						results[idx].err = pErr
+						cancel()
+						return
+					}
 				}
 			}
-		}
-		i += step
+		}()
 	}
-	return res, nil
+	wg.Wait()
+
+	var firstErr error
+	for _, r := range results {
+		if r.err == nil {
+			continue
+		}
+		if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(r.err, context.Canceled)) {
+			firstErr = r.err
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return results, nil
 }
 
 func splitSingleLineSHA(trimmed string) (hashPart, pathPart string, ok bool) {

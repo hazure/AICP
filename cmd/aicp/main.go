@@ -16,6 +16,7 @@ import (
 	"github.com/hazure/aicp/internal/manifest"
 	"github.com/hazure/aicp/internal/modules/builtin"
 	"github.com/hazure/aicp/internal/patcher"
+	"github.com/hazure/aicp/internal/perf"
 	"github.com/hazure/aicp/internal/registry"
 	"github.com/hazure/aicp/internal/storage"
 	"github.com/hazure/aicp/internal/version"
@@ -224,6 +225,8 @@ func runPipelineCommand(
 	forceSkipSHA := fs.Bool("force-skip-sha", false, "skip binary patching and recalculate SHA-256 manifest")
 	noSHA := fs.Bool("no-sha", false, "disable StreamingAssets/_sha.txt synchronization")
 	requireStub := fs.Bool("require-stub", false, "require stub executable to exist in game directory")
+	progressFlag := fs.Bool("progress", false, "emit throttled [PROGRESS] updates to stderr")
+	concurrencyFlag := fs.Int("concurrency", 0, "max concurrent worker goroutines (defaults to CPU count)")
 	unmosaicMode := fs.String("mode", "", "override unmosaic stub mode (auto|false|void)")
 	typeFilter := fs.String("type-filter", "", "optional declaring type filter for unmosaic")
 
@@ -312,6 +315,12 @@ func runPipelineCommand(
 		return 1
 	}
 
+	effectiveProgress := cfg.EnableProgress || *progressFlag
+	effectiveConc := cfg.Concurrency
+	if *concurrencyFlag > 0 {
+		effectiveConc = *concurrencyFlag
+	}
+
 	req := patcher.Request{
 		GameDir:  targetGameDir,
 		Manifest: parsedManifest,
@@ -323,6 +332,8 @@ func runPipelineCommand(
 			"forceSkipSha": fmt.Sprintf("%t", *forceSkipSHA),
 			"noSha":        fmt.Sprintf("%t", *noSHA),
 			"requireStub":  fmt.Sprintf("%t", *requireStub),
+			"progress":     fmt.Sprintf("%t", effectiveProgress),
+			"concurrency":  fmt.Sprintf("%d", effectiveConc),
 			"unmosaicMode": strings.TrimSpace(*unmosaicMode),
 			"typeFilter":   strings.TrimSpace(*typeFilter),
 		},
@@ -568,16 +579,24 @@ func bootstrapRegistry(
 		return nil, err
 	}
 
+	perf.ConfigureDefaultBufferSize(cfg.StreamBufferSize)
+	var progressReporter *perf.ProgressReporter
+	if cfg.EnableProgress && logWriter != nil {
+		progressReporter = perf.NewProgressReporter(logWriter, 0)
+	}
+
 	resolver := cfg.PathResolver()
 	sandbox := storage.NewSandbox(resolver, buildSandboxPolicy(cfg, modCfg))
 	corePipe := patcher.NewCorePipeline(patcher.CorePipelineOptions{
-		PatcherID: patcher.DefaultPatcherID,
-		Registry:  reg,
-		Resolver:  resolver,
-		Sandbox:   sandbox,
-		Verifier:  compat.SHA256Verifier{},
-		StubName:  cfg.StubName,
-		LogWriter: logWriter,
+		PatcherID:   patcher.DefaultPatcherID,
+		Registry:    reg,
+		Resolver:    resolver,
+		Sandbox:     sandbox,
+		Verifier:    compat.SHA256Verifier{},
+		StubName:    cfg.StubName,
+		LogWriter:   logWriter,
+		Concurrency: cfg.Concurrency,
+		Progress:    progressReporter,
 	})
 	patchMod, err := patcher.NewModule(
 		patcher.DefaultPatcherID,

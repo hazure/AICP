@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/hazure/aicp/internal/perf"
 )
 
 // Verifier defines an extensible integrity verification contract.
@@ -45,7 +47,10 @@ func (SHA256Verifier) ComputeFile(ctx context.Context, path string) (digest stri
 	}()
 
 	h := sha256.New()
-	buf := make([]byte, 64*1024)
+	pool := perf.DefaultPool()
+	bufPtr := pool.Acquire()
+	defer pool.Release(bufPtr)
+	buf := *bufPtr
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", ctxErr

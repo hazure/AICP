@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -434,6 +436,77 @@ func TestCLIModulesConfigHooksSandboxAndCyclicManifest(t *testing.T) {
 	sbEnv := decodeEnvelope(t, stdout.Bytes())
 	if sbEnv.Error == nil || sbEnv.Error.Code != "SANDBOX_VIOLATION" {
 		t.Fatalf("expected SANDBOX_VIOLATION, got %+v", sbEnv)
+	}
+}
+
+func TestCLIProgressStderrIsolationWithJSON(t *testing.T) {
+	hostRoot := t.TempDir()
+	gameDir := filepath.Join(hostRoot, "Games", "0.30i-AliceInCradle")
+	managed := filepath.Join(gameDir, "AliceInCradle_Data", "Managed")
+	saDir := filepath.Join(gameDir, "AliceInCradle_Data", "StreamingAssets")
+	if err := os.MkdirAll(managed, 0o755); err != nil {
+		t.Fatalf("MkdirAll managed: %v", err)
+	}
+	if err := os.MkdirAll(saDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll saDir: %v", err)
+	}
+
+	unsafeOrig := buildCLISynthDLL(false, "XX", "IN", "Awake", 0x01, buildCLIUnsafeBody(0x70000001), unsafeassem.DefaultSceneErrorString)
+	asmOrig := buildCLISynthDLL(true, "nel", "MosaicShower", "FnDrawMosaic", 0x02, []byte{0x17, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2A}, "")
+	if err := os.WriteFile(filepath.Join(managed, "unsafeAssem.dll"), unsafeOrig, 0o644); err != nil {
+		t.Fatalf("write unsafe: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(managed, "Assembly-CSharp.dll"), asmOrig, 0o644); err != nil {
+		t.Fatalf("write asm: %v", err)
+	}
+	shaOrig := "Managed/Assembly-CSharp.dll\n" + sha256Hex(asmOrig) + "\n" +
+		"Managed/unsafeAssem.dll\n" + sha256Hex(unsafeOrig) + "\n"
+	if err := os.WriteFile(filepath.Join(saDir, "_sha.txt"), []byte(shaOrig), 0o644); err != nil {
+		t.Fatalf("write sha: %v", err)
+	}
+
+	manifestPath := filepath.Join("..", "..", "testdata", "golden", "manifest", "valid_unmosaic_manifest.json")
+	lookup := func(string) (string, bool) { return "", false }
+	progressRe := regexp.MustCompile(`^\[PROGRESS\]\s+(\d{1,3})%(?:\s+\([^)]+\))?$`)
+
+	for _, args := range [][]string{
+		{"apply", "--manifest", manifestPath, "--game-dir", gameDir, "--progress", "--concurrency", "2", "--json"},
+		{"rollback", "--game-dir", gameDir, "--progress", "--json"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := Run(context.Background(), args, &stdout, &stderr, lookup)
+		if code != 0 {
+			t.Fatalf("args=%v failed exit=%d stdout=%s stderr=%s", args, code, stdout.String(), stderr.String())
+		}
+		env := decodeEnvelope(t, stdout.Bytes())
+		if !env.Success {
+			t.Fatalf("expected success envelope for args=%v, got %+v", args, env)
+		}
+		if strings.Contains(stdout.String(), "[PROGRESS]") {
+			t.Fatalf("stdout must never contain [PROGRESS] text: %s", stdout.String())
+		}
+
+		prev := -1
+		var count int
+		for _, rawLine := range strings.Split(stderr.String(), "\n") {
+			line := strings.TrimSpace(rawLine)
+			if !strings.HasPrefix(line, "[PROGRESS]") {
+				continue
+			}
+			m := progressRe.FindStringSubmatch(line)
+			if m == nil {
+				t.Fatalf("malformed progress line in stderr: %q", line)
+			}
+			pct, err := strconv.Atoi(m[1])
+			if err != nil || pct < prev || pct > 100 {
+				t.Fatalf("invalid or non-monotonic pct %q after %d", m[1], prev)
+			}
+			prev = pct
+			count++
+		}
+		if count < 2 || prev != 100 {
+			t.Fatalf("expected >=2 monotonic [PROGRESS] updates ending at 100%% for args=%v, count=%d prev=%d stderr=%q", args, count, prev, stderr.String())
+		}
 	}
 }
 

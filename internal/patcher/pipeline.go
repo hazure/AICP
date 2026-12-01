@@ -8,45 +8,54 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hazure/aicp/internal/compat"
 	"github.com/hazure/aicp/internal/contract"
 	"github.com/hazure/aicp/internal/manifest"
+	"github.com/hazure/aicp/internal/perf"
 	"github.com/hazure/aicp/internal/registry"
 	"github.com/hazure/aicp/internal/storage"
 )
 
 const rollbackMetaFilename = "metadata.json"
 
-// CorePipelineOptions configures dependencies for the decoupled R3 PatchPipeline.
+// CorePipelineOptions configures dependencies, concurrency, and progress streaming
+// for the decoupled R4 PatchPipeline.
 type CorePipelineOptions struct {
-	PatcherID string
-	Registry  *registry.Registry
-	Resolver  *storage.PathResolver
-	Sandbox   *storage.Sandbox
-	Verifier  compat.Verifier
-	StubName  string
-	Hooks     []StageHook
-	LogWriter io.Writer
-	Now       func() time.Time
+	PatcherID   string
+	Registry    *registry.Registry
+	Resolver    *storage.PathResolver
+	Sandbox     *storage.Sandbox
+	Verifier    compat.Verifier
+	StubName    string
+	Hooks       []StageHook
+	LogWriter   io.Writer
+	Concurrency int
+	Progress    *perf.ProgressReporter
+	Now         func() time.Time
 }
 
-// CorePipeline orchestrates manifest verification, topological execution, sandbox defense,
-// lifecycle hooks, registry-resolved action handlers, and atomic rollback without any
-// hardcoded dependency on concrete patch modules.
+// CorePipeline orchestrates manifest verification, layered concurrent execution,
+// sandbox defense, lifecycle hooks, registry-resolved action handlers, and atomic rollback.
 type CorePipeline struct {
-	id        string
-	reg       *registry.Registry
-	resolver  *storage.PathResolver
-	sandbox   *storage.Sandbox
-	verifier  compat.Verifier
-	stubName  string
-	hooks     []StageHook
-	logWriter io.Writer
-	now       func() time.Time
+	id          string
+	reg         *registry.Registry
+	resolver    *storage.PathResolver
+	sandbox     *storage.Sandbox
+	verifier    compat.Verifier
+	stubName    string
+	hooks       []StageHook
+	logWriter   io.Writer
+	concurrency int
+	progress    *perf.ProgressReporter
+	now         func() time.Time
 }
 
 // NewCorePipeline creates a CorePipeline with soft-coded defaults.
@@ -67,30 +76,40 @@ func NewCorePipeline(opts CorePipelineOptions) *CorePipeline {
 	if ver == nil {
 		ver = compat.SHA256Verifier{}
 	}
+	conc := opts.Concurrency
+	if conc <= 0 {
+		conc = runtime.NumCPU()
+		if conc < 1 {
+			conc = 1
+		}
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	return &CorePipeline{
-		id:        id,
-		reg:       opts.Registry,
-		resolver:  res,
-		sandbox:   sb,
-		verifier:  ver,
-		stubName:  strings.TrimSpace(opts.StubName),
-		hooks:     append([]StageHook(nil), opts.Hooks...),
-		logWriter: opts.LogWriter,
-		now:       nowFn,
+		id:          id,
+		reg:         opts.Registry,
+		resolver:    res,
+		sandbox:     sb,
+		verifier:    ver,
+		stubName:    strings.TrimSpace(opts.StubName),
+		hooks:       append([]StageHook(nil), opts.Hooks...),
+		logWriter:   opts.LogWriter,
+		concurrency: conc,
+		progress:    opts.Progress,
+		now:         nowFn,
 	}
 }
 
 var _ Pipeline = (*CorePipeline)(nil)
 
 type verifiedAction struct {
-	action  contract.ManifestAction
-	handler ActionHandler
-	actCtx  ActionContext
-	outcome ActionOutcome
+	layerIdx int
+	action   contract.ManifestAction
+	handler  ActionHandler
+	actCtx   ActionContext
+	outcome  ActionOutcome
 }
 
 type verifiedPlan struct {
@@ -113,13 +132,14 @@ type rollbackMetadata struct {
 }
 
 // Verify runs lifecycle hooks, validates manifest & dependencies, enforces sandbox rules,
-// and invokes registered ActionHandlers in topological order without mutating disk.
+// and invokes registered ActionHandlers concurrently within each topological layer without mutating disk.
 func (p *CorePipeline) Verify(ctx context.Context, req Request) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
 	start := p.now()
 	res := p.newBaseResult(StageVerify, req)
+	prog := p.progressFor(req)
 
 	hookEntries, hookErr := collectOrderedHooks(ctx, p.reg, p.hooks)
 	if hookErr != nil {
@@ -131,7 +151,12 @@ func (p *CorePipeline) Verify(ctx context.Context, req Request) (Result, error) 
 		return res, err
 	}
 
-	plan, err := p.buildVerifiedPlan(ctx, req)
+	if err := reportProgress(prog, 0, "verify start"); err != nil {
+		res.DurationMs = elapsedMillis(p.now(), start)
+		return res, err
+	}
+
+	plan, err := p.buildVerifiedPlan(ctx, req, prog, 0, 100)
 	res.DurationMs = elapsedMillis(p.now(), start)
 	if plan != nil {
 		res.GameDir = plan.layout.GameRoot
@@ -148,6 +173,10 @@ func (p *CorePipeline) Verify(ctx context.Context, req Request) (Result, error) 
 		return res, err
 	}
 
+	if err := reportProgress(prog, 100, "verify complete"); err != nil {
+		return res, err
+	}
+
 	res.Success = true
 	if afterErr := p.runAfterHooks(ctx, StageVerify, &req, &res, hookEntries); afterErr != nil {
 		res.Success = false
@@ -157,14 +186,15 @@ func (p *CorePipeline) Verify(ctx context.Context, req Request) (Result, error) 
 }
 
 // Apply verifies the manifest + sandbox + dependency order, prepares isolated backups,
-// dispatches each action to its Registry-resolved ActionHandler in topological order,
-// synchronizes _sha.txt, and triggers automatic reverse-order rollback on mid-flight error.
+// executes independent same-layer actions concurrently via bounded worker pools (serializing
+// per target path), synchronizes _sha.txt, and triggers automatic reverse-order rollback on failure.
 func (p *CorePipeline) Apply(ctx context.Context, req Request) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
 	start := p.now()
 	res := p.newBaseResult(StageApply, req)
+	prog := p.progressFor(req)
 
 	hookEntries, hookErr := collectOrderedHooks(ctx, p.reg, p.hooks)
 	if hookErr != nil {
@@ -176,7 +206,16 @@ func (p *CorePipeline) Apply(ctx context.Context, req Request) (Result, error) {
 		return res, err
 	}
 
-	plan, err := p.buildVerifiedPlan(ctx, req)
+	if err := reportProgress(prog, 0, "apply verify"); err != nil {
+		res.DurationMs = elapsedMillis(p.now(), start)
+		return res, err
+	}
+
+	verifyEndPct := 40
+	if req.DryRun {
+		verifyEndPct = 100
+	}
+	plan, err := p.buildVerifiedPlan(ctx, req, prog, 0, verifyEndPct)
 	if plan != nil {
 		res.GameDir = plan.layout.GameRoot
 		res.Steps = plan.steps
@@ -193,6 +232,10 @@ func (p *CorePipeline) Apply(ctx context.Context, req Request) (Result, error) {
 	}
 
 	if req.DryRun {
+		if err := reportProgress(prog, 100, "apply dry-run complete"); err != nil {
+			res.DurationMs = elapsedMillis(p.now(), start)
+			return res, err
+		}
 		res.Success = true
 		res.VerifiedCount = len(plan.files)
 		res.DurationMs = elapsedMillis(p.now(), start)
@@ -231,9 +274,10 @@ func (p *CorePipeline) Apply(ctx context.Context, req Request) (Result, error) {
 	pendingSHASync := make([]shaSyncTarget, 0, len(plan.actions))
 	shaUpdatedTargets := make([]string, 0, len(plan.actions))
 	noSHA := isOptionTrue(req.Options, "noSha")
+	workers := p.concurrencyFor(req)
 
 	failWithRollback := func(cause error) (Result, error) {
-		if len(tx.mutatedTargets) > 0 || len(tx.newEntries) > 0 || len(tx.createdDirs) > 0 {
+		if tx.hasAnyState() {
 			if rbErr := tx.rollbackNewChanges(ctx, p.verifier); rbErr != nil {
 				res.DurationMs = elapsedMillis(p.now(), start)
 				return res, errors.Join(cause, fmt.Errorf("automatic rollback failed: %w", rbErr))
@@ -247,86 +291,197 @@ func (p *CorePipeline) Apply(ctx context.Context, req Request) (Result, error) {
 		return res, cause
 	}
 
-	for _, item := range plan.actions {
-		if err := ctx.Err(); err != nil {
-			return failWithRollback(err)
+	// Index verified actions by layer for bounded concurrent execution per layer.
+	layerGroups := make([][]verifiedAction, len(plan.execPlan.Layers))
+	for _, va := range plan.actions {
+		layerGroups[va.layerIdx] = append(layerGroups[va.layerIdx], va)
+	}
+
+	totalActions := len(plan.actions)
+	var appliedCount atomic.Int64
+
+	type applySlotResult struct {
+		step       StepResult
+		file       contract.FileChangeDetail
+		outcome    ActionOutcome
+		targetPath string
+		backup     *BackupTicket
+		action     contract.ManifestAction
+		handlerID  string
+		err        error
+	}
+
+	for _, layerItems := range layerGroups {
+		if len(layerItems) == 0 {
+			continue
 		}
+		slotResults := make([]applySlotResult, len(layerItems))
 
-		actCtx := item.actCtx
-		actCtx.DryRun = false
-		var preparedBackup *BackupTicket
-		actCtx.PrepareBackup = func(actionID, targetPath, sidecarSuffix string) (BackupTicket, error) {
-			entry, sidecarTarget, prepErr := tx.prepareFileMutation(ctx, p.verifier, actionID, item.handler.ID(), targetPath, sidecarSuffix)
-			if prepErr != nil {
-				return BackupTicket{}, prepErr
-			}
-			ticket := BackupTicket{
-				RelativePath:   entry.RelativePath,
-				BackupRelPath:  entry.BackupRelPath,
-				SidecarAbsPath: sidecarTarget,
-				SidecarRelPath: entry.SidecarRelPath,
-				OriginalSHA256: entry.OriginalSHA256,
-			}
-			preparedBackup = &ticket
-			return ticket, nil
+		// Partition same-layer actions by TargetPath so distinct target files run concurrently
+		// while multiple actions targeting the exact same file execute sequentially in order.
+		type fileBucket struct {
+			indices []int
 		}
-
-		outcome, applyErr := item.handler.ApplyAction(ctx, actCtx)
-		if applyErr != nil {
-			return failWithRollback(wrapPatchError(applyErr))
-		}
-
-		if outcome.Changed && preparedBackup != nil {
-			tx.recordMutated(item.actCtx.TargetPath, RollbackEntry{
-				ActionID:       item.action.ID,
-				HandlerID:      item.handler.ID(),
-				RelativePath:   preparedBackup.RelativePath,
-				BackupRelPath:  preparedBackup.BackupRelPath,
-				SidecarRelPath: preparedBackup.SidecarRelPath,
-				SidecarCreated: outcome.SidecarCreated,
-				OriginalSHA256: outcome.OriginalSHA256,
-				PatchedSHA256:  outcome.NewSHA256,
-				ExistedBefore:  true,
-			})
-			res.ChangedCount++
-		}
-
-		res.Steps = append(res.Steps, StepResult{
-			ActionID: item.action.ID,
-			Target:   item.action.Target,
-			Status:   outcome.StepStatus,
-			Detail:   outcome.StepDetail,
-		})
-		res.Files = append(res.Files, contract.FileChangeDetail{
-			ActionID:       item.action.ID,
-			Path:           item.actCtx.RelativePath,
-			Status:         outcome.FileStatus,
-			OriginalSHA256: outcome.OriginalSHA256,
-			NewSHA256:      outcome.NewSHA256,
-			BackupPath:     outcome.BackupRelPath,
-			Detail:         outcome.StepDetail,
-		})
-
-		if outcome.SHASyncResult != nil {
-			shaUpdatedTargets = append(shaUpdatedTargets, outcome.SHASyncResult.UpdatedEntries...)
-			res.SHASummary = &contract.SHASummary{
-				ManifestPath:   outcome.SHASyncResult.ManifestPath,
-				Synced:         outcome.SHASyncResult.Updated,
-				TotalEntries:   outcome.SHASyncResult.TotalEntries,
-				UpdatedEntries: outcome.SHASyncResult.UpdatedEntries,
-				SkippedMissing: outcome.SHASyncResult.SkippedMissing,
+		var buckets []fileBucket
+		bucketByTarget := make(map[string]int, len(layerItems))
+		for idx, item := range layerItems {
+			key := strings.ToLower(filepath.Clean(item.actCtx.TargetPath))
+			if bIdx, ok := bucketByTarget[key]; ok {
+				buckets[bIdx].indices = append(buckets[bIdx].indices, idx)
+			} else {
+				bucketByTarget[key] = len(buckets)
+				buckets = append(buckets, fileBucket{indices: []int{idx}})
 			}
 		}
 
-		if outcome.QueueSHASync && item.action.SyncSHAManifest && !noSHA {
-			pendingSHASync = append(pendingSHASync, shaSyncTarget{
-				baseName:   filepath.Base(item.actCtx.TargetPath),
-				targetPath: item.actCtx.TargetPath,
-			})
+		layerCtx, cancelLayer := context.WithCancel(ctx)
+		wCount := workers
+		if wCount > len(buckets) {
+			wCount = len(buckets)
+		}
+		bucketCh := make(chan fileBucket, len(buckets))
+		for _, b := range buckets {
+			bucketCh <- b
+		}
+		close(bucketCh)
+
+		var wg sync.WaitGroup
+		for w := 0; w < wCount; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for b := range bucketCh {
+					for _, slotIdx := range b.indices {
+						if err := layerCtx.Err(); err != nil {
+							slotResults[slotIdx].err = err
+							continue
+						}
+						item := layerItems[slotIdx]
+						actCtx := item.actCtx
+						actCtx.DryRun = false
+						actCtx.Concurrency = workers
+						var preparedBackup *BackupTicket
+						actCtx.PrepareBackup = func(actionID, targetPath, sidecarSuffix string) (BackupTicket, error) {
+							entry, sidecarTarget, prepErr := tx.prepareFileMutation(layerCtx, p.verifier, actionID, item.handler.ID(), targetPath, sidecarSuffix)
+							if prepErr != nil {
+								return BackupTicket{}, prepErr
+							}
+							ticket := BackupTicket{
+								RelativePath:   entry.RelativePath,
+								BackupRelPath:  entry.BackupRelPath,
+								SidecarAbsPath: sidecarTarget,
+								SidecarRelPath: entry.SidecarRelPath,
+								OriginalSHA256: entry.OriginalSHA256,
+							}
+							preparedBackup = &ticket
+							return ticket, nil
+						}
+
+						outcome, applyErr := item.handler.ApplyAction(layerCtx, actCtx)
+						if applyErr != nil {
+							slotResults[slotIdx] = applySlotResult{
+								action:     item.action,
+								handlerID:  item.handler.ID(),
+								targetPath: actCtx.TargetPath,
+								backup:     preparedBackup,
+								err:        wrapPatchError(applyErr),
+							}
+							cancelLayer()
+							return
+						}
+
+						slotResults[slotIdx] = applySlotResult{
+							action:     item.action,
+							handlerID:  item.handler.ID(),
+							targetPath: actCtx.TargetPath,
+							backup:     preparedBackup,
+							outcome:    outcome,
+							step: StepResult{
+								ActionID: item.action.ID,
+								Target:   item.action.Target,
+								Status:   outcome.StepStatus,
+								Detail:   outcome.StepDetail,
+							},
+							file: contract.FileChangeDetail{
+								ActionID:       item.action.ID,
+								Path:           actCtx.RelativePath,
+								Status:         outcome.FileStatus,
+								OriginalSHA256: outcome.OriginalSHA256,
+								NewSHA256:      outcome.NewSHA256,
+								BackupPath:     outcome.BackupRelPath,
+								Detail:         outcome.StepDetail,
+							},
+						}
+
+						done := int(appliedCount.Add(1))
+						if prog != nil && totalActions > 0 {
+							pct := 40 + (done*50)/totalActions
+							if pErr := prog.Report(pct, fmt.Sprintf("apply %d/%d", done, totalActions)); pErr != nil {
+								slotResults[slotIdx].err = pErr
+								cancelLayer()
+								return
+							}
+						}
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		cancelLayer()
+
+		// Record any created backups even on failure so failWithRollback cleans up everything,
+		// and preserve deterministic slot ordering.
+		var layerErr error
+		for _, sr := range slotResults {
+			if sr.err != nil {
+				if layerErr == nil || (errors.Is(layerErr, context.Canceled) && !errors.Is(sr.err, context.Canceled)) {
+					layerErr = sr.err
+				}
+				continue
+			}
+			if sr.outcome.Changed && sr.backup != nil {
+				tx.recordMutated(sr.targetPath, RollbackEntry{
+					ActionID:       sr.action.ID,
+					HandlerID:      sr.handlerID,
+					RelativePath:   sr.backup.RelativePath,
+					BackupRelPath:  sr.backup.BackupRelPath,
+					SidecarRelPath: sr.backup.SidecarRelPath,
+					SidecarCreated: sr.outcome.SidecarCreated,
+					OriginalSHA256: sr.outcome.OriginalSHA256,
+					PatchedSHA256:  sr.outcome.NewSHA256,
+					ExistedBefore:  true,
+				})
+				res.ChangedCount++
+			}
+			res.Steps = append(res.Steps, sr.step)
+			res.Files = append(res.Files, sr.file)
+
+			if sr.outcome.SHASyncResult != nil {
+				shaUpdatedTargets = append(shaUpdatedTargets, sr.outcome.SHASyncResult.UpdatedEntries...)
+				res.SHASummary = &contract.SHASummary{
+					ManifestPath:   sr.outcome.SHASyncResult.ManifestPath,
+					Synced:         sr.outcome.SHASyncResult.Updated,
+					TotalEntries:   sr.outcome.SHASyncResult.TotalEntries,
+					UpdatedEntries: sr.outcome.SHASyncResult.UpdatedEntries,
+					SkippedMissing: sr.outcome.SHASyncResult.SkippedMissing,
+				}
+			}
+			if sr.outcome.QueueSHASync && sr.action.SyncSHAManifest && !noSHA {
+				pendingSHASync = append(pendingSHASync, shaSyncTarget{
+					baseName:   filepath.Base(sr.targetPath),
+					targetPath: sr.targetPath,
+				})
+			}
+		}
+		if layerErr != nil {
+			return failWithRollback(layerErr)
 		}
 	}
 
 	if len(pendingSHASync) > 0 && plan.layout.HasSHAManifest {
+		if err := reportProgress(prog, 92, "sync _sha.txt"); err != nil {
+			return failWithRollback(err)
+		}
 		shaPath := plan.layout.SHAManifestPath
 		entry, prevSidecar, prepErr := tx.prepareFileMutation(ctx, p.verifier, "sha-manifest-sync", "", shaPath, ".prev")
 		if prepErr != nil {
@@ -409,7 +564,7 @@ func (p *CorePipeline) Apply(ctx context.Context, req Request) (Result, error) {
 		}
 	}
 
-	if len(tx.newEntries) > 0 {
+	if tx.hasNewEntries() {
 		mergedMeta := tx.buildMergedMetadata(hasExistingMeta)
 		if err := writeRollbackMetadataAtomic(metaPath, mergedMeta); err != nil {
 			return failWithRollback(err)
@@ -417,6 +572,10 @@ func (p *CorePipeline) Apply(ctx context.Context, req Request) (Result, error) {
 		res.BackupDir = rollbackDir
 	} else if hasExistingMeta {
 		res.BackupDir = rollbackDir
+	}
+
+	if err := reportProgress(prog, 100, "apply complete"); err != nil {
+		return failWithRollback(err)
 	}
 
 	res.Success = true
@@ -435,6 +594,7 @@ func (p *CorePipeline) Rollback(ctx context.Context, req Request) (Result, error
 	}
 	start := p.now()
 	res := p.newBaseResult(StageRollback, req)
+	prog := p.progressFor(req)
 
 	hookEntries, hookErr := collectOrderedHooks(ctx, p.reg, p.hooks)
 	if hookErr != nil {
@@ -461,6 +621,10 @@ func (p *CorePipeline) Rollback(ctx context.Context, req Request) (Result, error
 			return r, afterErr
 		}
 		return r, nil
+	}
+
+	if err := reportProgress(prog, 0, "rollback start"); err != nil {
+		return finish(res, err)
 	}
 
 	if strings.TrimSpace(req.GameDir) == "" {
@@ -490,6 +654,11 @@ func (p *CorePipeline) Rollback(ctx context.Context, req Request) (Result, error
 	if !foundMeta {
 		legacyRes, ok, legacyErr := p.tryLegacyOrigRollback(ctx, req, layout, &res, start)
 		if ok || legacyErr != nil {
+			if legacyErr == nil {
+				if pErr := reportProgress(prog, 100, "rollback complete"); pErr != nil {
+					return finish(legacyRes, pErr)
+				}
+			}
 			return finish(legacyRes, legacyErr)
 		}
 		return finish(res, fmt.Errorf("%w: no rollback metadata or .orig backup found in %q", ErrBackupNotFound, layout.GameRoot))
@@ -517,9 +686,14 @@ func (p *CorePipeline) Rollback(ctx context.Context, req Request) (Result, error
 				BackupPath:     entry.BackupRelPath,
 			})
 		}
+		if err := reportProgress(prog, 100, "rollback dry-run complete"); err != nil {
+			return finish(res, err)
+		}
 		return finish(res, nil)
 	}
 
+	totalEntries := len(meta.Entries)
+	restoredIdx := 0
 	for i := len(meta.Entries) - 1; i >= 0; i-- {
 		if err := ctx.Err(); err != nil {
 			return finish(res, err)
@@ -587,9 +761,20 @@ func (p *CorePipeline) Rollback(ctx context.Context, req Request) (Result, error
 			BackupPath:     entry.BackupRelPath,
 			Detail:         outcome.StepDetail,
 		})
+
+		restoredIdx++
+		if prog != nil && totalEntries > 0 {
+			pct := (restoredIdx * 95) / totalEntries
+			if pErr := prog.Report(pct, fmt.Sprintf("rollback %d/%d", restoredIdx, totalEntries)); pErr != nil {
+				return finish(res, pErr)
+			}
+		}
 	}
 
 	if err := cleanupRollbackDir(layout.GameRoot, metaDir, meta.CreatedDirs); err != nil {
+		return finish(res, err)
+	}
+	if err := reportProgress(prog, 100, "rollback complete"); err != nil {
 		return finish(res, err)
 	}
 	return finish(res, nil)
@@ -639,7 +824,12 @@ func DefaultRollbackAction(_ context.Context, rbCtx RollbackContext) (ActionOutc
 	}, nil
 }
 
-func (p *CorePipeline) buildVerifiedPlan(ctx context.Context, req Request) (*verifiedPlan, error) {
+func (p *CorePipeline) buildVerifiedPlan(
+	ctx context.Context,
+	req Request,
+	prog *perf.ProgressReporter,
+	progStart, progEnd int,
+) (*verifiedPlan, error) {
 	errs, _ := manifest.ValidateManifest(&req.Manifest, manifest.DefaultValidationOptions())
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("manifest validation failed: %s", strings.Join(errs, "; "))
@@ -692,81 +882,166 @@ func (p *CorePipeline) buildVerifiedPlan(ctx context.Context, req Request) (*ver
 	if sidecarSuffix == "" {
 		sidecarSuffix = ".orig"
 	}
+	workers := p.concurrencyFor(req)
 
-	for _, act := range execPlan.Ordered {
-		if err := ctx.Err(); err != nil {
-			return plan, err
-		}
+	type verifySlot struct {
+		va   verifiedAction
+		step StepResult
+		file contract.FileChangeDetail
+		sha  *contract.SHASummary
+		err  error
+	}
 
-		handler, err := p.resolveActionHandler(ctx, act.Type)
-		if err != nil {
-			return plan, err
-		}
+	total := len(execPlan.Ordered)
+	var doneCount atomic.Int64
 
-		targetPath, relPath, resolveErr := p.resolveSandboxedTarget(layout, act.Target)
-		if resolveErr != nil {
-			return plan, resolveErr
+	for layerIdx, layer := range execPlan.Layers {
+		if len(layer.Actions) == 0 {
+			continue
 		}
-		curSHA, hashErr := p.verifier.ComputeFile(ctx, targetPath)
-		if hashErr != nil {
-			return plan, hashErr
+		slots := make([]verifySlot, len(layer.Actions))
+		layerCtx, cancelLayer := context.WithCancel(ctx)
+		wCount := workers
+		if wCount > len(layer.Actions) {
+			wCount = len(layer.Actions)
 		}
+		jobCh := make(chan int, len(layer.Actions))
+		for i := range layer.Actions {
+			jobCh <- i
+		}
+		close(jobCh)
 
-		forceSkip := globalForceSkip || strings.EqualFold(strings.TrimSpace(act.Params["forceSkipSha"]), "true")
-		actCtx := ActionContext{
-			Layout:        layout,
-			Resolver:      resolver,
-			Sandbox:       p.sandbox,
-			Verifier:      p.verifier,
-			Action:        act,
-			TargetPath:    targetPath,
-			RelativePath:  relPath,
-			CurrentSHA256: curSHA,
-			ForceSkipSHA:  forceSkip,
-			NoSHA:         noSHA,
-			SidecarSuffix: sidecarSuffix,
-			Options:       req.Options,
-			DryRun:        true,
-		}
+		var wg sync.WaitGroup
+		for w := 0; w < wCount; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobCh {
+					if err := layerCtx.Err(); err != nil {
+						slots[idx].err = err
+						continue
+					}
+					act := layer.Actions[idx]
+					handler, hErr := p.resolveActionHandler(layerCtx, act.Type)
+					if hErr != nil {
+						slots[idx].err = hErr
+						cancelLayer()
+						return
+					}
 
-		outcome, verifyErr := handler.VerifyAction(ctx, actCtx)
-		if verifyErr != nil {
-			return plan, verifyErr
-		}
+					targetPath, relPath, resolveErr := p.resolveSandboxedTarget(layout, act.Target)
+					if resolveErr != nil {
+						slots[idx].err = resolveErr
+						cancelLayer()
+						return
+					}
+					curSHA, hashErr := p.verifier.ComputeFile(layerCtx, targetPath)
+					if hashErr != nil {
+						slots[idx].err = hashErr
+						cancelLayer()
+						return
+					}
 
-		plan.steps = append(plan.steps, StepResult{
-			ActionID: act.ID,
-			Target:   act.Target,
-			Status:   outcome.StepStatus,
-			Detail:   outcome.StepDetail,
-		})
-		plan.files = append(plan.files, contract.FileChangeDetail{
-			ActionID:       act.ID,
-			Path:           relPath,
-			Status:         outcome.FileStatus,
-			OriginalSHA256: outcome.OriginalSHA256,
-			Detail:         outcome.StepDetail,
-		})
-		if outcome.SHASyncResult != nil {
-			plan.shaSummary = &contract.SHASummary{
-				ManifestPath:   outcome.SHASyncResult.ManifestPath,
-				Synced:         false,
-				TotalEntries:   outcome.SHASyncResult.TotalEntries,
-				UpdatedEntries: []string{},
-				SkippedMissing: outcome.SHASyncResult.SkippedMissing,
+					forceSkip := globalForceSkip || strings.EqualFold(strings.TrimSpace(act.Params["forceSkipSha"]), "true")
+					actCtx := ActionContext{
+						Layout:        layout,
+						Resolver:      resolver,
+						Sandbox:       p.sandbox,
+						Verifier:      p.verifier,
+						Action:        act,
+						TargetPath:    targetPath,
+						RelativePath:  relPath,
+						CurrentSHA256: curSHA,
+						ForceSkipSHA:  forceSkip,
+						NoSHA:         noSHA,
+						SidecarSuffix: sidecarSuffix,
+						Concurrency:   workers,
+						Progress:      prog,
+						Options:       req.Options,
+						DryRun:        true,
+					}
+
+					outcome, verifyErr := handler.VerifyAction(layerCtx, actCtx)
+					if verifyErr != nil {
+						slots[idx].err = verifyErr
+						cancelLayer()
+						return
+					}
+
+					var shaSum *contract.SHASummary
+					if outcome.SHASyncResult != nil {
+						shaSum = &contract.SHASummary{
+							ManifestPath:   outcome.SHASyncResult.ManifestPath,
+							Synced:         false,
+							TotalEntries:   outcome.SHASyncResult.TotalEntries,
+							UpdatedEntries: []string{},
+							SkippedMissing: outcome.SHASyncResult.SkippedMissing,
+						}
+					}
+
+					slots[idx] = verifySlot{
+						va: verifiedAction{
+							layerIdx: layerIdx,
+							action:   act,
+							handler:  handler,
+							actCtx:   actCtx,
+							outcome:  outcome,
+						},
+						step: StepResult{
+							ActionID: act.ID,
+							Target:   act.Target,
+							Status:   outcome.StepStatus,
+							Detail:   outcome.StepDetail,
+						},
+						file: contract.FileChangeDetail{
+							ActionID:       act.ID,
+							Path:           relPath,
+							Status:         outcome.FileStatus,
+							OriginalSHA256: outcome.OriginalSHA256,
+							Detail:         outcome.StepDetail,
+						},
+						sha: shaSum,
+					}
+
+					done := int(doneCount.Add(1))
+					if prog != nil && total > 0 && progEnd > progStart {
+						pct := progStart + (done*(progEnd-progStart))/total
+						if pErr := prog.Report(pct, fmt.Sprintf("verify %d/%d", done, total)); pErr != nil {
+							slots[idx].err = pErr
+							cancelLayer()
+							return
+						}
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		cancelLayer()
+
+		var layerErr error
+		for _, s := range slots {
+			if s.err != nil {
+				if layerErr == nil || (errors.Is(layerErr, context.Canceled) && !errors.Is(s.err, context.Canceled)) {
+					layerErr = s.err
+				}
+				continue
+			}
+			plan.actions = append(plan.actions, s.va)
+			plan.steps = append(plan.steps, s.step)
+			plan.files = append(plan.files, s.file)
+			if s.sha != nil {
+				plan.shaSummary = s.sha
 			}
 		}
-
-		plan.actions = append(plan.actions, verifiedAction{
-			action:  act,
-			handler: handler,
-			actCtx:  actCtx,
-			outcome: outcome,
-		})
+		if layerErr != nil {
+			return plan, layerErr
+		}
 	}
 
 	if plan.shaSummary == nil && layout.HasSHAManifest {
-		shaRes, valErr := compat.ValidateSHAManifest(ctx, layout.DataDir, layout.SHAManifestPath)
+		shaRes, valErr := compat.ValidateSHAManifestWithOptions(ctx, layout.DataDir, layout.SHAManifestPath, compat.SHAOptions{
+			Concurrency: workers,
+		})
 		if valErr != nil {
 			return plan, valErr
 		}
@@ -780,6 +1055,35 @@ func (p *CorePipeline) buildVerifiedPlan(ctx context.Context, req Request) (*ver
 	}
 
 	return plan, nil
+}
+
+func (p *CorePipeline) concurrencyFor(req Request) int {
+	if raw := strings.TrimSpace(optionVal(req.Options, "concurrency")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			return v
+		}
+	}
+	if p.concurrency > 0 {
+		return p.concurrency
+	}
+	return 1
+}
+
+func (p *CorePipeline) progressFor(req Request) *perf.ProgressReporter {
+	if p.progress != nil {
+		return p.progress
+	}
+	if isOptionTrue(req.Options, "progress") && p.logWriter != nil {
+		return perf.NewProgressReporter(p.logWriter, 0)
+	}
+	return nil
+}
+
+func reportProgress(prog *perf.ProgressReporter, pct int, detail string) error {
+	if prog == nil {
+		return nil
+	}
+	return prog.Report(pct, detail)
 }
 
 func (p *CorePipeline) resolveSandboxedTarget(layout storage.GameLayout, actionTarget string) (resolvedPath, relPath string, err error) {
@@ -906,7 +1210,6 @@ func (p *CorePipeline) recordHookWarning(res *Result, hookID, phase string, stag
 	}
 	if p.logWriter != nil {
 		if _, wErr := fmt.Fprintf(p.logWriter, "[WARN] %s\n", msg); wErr != nil {
-			// Best-effort diagnostic logging only; non-blocking hook error already captured in res.Warnings.
 			return
 		}
 	}
@@ -1059,12 +1362,14 @@ func (p *CorePipeline) tryLegacyOrigRollback(
 }
 
 type applyTx struct {
+	mu             sync.Mutex
 	gameRoot       string
 	rollbackDir    string
 	manifest       contract.PatchManifest
 	existingMeta   *rollbackMetadata
 	now            time.Time
 	newEntries     []RollbackEntry
+	prepared       []RollbackEntry
 	mutatedTargets map[string]bool
 	createdDirs    []string
 	createdDirSet  map[string]struct{}
@@ -1082,7 +1387,19 @@ func newApplyTx(gameRoot, rollbackDir string, m contract.PatchManifest, existing
 	}
 }
 
-func (tx *applyTx) ensureDirTracked(dir string) error {
+func (tx *applyTx) hasAnyState() bool {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return len(tx.mutatedTargets) > 0 || len(tx.newEntries) > 0 || len(tx.prepared) > 0 || len(tx.createdDirs) > 0
+}
+
+func (tx *applyTx) hasNewEntries() bool {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return len(tx.newEntries) > 0
+}
+
+func (tx *applyTx) ensureDirTrackedLocked(dir string) error {
 	cleanDir := filepath.Clean(dir)
 	cleanRoot := filepath.Clean(tx.gameRoot)
 	var toCreate []string
@@ -1109,7 +1426,7 @@ func (tx *applyTx) ensureDirTracked(dir string) error {
 	return nil
 }
 
-func (tx *applyTx) hasExistingEntry(relPath string) (RollbackEntry, bool) {
+func (tx *applyTx) hasExistingEntryLocked(relPath string) (RollbackEntry, bool) {
 	if tx.existingMeta != nil {
 		for _, e := range tx.existingMeta.Entries {
 			if e.RelativePath == relPath {
@@ -1118,6 +1435,11 @@ func (tx *applyTx) hasExistingEntry(relPath string) (RollbackEntry, bool) {
 		}
 	}
 	for _, e := range tx.newEntries {
+		if e.RelativePath == relPath {
+			return e, true
+		}
+	}
+	for _, e := range tx.prepared {
 		if e.RelativePath == relPath {
 			return e, true
 		}
@@ -1137,9 +1459,13 @@ func (tx *applyTx) prepareFileMutation(
 	if sidecarSuffix != "" {
 		sidecarPath = targetPath + sidecarSuffix
 	}
-	if existing, ok := tx.hasExistingEntry(relPath); ok {
+
+	tx.mu.Lock()
+	if existing, ok := tx.hasExistingEntryLocked(relPath); ok {
+		tx.mu.Unlock()
 		return existing, sidecarPath, nil
 	}
+	tx.mu.Unlock()
 
 	origSHA, err := verifier.ComputeFile(ctx, targetPath)
 	if err != nil {
@@ -1148,7 +1474,13 @@ func (tx *applyTx) prepareFileMutation(
 
 	backupRel := filepath.ToSlash(filepath.Join("files", filepath.FromSlash(relPath)+".bak"))
 	backupAbs := filepath.Join(tx.rollbackDir, filepath.FromSlash(backupRel))
-	if err := tx.ensureDirTracked(filepath.Dir(backupAbs)); err != nil {
+
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if existing, ok := tx.hasExistingEntryLocked(relPath); ok {
+		return existing, sidecarPath, nil
+	}
+	if err := tx.ensureDirTrackedLocked(filepath.Dir(backupAbs)); err != nil {
 		return RollbackEntry{}, "", err
 	}
 	if _, _, err := storage.CopyFileAtomic(targetPath, backupAbs, 0); err != nil {
@@ -1171,10 +1503,14 @@ func (tx *applyTx) prepareFileMutation(
 		OriginalSHA256: origSHA,
 		ExistedBefore:  true,
 	}
+	tx.prepared = append(tx.prepared, entry)
 	return entry, sidecarPath, nil
 }
 
 func (tx *applyTx) recordMutated(targetPath string, entry RollbackEntry) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+
 	tx.mutatedTargets[targetPath] = true
 
 	for i := range tx.newEntries {
@@ -1197,6 +1533,9 @@ func (tx *applyTx) recordMutated(targetPath string, entry RollbackEntry) {
 }
 
 func (tx *applyTx) rollbackNewChanges(_ context.Context, _ compat.Verifier) error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+
 	for i := len(tx.newEntries) - 1; i >= 0; i-- {
 		entry := tx.newEntries[i]
 		targetPath := filepath.Join(tx.gameRoot, filepath.FromSlash(entry.RelativePath))
@@ -1227,11 +1566,24 @@ func (tx *applyTx) rollbackNewChanges(_ context.Context, _ compat.Verifier) erro
 				return err
 			}
 		}
+	} else {
+		for _, p := range tx.prepared {
+			if p.BackupRelPath == "" {
+				continue
+			}
+			bakAbs := filepath.Join(tx.rollbackDir, filepath.FromSlash(p.BackupRelPath))
+			if rmErr := os.Remove(bakAbs); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return fmt.Errorf("remove prepared backup %q during auto-rollback: %w", bakAbs, rmErr)
+			}
+		}
 	}
 	return nil
 }
 
 func (tx *applyTx) buildMergedMetadata(hasExisting bool) rollbackMetadata {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+
 	meta := rollbackMetadata{
 		SchemaVersion: contract.CurrentSchemaVersion,
 		PatchID:       tx.manifest.ID,

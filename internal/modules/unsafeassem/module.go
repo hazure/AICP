@@ -15,6 +15,7 @@ import (
 	"github.com/hazure/aicp/internal/config"
 	"github.com/hazure/aicp/internal/patcher"
 	"github.com/hazure/aicp/internal/pecli"
+	"github.com/hazure/aicp/internal/perf"
 	"github.com/hazure/aicp/internal/storage"
 )
 
@@ -302,10 +303,10 @@ func ScanReader(ctx context.Context, r io.ReaderAt, size int64, sceneString stri
 			return ScanResult{}, findErr
 		}
 		var validPatched []int64
+		var postByte [1]byte
 		for _, off := range patchedOffsets {
 			if off+unsafeAssemBlockLen < size {
-				postByte, readErr := pecli.ReadAtExact(r, size, off+unsafeAssemBlockLen, 1)
-				if readErr == nil && postByte[0] == 0x28 {
+				if readErr := pecli.ReadAtExactInto(r, size, off+unsafeAssemBlockLen, postByte[:]); readErr == nil && postByte[0] == 0x28 {
 					validPatched = append(validPatched, off)
 				}
 			}
@@ -331,13 +332,13 @@ func ScanReader(ctx context.Context, r io.ReaderAt, size int64, sceneString stri
 		token  uint32
 	}
 	var valid []validMatch
+	var window [unsafeAssemBlockLen + 1]byte
 	for _, ldstrPos := range matchingOffsets {
 		blockStart := ldstrPos - int64(len(unsafeAssemPrefix))
 		if blockStart < 0 || blockStart+unsafeAssemBlockLen+1 > size {
 			continue
 		}
-		window, readErr := pecli.ReadAtExact(r, size, blockStart, unsafeAssemBlockLen+1)
-		if readErr != nil {
+		if readErr := pecli.ReadAtExactInto(r, size, blockStart, window[:]); readErr != nil {
 			continue
 		}
 		if !bytes.Equal(window[0:3], unsafeAssemPrefix) {
@@ -396,8 +397,16 @@ func findAllPatternsStreaming(ctx context.Context, r io.ReaderAt, size int64, pa
 		return nil, nil
 	}
 
-	const chunkBytes = 64 * 1024
+	pool := perf.DefaultPool()
+	bufPtr := pool.Acquire()
+	defer pool.Release(bufPtr)
+	poolBuf := *bufPtr
+
 	overlap := maxPatLen - 1
+	chunkBytes := len(poolBuf) - overlap
+	if chunkBytes <= 0 {
+		chunkBytes = len(poolBuf) / 2
+	}
 	seen := make(map[int64]struct{})
 
 	for cursor := int64(0); cursor < size; {
@@ -408,16 +417,29 @@ func findAllPatternsStreaming(ctx context.Context, r io.ReaderAt, size int64, pa
 		if winStart < 0 {
 			winStart = 0
 		}
-		winEnd := cursor + chunkBytes
+		winEnd := cursor + int64(chunkBytes)
 		if winEnd > size {
 			winEnd = size
 		}
-		buf, err := pecli.ReadAtExact(r, size, winStart, int(winEnd-winStart))
-		if err != nil {
-			if errors.Is(err, pecli.ErrIncompatibleMetadata) {
-				return nil, fmt.Errorf("%w: %v", patcher.ErrIncompatibleVersion, err)
+		winLen := int(winEnd - winStart)
+		var buf []byte
+		if winLen <= len(poolBuf) {
+			buf = poolBuf[:winLen]
+			if err := pecli.ReadAtExactInto(r, size, winStart, buf); err != nil {
+				if errors.Is(err, pecli.ErrIncompatibleMetadata) {
+					return nil, fmt.Errorf("%w: %v", patcher.ErrIncompatibleVersion, err)
+				}
+				return nil, err
 			}
-			return nil, err
+		} else {
+			var err error
+			buf, err = pecli.ReadAtExact(r, size, winStart, winLen)
+			if err != nil {
+				if errors.Is(err, pecli.ErrIncompatibleMetadata) {
+					return nil, fmt.Errorf("%w: %v", patcher.ErrIncompatibleVersion, err)
+				}
+				return nil, err
+			}
 		}
 
 		for _, pat := range patterns {

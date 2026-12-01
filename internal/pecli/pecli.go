@@ -10,6 +10,8 @@ import (
 	"io"
 	"strings"
 	"unicode/utf16"
+
+	"github.com/hazure/aicp/internal/perf"
 )
 
 const (
@@ -69,21 +71,36 @@ type MethodPatchPlan struct {
 
 // ReadAtExact reads exactly n bytes at off within size, failing on out-of-bounds reads.
 func ReadAtExact(r io.ReaderAt, size int64, off int64, n int) ([]byte, error) {
-	if off < 0 || n < 0 || off+int64(n) > size {
-		return nil, fmt.Errorf("%w: out-of-bounds read at 0x%X (len=%d, size=%d)", ErrIncompatibleMetadata, off, n, size)
-	}
 	if n == 0 {
+		if off < 0 || off > size {
+			return nil, fmt.Errorf("%w: out-of-bounds read at 0x%X (len=%d, size=%d)", ErrIncompatibleMetadata, off, n, size)
+		}
 		return nil, nil
 	}
 	buf := make([]byte, n)
-	readN, err := r.ReadAt(buf, off)
-	if err != nil && err != io.EOF {
-		return nil, fmt.Errorf("read at 0x%X: %w", off, err)
-	}
-	if readN != n {
-		return nil, fmt.Errorf("%w: short read at 0x%X: expected %d, got %d", ErrIncompatibleMetadata, off, n, readN)
+	if err := ReadAtExactInto(r, size, off, buf); err != nil {
+		return nil, err
 	}
 	return buf, nil
+}
+
+// ReadAtExactInto fills dst with bytes from r at off within size using zero extra allocations.
+func ReadAtExactInto(r io.ReaderAt, size int64, off int64, dst []byte) error {
+	n := len(dst)
+	if off < 0 || int64(n) > size-off {
+		return fmt.Errorf("%w: out-of-bounds read at 0x%X (len=%d, size=%d)", ErrIncompatibleMetadata, off, n, size)
+	}
+	if n == 0 {
+		return nil
+	}
+	readN, err := r.ReadAt(dst, off)
+	if err != nil && err != io.EOF {
+		return fmt.Errorf("read at 0x%X: %w", off, err)
+	}
+	if readN != n {
+		return fmt.Errorf("%w: short read at 0x%X: expected %d, got %d", ErrIncompatibleMetadata, off, n, readN)
+	}
+	return nil
 }
 
 // RVAToOffsetAndLimit maps an RVA to a file offset and containing section raw end bound.
@@ -115,8 +132,8 @@ func ParseCLIMetadata(r io.ReaderAt, size int64) (*CLIMetadata, error) {
 	if r == nil || size < 0x40 {
 		return nil, fmt.Errorf("%w: invalid PE format: file too small", ErrIncompatibleMetadata)
 	}
-	dosHdr, err := ReadAtExact(r, size, 0, 0x40)
-	if err != nil {
+	var dosHdr [0x40]byte
+	if err := ReadAtExactInto(r, size, 0, dosHdr[:]); err != nil {
 		return nil, err
 	}
 	if dosHdr[0] != 'M' || dosHdr[1] != 'Z' {
@@ -126,8 +143,8 @@ func ParseCLIMetadata(r io.ReaderAt, size int64) (*CLIMetadata, error) {
 	if peOff+0x18 > size {
 		return nil, fmt.Errorf("%w: invalid PE format: out-of-bounds PE header offset", ErrIncompatibleMetadata)
 	}
-	coffHdr, err := ReadAtExact(r, size, peOff, 0x18)
-	if err != nil {
+	var coffHdr [0x18]byte
+	if err := ReadAtExactInto(r, size, peOff, coffHdr[:]); err != nil {
 		return nil, err
 	}
 	if string(coffHdr[0:4]) != "PE\x00\x00" {
@@ -140,9 +157,19 @@ func ParseCLIMetadata(r io.ReaderAt, size int64) (*CLIMetadata, error) {
 	if optHdrSize < 0x60 || optOff+int64(optHdrSize) > size {
 		return nil, fmt.Errorf("%w: invalid PE format: truncated Optional Header", ErrIncompatibleMetadata)
 	}
-	optHdr, err := ReadAtExact(r, size, optOff, optHdrSize)
-	if err != nil {
-		return nil, err
+	var optStack [0xF0]byte
+	var optHdr []byte
+	if optHdrSize <= len(optStack) {
+		optHdr = optStack[:optHdrSize]
+		if err := ReadAtExactInto(r, size, optOff, optHdr); err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		optHdr, err = ReadAtExact(r, size, optOff, optHdrSize)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	magic := binary.LittleEndian.Uint16(optHdr[0:2])
@@ -200,8 +227,8 @@ func ParseCLIMetadata(r io.ReaderAt, size int64) (*CLIMetadata, error) {
 	if !ok || clrOff+72 > clrSecEnd {
 		return nil, fmt.Errorf("%w: unable to resolve CLR Runtime Header within PE sections", ErrIncompatibleMetadata)
 	}
-	clrHdr, err := ReadAtExact(r, size, clrOff, 72)
-	if err != nil {
+	var clrHdr [72]byte
+	if err := ReadAtExactInto(r, size, clrOff, clrHdr[:]); err != nil {
 		return nil, err
 	}
 	metaRVA := binary.LittleEndian.Uint32(clrHdr[8:12])
@@ -211,8 +238,8 @@ func ParseCLIMetadata(r io.ReaderAt, size int64) (*CLIMetadata, error) {
 	if !ok || metaSize < 16 || metaOff+16 > metaSecEnd {
 		return nil, fmt.Errorf("%w: unable to resolve CLI Metadata Root within PE sections", ErrIncompatibleMetadata)
 	}
-	metaHdr, err := ReadAtExact(r, size, metaOff, 16)
-	if err != nil {
+	var metaHdr [16]byte
+	if err := ReadAtExactInto(r, size, metaOff, metaHdr[:]); err != nil {
 		return nil, err
 	}
 	if binary.LittleEndian.Uint32(metaHdr[0:4]) != cliMetadataSig {
@@ -311,8 +338,16 @@ func ExtractUserStringToken(r io.ReaderAt, size int64, meta *CLIMetadata, target
 		return 0, false, fmt.Errorf("%w: #US stream exceeds file size", ErrIncompatibleMetadata)
 	}
 
-	const chunkBytes = 64 * 1024
+	pool := perf.DefaultPool()
+	bufPtr := pool.Acquire()
+	defer pool.Release(bufPtr)
+	poolBuf := *bufPtr
+
 	overlap := 4 + len(targetUTF16) + 1
+	chunkBytes := len(poolBuf) - overlap
+	if chunkBytes <= 0 {
+		chunkBytes = len(poolBuf) / 2
+	}
 	for cursor := usStart; cursor < usEnd; {
 		winStart := cursor - int64(overlap)
 		if winStart < usStart {
@@ -322,9 +357,19 @@ func ExtractUserStringToken(r io.ReaderAt, size int64, meta *CLIMetadata, target
 		if winEnd > usEnd {
 			winEnd = usEnd
 		}
-		buf, err := ReadAtExact(r, size, winStart, int(winEnd-winStart))
-		if err != nil {
-			return 0, false, err
+		winLen := int(winEnd - winStart)
+		var buf []byte
+		if winLen <= len(poolBuf) {
+			buf = poolBuf[:winLen]
+			if err := ReadAtExactInto(r, size, winStart, buf); err != nil {
+				return 0, false, err
+			}
+		} else {
+			var err error
+			buf, err = ReadAtExact(r, size, winStart, winLen)
+			if err != nil {
+				return 0, false, err
+			}
 		}
 
 		searchFrom := 0
@@ -727,8 +772,8 @@ func BuildMethodPatchPlan(r io.ReaderAt, size int64, info MethodDefInfo, stub []
 	if info.FileOffset < 0 || info.FileOffset >= info.SecEnd {
 		return MethodPatchPlan{}, fmt.Errorf("%w: method %s RVA 0x%X could not be mapped to file", ErrIncompatibleMetadata, info.FullName, info.RVA)
 	}
-	firstByteBuf, err := ReadAtExact(r, size, info.FileOffset, 1)
-	if err != nil {
+	var firstByteBuf [1]byte
+	if err := ReadAtExactInto(r, size, info.FileOffset, firstByteBuf[:]); err != nil {
 		return MethodPatchPlan{}, err
 	}
 	b0 := firstByteBuf[0]
@@ -778,8 +823,8 @@ func BuildMethodPatchPlan(r io.ReaderAt, size int64, info MethodDefInfo, stub []
 		if info.FileOffset+12 > info.SecEnd {
 			return MethodPatchPlan{}, fmt.Errorf("%w: fat method %s header truncated at 0x%X", ErrIncompatibleMetadata, info.FullName, info.FileOffset)
 		}
-		hdr, err := ReadAtExact(r, size, info.FileOffset, 12)
-		if err != nil {
+		var hdr [12]byte
+		if err := ReadAtExactInto(r, size, info.FileOffset, hdr[:]); err != nil {
 			return MethodPatchPlan{}, err
 		}
 		flagsAndSize := binary.LittleEndian.Uint16(hdr[0:2])

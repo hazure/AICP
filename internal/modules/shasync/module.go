@@ -102,7 +102,10 @@ func (m *Module) VerifyAction(ctx context.Context, actCtx patcher.ActionContext)
 	if dataRoot == "" {
 		dataRoot = filepath.Dir(filepath.Dir(actCtx.TargetPath))
 	}
-	shaRes, err := compat.ValidateSHAManifest(ctx, dataRoot, actCtx.TargetPath)
+	shaRes, err := compat.ValidateSHAManifestWithOptions(ctx, dataRoot, actCtx.TargetPath, compat.SHAOptions{
+		Concurrency: actCtx.Concurrency,
+		Progress:    actCtx.Progress,
+	})
 	if err != nil {
 		return patcher.ActionOutcome{}, err
 	}
@@ -140,7 +143,10 @@ func (m *Module) ApplyAction(ctx context.Context, actCtx patcher.ActionContext) 
 	if dataRoot == "" {
 		dataRoot = filepath.Dir(filepath.Dir(actCtx.TargetPath))
 	}
-	syncRes, syncErr := compat.RefreshAllSHA(ctx, dataRoot, actCtx.TargetPath, false)
+	syncRes, syncErr := compat.RefreshAllSHAWithOptions(ctx, dataRoot, actCtx.TargetPath, false, compat.SHAOptions{
+		Concurrency: actCtx.Concurrency,
+		Progress:    actCtx.Progress,
+	})
 	if syncErr != nil {
 		if sidecarCreated {
 			if rmErr := os.Remove(ticket.SidecarAbsPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {

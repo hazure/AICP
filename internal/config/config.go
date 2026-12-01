@@ -7,9 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"runtime"
+	"strconv"
 	"strings"
 
+	"github.com/hazure/aicp/internal/perf"
 	"github.com/hazure/aicp/internal/storage"
 )
 
@@ -19,7 +23,7 @@ const DefaultEnvPrefix = "AICP_"
 // DefaultModulesConfigName is the soft-coded default filename for runtime module overrides.
 const DefaultModulesConfigName = "aicp_modules.json"
 
-// Config holds soft-coded paths, runtime toggles, and registry controls.
+// Config holds soft-coded paths, runtime toggles, performance tunables, and registry controls.
 type Config struct {
 	GameDir           string            `json:"gameDir"`
 	GamesRoot         string            `json:"gamesRoot"`
@@ -32,6 +36,9 @@ type Config struct {
 	ProtectedPaths    []string          `json:"protectedPaths,omitempty"`
 	WineDrivePrefix   string            `json:"wineDrivePrefix"`
 	WineHostRoot      string            `json:"wineHostRoot"`
+	Concurrency       int               `json:"concurrency,omitempty"`
+	StreamBufferSize  int               `json:"streamBufferSize,omitempty"`
+	EnableProgress    bool              `json:"enableProgress,omitempty"`
 	Extra             map[string]string `json:"extra,omitempty"`
 }
 
@@ -45,6 +52,10 @@ type LoadOptions struct {
 
 // DefaultConfig returns relative, platform-neutral baseline settings.
 func DefaultConfig() Config {
+	workers := runtime.NumCPU()
+	if workers < 1 {
+		workers = 1
+	}
 	return Config{
 		GameDir:           "",
 		GamesRoot:         "Games",
@@ -57,6 +68,9 @@ func DefaultConfig() Config {
 		ProtectedPaths:    []string{},
 		WineDrivePrefix:   "Z:",
 		WineHostRoot:      "",
+		Concurrency:       workers,
+		StreamBufferSize:  perf.DefaultBufferSize,
+		EnableProgress:    false,
 		Extra:             map[string]string{},
 	}
 }
@@ -86,21 +100,20 @@ func Load(_ context.Context, opts LoadOptions) (Config, []string, error) {
 	}
 
 	if cfgPath != "" {
-		data, err := os.ReadFile(cfgPath)
-		if err != nil {
+		if err := loadJSONConfigFile(&cfg, cfgPath); err != nil {
 			if errors.Is(err, os.ErrNotExist) && !opts.RequireFile && !explicitPath {
 				warnings = append(warnings, fmt.Sprintf("config file %q not found; using defaults", cfgPath))
 			} else {
-				return Config{}, warnings, fmt.Errorf("read config file %q: %w", cfgPath, err)
-			}
-		} else {
-			if err := mergeJSONConfig(&cfg, data); err != nil {
-				return Config{}, warnings, fmt.Errorf("parse config file %q: %w", cfgPath, err)
+				return Config{}, warnings, err
 			}
 		}
 	}
 
 	applyEnvOverrides(&cfg, prefix, lookup)
+	if cfg.Concurrency < 1 {
+		cfg.Concurrency = 1
+	}
+	cfg.StreamBufferSize = perf.ClampBufferSize(cfg.StreamBufferSize)
 	return cfg, warnings, nil
 }
 
@@ -116,11 +129,27 @@ func (c Config) PathResolver() *storage.PathResolver {
 	})
 }
 
-func mergeJSONConfig(cfg *Config, raw []byte) error {
-	var fileCfg Config
-	if err := json.Unmarshal(raw, &fileCfg); err != nil {
-		return err
+func loadJSONConfigFile(cfg *Config, cfgPath string) (err error) {
+	f, err := os.Open(cfgPath)
+	if err != nil {
+		return fmt.Errorf("read config file %q: %w", cfgPath, err)
 	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close config file %q: %w", cfgPath, closeErr)
+		}
+	}()
+
+	var fileCfg Config
+	dec := json.NewDecoder(io.LimitReader(f, 4<<20))
+	if err := dec.Decode(&fileCfg); err != nil {
+		return fmt.Errorf("parse config file %q: %w", cfgPath, err)
+	}
+	mergeConfigFields(cfg, fileCfg)
+	return nil
+}
+
+func mergeConfigFields(cfg *Config, fileCfg Config) {
 	if fileCfg.GameDir != "" {
 		cfg.GameDir = fileCfg.GameDir
 	}
@@ -154,13 +183,21 @@ func mergeJSONConfig(cfg *Config, raw []byte) error {
 	if fileCfg.WineHostRoot != "" {
 		cfg.WineHostRoot = fileCfg.WineHostRoot
 	}
+	if fileCfg.Concurrency > 0 {
+		cfg.Concurrency = fileCfg.Concurrency
+	}
+	if fileCfg.StreamBufferSize > 0 {
+		cfg.StreamBufferSize = fileCfg.StreamBufferSize
+	}
+	if fileCfg.EnableProgress {
+		cfg.EnableProgress = true
+	}
 	for k, v := range fileCfg.Extra {
 		if cfg.Extra == nil {
 			cfg.Extra = map[string]string{}
 		}
 		cfg.Extra[k] = v
 	}
-	return nil
 }
 
 func applyEnvOverrides(cfg *Config, prefix string, lookup func(string) (string, bool)) {
@@ -181,6 +218,22 @@ func applyEnvOverrides(cfg *Config, prefix string, lookup func(string) (string, 
 	applyStr(prefix+"MODULES_CONFIG", &cfg.ModulesConfigPath)
 	applyStr(prefix+"WINE_DRIVE_PREFIX", &cfg.WineDrivePrefix)
 	applyStr(prefix+"WINE_HOST_ROOT", &cfg.WineHostRoot)
+
+	if rawConc, ok := lookup(prefix + "CONCURRENCY"); ok && strings.TrimSpace(rawConc) != "" {
+		if parsed, err := strconv.Atoi(strings.TrimSpace(rawConc)); err == nil && parsed > 0 {
+			cfg.Concurrency = parsed
+		}
+	}
+	if rawBuf, ok := lookup(prefix + "STREAM_BUFFER_SIZE"); ok && strings.TrimSpace(rawBuf) != "" {
+		if parsed, err := strconv.Atoi(strings.TrimSpace(rawBuf)); err == nil && parsed > 0 {
+			cfg.StreamBufferSize = parsed
+		}
+	}
+	if rawProg, ok := lookup(prefix + "PROGRESS"); ok && strings.TrimSpace(rawProg) != "" {
+		if parsed, err := strconv.ParseBool(strings.TrimSpace(rawProg)); err == nil {
+			cfg.EnableProgress = parsed
+		}
+	}
 
 	if rawProt, ok := lookup(prefix + "PROTECTED_PATHS"); ok {
 		parts := strings.Split(rawProt, ",")

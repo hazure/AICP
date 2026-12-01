@@ -5,6 +5,7 @@ import (
 
 	"github.com/hazure/aicp/internal/compat"
 	"github.com/hazure/aicp/internal/contract"
+	"github.com/hazure/aicp/internal/perf"
 	"github.com/hazure/aicp/internal/registry"
 	"github.com/hazure/aicp/internal/storage"
 )
@@ -48,6 +49,8 @@ type ActionContext struct {
 	ForceSkipSHA  bool
 	NoSHA         bool
 	SidecarSuffix string
+	Concurrency   int
+	Progress      *perf.ProgressReporter
 	Options       map[string]string
 	DryRun        bool
 

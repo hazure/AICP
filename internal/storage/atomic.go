@@ -10,9 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-)
 
-const streamCopyChunkSize = 64 * 1024
+	"github.com/hazure/aicp/internal/perf"
+)
 
 // ErrCircuitBreaker indicates that pre-write byte verification at a target offset failed.
 var ErrCircuitBreaker = errors.New("pre-write signature mismatch")
@@ -62,9 +62,12 @@ func CopyFileAtomic(srcPath, dstPath string, mode os.FileMode) (written int64, s
 
 	srcHash := sha256.New()
 	written, shaHex, err = WriteFileAtomicStream(dstPath, mode, func(w io.Writer) error {
-		buf := make([]byte, streamCopyChunkSize)
+		pool := perf.DefaultPool()
+		bufPtr := pool.Acquire()
+		defer pool.Release(bufPtr)
+
 		mw := io.MultiWriter(w, srcHash)
-		n, copyErr := io.CopyBuffer(mw, srcFile, buf)
+		n, copyErr := io.CopyBuffer(mw, srcFile, *bufPtr)
 		if copyErr != nil {
 			return fmt.Errorf("stream copy %q: %w", srcPath, copyErr)
 		}
@@ -231,8 +234,25 @@ func PatchRegionsAtomic(targetPath string, regions []PatchRegion, backupPath str
 	}()
 
 	origHash := sha256.New()
+	maxRegLen := 0
+	for _, reg := range sorted {
+		if len(reg.Expected) > maxRegLen {
+			maxRegLen = len(reg.Expected)
+		}
+	}
 	written, patchedSHA, err := WriteFileAtomicStream(cleanTarget, info.Mode().Perm(), func(w io.Writer) error {
-		buf := make([]byte, streamCopyChunkSize)
+		pool := perf.DefaultPool()
+		bufPtr := pool.Acquire()
+		defer pool.Release(bufPtr)
+		buf := *bufPtr
+
+		var scratchBuf []byte
+		if maxRegLen <= len(buf) {
+			scratchBuf = buf
+		} else {
+			scratchBuf = make([]byte, maxRegLen)
+		}
+
 		var cursor int64
 		for _, reg := range sorted {
 			gap := reg.Offset - cursor
@@ -242,7 +262,7 @@ func PatchRegionsAtomic(targetPath string, regions []PatchRegion, backupPath str
 					return fmt.Errorf("stream pre-patch gap: %w", copyErr)
 				}
 			}
-			origSlice := make([]byte, len(reg.Expected))
+			origSlice := scratchBuf[:len(reg.Expected)]
 			if _, readErr := io.ReadFull(srcFile, origSlice); readErr != nil {
 				return fmt.Errorf("read target region at 0x%X: %w", reg.Offset, readErr)
 			}
@@ -285,8 +305,22 @@ func verifyExpectedRegions(targetPath string, regions []PatchRegion) (err error)
 		}
 	}()
 
+	maxLen := 0
 	for _, reg := range regions {
-		buf := make([]byte, len(reg.Expected))
+		if len(reg.Expected) > maxLen {
+			maxLen = len(reg.Expected)
+		}
+	}
+	pool := perf.DefaultPool()
+	bufPtr := pool.Acquire()
+	defer pool.Release(bufPtr)
+	scratch := *bufPtr
+	if maxLen > len(scratch) {
+		scratch = make([]byte, maxLen)
+	}
+
+	for _, reg := range regions {
+		buf := scratch[:len(reg.Expected)]
 		if _, readErr := f.ReadAt(buf, reg.Offset); readErr != nil {
 			return fmt.Errorf("read %q at offset 0x%X: %w", targetPath, reg.Offset, readErr)
 		}
