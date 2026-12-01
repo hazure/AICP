@@ -53,9 +53,10 @@
         "https://ghfast.top/https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-proot-bookworm-11.16.tar.gz",
         "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/aicp-wine-fex-arm64-proot-bookworm-11.16.tar.gz"
       ],
-      "sha256": "",
+      "sha256": "6ab587b0261f678b6fe6f71697e69a911a71ee00c1dde5b8072cb9ecbf992092",
+      "sizeBytes": 219480553,
       "sha256Sidecar": true,
-      "expectedSha256Status": "PENDING_FIRST_WORKFLOW_DISPATCH: trigger .github/workflows/build-wine-arm64.yml manually on GitHub Actions, then copy the published .tar.gz.sha256 digest here (or rely on sha256Sidecar verification when published).",
+      "expectedSha256Status": "verified_published_release",
       "expectedOutputs": [
         "bin/wine",
         "lib/wine/aarch64-windows/libarm64ecfex.dll",
