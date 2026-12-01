@@ -13,26 +13,15 @@
 2. **状态机强耦合**：`SceneTitleTemp` 会轮询等待 `progress` 返回 `false`。若篡改不当恒返回 `true`，会造成死锁挂起；
 3. **架构正交性**：修改数据文件（`_sha.txt`）比修改代码文件（DLL）具备更高的工程稳定性与可维护性。
 
-## 3. 同步脚本实现（`update_sha.py`）
+## 3. Go 并行原子同步实现（`internal/compat` & `internal/modules/shasync`）
 
-仓库提供了自动哈希表同步工具 `update_sha.py`，其执行流程如下：
-1. 自动定位目标游戏目录中的 `AliceInCradle_Data/StreamingAssets/_sha.txt`；
-2. 逐行读取相对路径，计算对应文件的当前实际 SHA-256 哈希值；
-3. 比较实际哈希与记录哈希。若不匹配，在内存中更新对应的哈希行；
-4. 格式化并写回 `_sha.txt`，确保所有 31 个核心文件哈希全部严丝合缝匹配。
+仓库通过 Go 引擎内置的 `sha_sync` 模块（`internal/modules/shasync` 与 `internal/compat/sha_manifest.go`）完成哈希清单校验与同步，执行流程如下：
+1. 经由 `internal/storage.PathResolver` 与沙盒路径防御定位 `AliceInCradle_Data/StreamingAssets/_sha.txt`（兼容 POSIX 与 Wine `Z:\` 路径及大小写回退）；
+2. 兼容单行与双行 `_sha.txt` 格式，采用有界 Goroutine 并发池与 `sync.Pool` 流式重算各条目 SHA-256；
+3. 比较实际哈希与记录哈希，仅对变化条目更新并保留原始换行风格（LF/CRLF）；
+4. 先保留 `.prev` / 回滚备份，经同目录临时文件 `Sync()` 与原子 `os.Rename` 写回 `_sha.txt`。
 
 ```bash
-# 执行哈希表同步
-python3 update_sha.py
-```
-
-执行输出示例：
-```text
-Using game data directory: /path/to/AliceInCradle_Data
-Using checksum file: /path/to/AliceInCradle_Data/StreamingAssets/_sha.txt
-[OK]      Managed/Mono.Posix.dll
-[OK]      Managed/Assembly-CSharp.dll
-[UPDATED] Managed/unsafeAssem.dll
-...
-All hashes match. _sha.txt update complete.
+# 仅跳过二进制修补并重算同步 _sha.txt
+./aicp apply --json --force-skip-sha --game-dir <游戏目录> --manifest <清单路径>
 ```

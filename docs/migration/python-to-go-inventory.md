@@ -1,7 +1,7 @@
 # 原 Python 项目全量盘点与 Go 移植基线 (`python-to-go-inventory`)
 
 > 基线来源：`~/aicp`（`https://github.com/hazure/AICP.git`，基线分支 `feat/r1-aicp-go-foundation`）
-> 盘点状态：已完成冗余资产清理，仅保留 R2 等价移植所需的**纯补丁集核心资产**（只读基线）
+> 盘点状态：**已归档（迁移完成）** — 原根目录 Python 脚本（`patch_unsafeAssem.py`、`unmosaic.py`、`update_sha.py`）已完成 Go 等价移植并通过 `testdata/golden/` 回归验证后正式下线移除；现保留 `testdata/golden/` 黄金样本与 `src/stub_perfect.c`。
 > 目标模块：`github.com/hazure/aicp`（Go `1.22`+，`CGO_ENABLED=0`，纯标准库）
 
 ---

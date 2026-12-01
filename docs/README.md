@@ -30,10 +30,11 @@
 - **技术绕过方案实现**：
   - [原生 Win64 启动桩重构](bypass/launcher-stub.md)：实现仅 2.5 KB 的零 CRT 纯系统调用启动器，直通 `UnityPlayer.dll!UnityMain2`。
   - [CIL 字节码控制流重定向](bypass/bytecode-patch.md)：通过单指令短跳重定向绕过 `SceneCannotLaunch_InvalidEnviroment` 报错场景。
-  - [动态哈希散列表同步](bypass/hash-sync.md)：基于 Python 动态同步 `_sha.txt`，恢复原生校验器合规状态。
-- **实战指南与常见问题**：
-  - [快速上手指引](guide/quickstart.md)：基于 `AIC_GAME_DIR` 环境变量的自动化五步落地教程。
-  - [多编译器构建指南](guide/compiler.md)：提供 Clang、GCC 与 MSVC 三套原生编译流水线。
-  - [常见问题与避坑指南 (FAQ)](guide/faq.md)：深度复盘 Wine 环境下的 Vulkan Swapchain 重建死锁与宽字符参数规范。
+  - [动态哈希散列表同步](bypass/hash-sync.md)：基于 Go 引擎（`internal/compat` 与 `internal/modules/shasync`）并行原子同步 `_sha.txt`，恢复原生校验器合规状态。
+- **架构、性能与运行环境指南**：
+  - [Go 微内核架构设计](ARCHITECTURE.md)：分层架构、插件注册表、拓扑调度与 `--json` / `[PROGRESS]` 契约。
+  - [FEX + Wine + DXVK 依赖与调度指南](FEX_DEPENDENCIES.md)：ARM64 运行时依赖清单、手动 CI 构建与环境变量注入说明。
+  - [v8 性能基准与压测报告](perf/r4-v8-benchmark.md)：`sync.Pool` 流式 I/O、并发加速与交叉编译产物体积基准数据。
+  - [多编译器构建指南](guide/compiler.md)：提供 Clang、GCC 与 MSVC 三套原生启动桩编译流水线。
 - **法律声明与维护者原则**：
   - [法律声明与正版倡议](disclaimer.md)：正版持有声明、官方免责、即刻下线机制与终局寄语。
