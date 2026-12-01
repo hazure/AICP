@@ -141,11 +141,14 @@ jobs:
           fi
 
           HOST_ARCH="$(uname -m)"
-          echo "[INFO] Runner host architecture: ${HOST_ARCH}"
+          echo "[INFO] Runner kernel/arch: $(uname -a)"
           if [[ "${HOST_ARCH}" != "aarch64" && "${HOST_ARCH}" != "arm64" ]]; then
             echo "[ERROR] Expected native ARM64 runner (ubuntu-24.04-arm), got: ${HOST_ARCH}" >&2
             exit 1
           fi
+          command -v docker >/dev/null || { echo "[ERROR] docker not found on runner" >&2; exit 1; }
+          command -v file >/dev/null || { echo "[ERROR] file utility not found on runner" >&2; exit 1; }
+          command -v python3 >/dev/null || { echo "[ERROR] python3 not found on runner" >&2; exit 1; }
 
           SAFE_VER="$(printf '%s' '${{ inputs.hangover_ref }}' | sed 's/^hangover-//; s/[^A-Za-z0-9._-]/_/g')"
           ARCHIVE_NAME="aicp-wine-fex-arm64-${{ inputs.target_mode }}-${SAFE_VER}.tar.gz"
@@ -162,7 +165,10 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 --branch "${{ inputs.hangover_ref }}" "${{ inputs.hangover_repo }}" hangover-src
-          git -C hangover-src submodule update --init --recursive --depth 1 -- wine fex
+          if ! git -C hangover-src submodule update --init --recursive --depth 1 -- wine fex; then
+            echo "[WARN] Shallow submodule fetch rejected by remote; retrying full submodule fetch..." >&2
+            git -C hangover-src submodule update --init --recursive -- wine fex
+          fi
           HOVERSION="$(git -C hangover-src describe --tags --always | sed 's/^hangover-//')"
           echo "HOVERSION=${HOVERSION}" >> "${GITHUB_ENV}"
           echo "[INFO] Checked out Hangover version: ${HOVERSION}"
@@ -258,19 +264,32 @@ jobs:
               RESOLVED_PKGS+=("$(resolve_pkg "${spec}")"); \
             done; \
             apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends "${RESOLVED_PKGS[@]}"; \
+            ldconfig; \
             apt-get clean; \
             rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
           # Install native aarch64 llvm-mingw UCRT toolchain (~74 MiB compressed, glibc 2.35+ compatible with Bookworm glibc 2.36)
+          # Also persist /opt/llvm-mingw/bin in /etc/profile.d so login shells (`bash -l`) cannot strip PATH via /etc/profile.
           RUN LLVMMINGW_PKG="llvm-mingw-${LLVMMINGW_VER}-ucrt-ubuntu-22.04-aarch64"; \
             curl -fsSL --retry 3 --retry-delay 3 \
               "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVMMINGW_VER}/${LLVMMINGW_PKG}.tar.xz" \
               -o /tmp/llvm-mingw.tar.xz; \
-            mkdir -p /opt/llvm-mingw; \
+            mkdir -p /opt/llvm-mingw /etc/profile.d; \
             tar -xJf /tmp/llvm-mingw.tar.xz -C /opt/llvm-mingw --strip-components=1; \
             rm -f /tmp/llvm-mingw.tar.xz; \
-            /opt/llvm-mingw/bin/arm64ec-w64-mingw32-clang --version; \
-            /opt/llvm-mingw/bin/aarch64-w64-mingw32-clang --version
+            printf 'export PATH="/opt/llvm-mingw/bin:${PATH}"\n' > /etc/profile.d/llvm-mingw.sh; \
+            chmod 644 /etc/profile.d/llvm-mingw.sh; \
+            ls -la /opt/llvm-mingw/bin; \
+            for bin in \
+              /opt/llvm-mingw/bin/clang \
+              /opt/llvm-mingw/bin/aarch64-w64-mingw32-clang \
+              /opt/llvm-mingw/bin/aarch64-w64-mingw32-clang++ \
+              /opt/llvm-mingw/bin/arm64ec-w64-mingw32-clang \
+              /opt/llvm-mingw/bin/arm64ec-w64-mingw32-clang++ \
+              /opt/llvm-mingw/bin/i686-w64-mingw32-clang; do \
+              test -x "${bin}"; \
+              "${bin}" --version | sed -n 1p; \
+            done
 
           ENV PATH="/opt/llvm-mingw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
           DOCKERFILE
@@ -283,7 +302,7 @@ jobs:
             "${GITHUB_WORKSPACE}/docker-builder"
           df -h /
 
-      - name: Compile ARM64 Wine & FEX PE DLLs with memory-aware OOM throttling
+      - name: Compile ARM64 Wine & FEX PE DLLs with preflight probes and OOM throttling
         shell: bash
         run: |
           set -euo pipefail
@@ -298,6 +317,110 @@ jobs:
             aicp-bookworm-arm64-builder \
             bash -lc '
               set -euo pipefail
+
+              # CRITICAL FIX: Login shell (`bash -lc`) sources /etc/profile which resets PATH on Debian.
+              # Explicitly prepend /opt/llvm-mingw/bin so all MinGW compilers and tools resolve deterministically.
+              export PATH="/opt/llvm-mingw/bin:${PATH}"
+              export LLVM_MINGW_BIN="/opt/llvm-mingw/bin"
+
+              # Prevent Git >= 2.35 dubious-ownership errors on host-mounted /work/hangover-src inside root container.
+              git config --global --add safe.directory "*"
+
+              echo "=== [PREFLIGHT 1/4] Kernel, OS, Hardware & Environment ==="
+              uname -a
+              echo "[INFO] Debian version: $(cat /etc/debian_version)"
+              echo "[INFO] Effective PATH: ${PATH}"
+              id
+              free -h
+              df -h / /work
+              ls -la "${LLVM_MINGW_BIN}"
+
+              echo "=== [PREFLIGHT 2/4] Host Native & MinGW Toolchain Assertions ==="
+              for tool in cc gcc g++ clang lld cmake ninja make pkg-config flex bison nasm perl python3 awk git wayland-scanner ldconfig; do
+                resolved="$(which "${tool}" 2>/dev/null || true)"
+                if [[ -z "${resolved}" || ! -x "${resolved}" ]]; then
+                  echo "[ERROR] Missing required build tool in PATH: ${tool}" >&2
+                  exit 1
+                fi
+                echo "[OK] ${tool} -> ${resolved}"
+              done
+
+              gcc --version | sed -n 1p
+              cmake --version | sed -n 1p
+              ninja --version | sed "s/^/ninja /"
+              make --version | sed -n 1p
+              flex --version | sed -n 1p
+              bison --version | sed -n 1p
+              nasm --version | sed -n 1p
+              python3 --version
+              perl -e '\''print "perl $^V\n"'\''
+              wayland-scanner --version 2>&1 | sed -n 1p
+
+              # Verify every required MinGW triple binary exists, executes, and compiles a trivial C object (checks libtinfo/libxml2/sysroot).
+              for triple in aarch64-w64-mingw32 arm64ec-w64-mingw32 i686-w64-mingw32; do
+                for suffix in clang clang++ windres dlltool ar strip; do
+                  tool_path="${LLVM_MINGW_BIN}/${triple}-${suffix}"
+                  if [[ ! -x "${tool_path}" ]]; then
+                    echo "[ERROR] Missing MinGW toolchain binary: ${tool_path}" >&2
+                    exit 1
+                  fi
+                done
+                "${LLVM_MINGW_BIN}/${triple}-clang" --version | sed -n 1p
+                printf "int aicp_smoke(void) { return 0; }\n" | \
+                  "${LLVM_MINGW_BIN}/${triple}-clang" -x c - -c -o "/tmp/smoke_${triple}.o"
+                rm -f "/tmp/smoke_${triple}.o"
+                echo "[OK] Smoke-compiled C object with ${LLVM_MINGW_BIN}/${triple}-clang"
+              done
+
+              # Ensure Wine --with-mingw will find llvm-mingw clang, while host Unix compilation uses Debian native gcc/g++.
+              if [[ "$(which clang)" != "${LLVM_MINGW_BIN}/clang" ]]; then
+                echo "[ERROR] Expected clang in PATH to resolve to ${LLVM_MINGW_BIN}/clang, got $(which clang)" >&2
+                exit 1
+              fi
+
+              echo "=== [PREFLIGHT 3/4] Shared Library (ldconfig) & pkg-config Assertions ==="
+              ldconfig
+              LD_CACHE="$(ldconfig -p)"
+              for lib in \
+                libX11.so libfreetype.so libfontconfig.so libgnutls.so libvulkan.so \
+                libGL.so libEGL.so libasound.so libpulse.so libSDL2-2.0.so \
+                libwayland-client.so libxkbcommon.so libdbus-1.so libudev.so \
+                libgstreamer-1.0.so libxml2.so; do
+                if ! printf "%s\n" "${LD_CACHE}" | grep -q "${lib}"; then
+                  echo "[ERROR] Required shared library missing from ldconfig cache: ${lib}" >&2
+                  exit 1
+                fi
+                echo "[OK] ldconfig found ${lib}"
+              done
+
+              for pc in \
+                x11 xext xrender xrandr xcursor xinerama xcomposite xfixes xi xcb \
+                freetype2 fontconfig gnutls vulkan gl egl sdl2 \
+                wayland-client xkbcommon xkbregistry libpulse alsa \
+                dbus-1 libudev gstreamer-1.0 gstreamer-base-1.0 libpng zlib; do
+                if ! pkg-config --exists --print-errors "${pc}"; then
+                  echo "[ERROR] Missing pkg-config development metadata: ${pc}" >&2
+                  exit 1
+                fi
+              done
+              echo "[OK] All required Wine pkg-config (.pc) definitions verified"
+
+              echo "=== [PREFLIGHT 4/4] Source Tree & Submodule Integrity ==="
+              for req_path in \
+                /work/hangover-src/fex/CMakeLists.txt \
+                /work/hangover-src/fex/Data/CMake/toolchain_mingw.cmake \
+                /work/hangover-src/wine/configure; do
+                if [[ ! -f "${req_path}" ]]; then
+                  echo "[ERROR] Missing expected source file (submodule checkout incomplete?): ${req_path}" >&2
+                  exit 1
+                fi
+              done
+              if [[ -z "$(ls -A /work/hangover-src/fex/External 2>/dev/null || true)" ]]; then
+                echo "[ERROR] FEX External/ submodules directory is empty" >&2
+                exit 1
+              fi
+              echo "[OK] Hangover Wine & FEX source trees verified"
+
               NPROC="$(nproc)"
               MEM_MB="$(awk '\''/^MemTotal:/ {printf "%d", $2/1024}'\'' /proc/meminfo)"
               MEM_GB=$(( MEM_MB / 1024 ))
@@ -320,15 +443,16 @@ jobs:
                 if (( WINE_JOBS > NPROC )); then WINE_JOBS="${NPROC}"; fi
               fi
 
-              # Strip DWARF debug info (-g0) to halve RAM peak and intermediate .o disk footprint.
+              # Strip DWARF debug info (-g0) for both host C and Wine PE cross-compiles to halve RAM peak & disk usage.
               export CFLAGS="-O2 -g0"
               export CXXFLAGS="-O2 -g0"
+              export CROSSCFLAGS="-O2 -g0"
               export DEB_BUILD_OPTIONS="parallel=${WINE_JOBS} noddebs"
 
-              echo "[INFO] Debian $(cat /etc/debian_version) native ARM64 build: CPUs=${NPROC}, RAM=${MEM_MB}MiB, Swap=${SWAP_MB}MiB, FEX_JOBS=${FEX_JOBS}, WINE_JOBS=${WINE_JOBS}, mode=${TARGET_MODE}"
+              echo "[INFO] Native ARM64 build plan: CPUs=${NPROC}, RAM=${MEM_MB}MiB, Swap=${SWAP_MB}MiB, FEX_JOBS=${FEX_JOBS}, WINE_JOBS=${WINE_JOBS}, mode=${TARGET_MODE}"
               printf "FEX_JOBS=%s\nWINE_JOBS=%s\nMEM_TOTAL_MIB=%s\n" "${FEX_JOBS}" "${WINE_JOBS}" "${MEM_MB}" > /work/stage/build_stats.env
 
-              # Step 1: Build FEX ARM64EC & WoW64 PE DLLs with automatic -j1 OOM retry fallback.
+              # Step 1: Build FEX ARM64EC & WoW64 PE DLLs with absolute compiler paths + automatic -j1 OOM retry.
               for mod_cpp in \
                 /work/hangover-src/fex/Source/Windows/ARM64EC/Module.cpp \
                 /work/hangover-src/fex/Source/Windows/WOW64/Module.cpp; do
@@ -342,15 +466,32 @@ jobs:
                 IFS=":" read -r target triple dll <<< "${pair}"
                 bdir="/work/build-fex-${target}"
                 rm -rf "${bdir}"
-                cmake -S /work/hangover-src/fex -B "${bdir}" -G Ninja \
+                RANLIB_BIN="${LLVM_MINGW_BIN}/${triple}-ranlib"
+                if [[ ! -x "${RANLIB_BIN}" ]]; then
+                  RANLIB_BIN="${LLVM_MINGW_BIN}/llvm-ranlib"
+                fi
+                echo "[INFO] Configuring FEX target=${target} triple=${triple} with explicit compiler paths..."
+                if ! cmake -S /work/hangover-src/fex -B "${bdir}" -G Ninja \
                   -DCMAKE_BUILD_TYPE=Release \
+                  -DCMAKE_SYSTEM_NAME=Windows \
+                  -DCMAKE_TOOLCHAIN_FILE=/work/hangover-src/fex/Data/CMake/toolchain_mingw.cmake \
+                  -DMINGW_TRIPLE="${triple}" \
+                  -DCMAKE_C_COMPILER="${LLVM_MINGW_BIN}/${triple}-clang" \
+                  -DCMAKE_CXX_COMPILER="${LLVM_MINGW_BIN}/${triple}-clang++" \
+                  -DCMAKE_ASM_COMPILER="${LLVM_MINGW_BIN}/${triple}-clang" \
+                  -DCMAKE_RC_COMPILER="${LLVM_MINGW_BIN}/${triple}-windres" \
+                  -DCMAKE_DLLTOOL="${LLVM_MINGW_BIN}/${triple}-dlltool" \
+                  -DCMAKE_AR="${LLVM_MINGW_BIN}/${triple}-ar" \
+                  -DCMAKE_RANLIB="${RANLIB_BIN}" \
                   -DENABLE_JEMALLOC_GLIBC_ALLOC=False \
                   -DENABLE_ASSERTIONS=False \
-                  -DCMAKE_TOOLCHAIN_FILE=/work/hangover-src/fex/Data/CMake/toolchain_mingw.cmake \
                   -DENABLE_LTO=False \
-                  -DMINGW_TRIPLE="${triple}" \
                   -DTUNE_CPU=none \
-                  -DBUILD_TESTING=False
+                  -DBUILD_TESTING=False; then
+                  echo "[ERROR] FEX CMake configure failed for ${target}; dumping CMake logs:" >&2
+                  tail -n 80 "${bdir}/CMakeFiles/CMakeError.log" 2>/dev/null >&2 || true
+                  exit 1
+                fi
 
                 if ! cmake --build "${bdir}" --target "${target}" -j"${FEX_JOBS}" -- -l "${NPROC}"; then
                   if (( FEX_JOBS > 1 )); then
@@ -361,22 +502,40 @@ jobs:
                   fi
                 fi
 
-                "${triple}-strip" --strip-unneeded "${bdir}/Bin/${dll}"
-                install -Dm644 "${bdir}/Bin/${dll}" "/work/stage/wine-arm64/lib/wine/aarch64-windows/${dll}"
+                BUILT_DLL="${bdir}/Bin/${dll}"
+                if [[ ! -f "${BUILT_DLL}" ]]; then
+                  BUILT_DLL="$(find "${bdir}" -type f -name "${dll}" | sed -n 1p)"
+                fi
+                if [[ -z "${BUILT_DLL}" || ! -f "${BUILT_DLL}" ]]; then
+                  echo "[ERROR] Expected built FEX DLL ${dll} not found under ${bdir}" >&2
+                  find "${bdir}" -maxdepth 3 -name "*.dll" >&2 || true
+                  exit 1
+                fi
+
+                "${LLVM_MINGW_BIN}/${triple}-strip" --strip-unneeded "${BUILT_DLL}"
+                install -Dm644 "${BUILT_DLL}" "/work/stage/wine-arm64/lib/wine/aarch64-windows/${dll}"
                 rm -rf "${bdir}"
               done
 
-              # Step 2: Build native ARM64 Hangover Wine with load limit + automatic -j1 OOM retry.
+              # Step 2: Build native ARM64 Hangover Wine with explicit host GCC + llvm-mingw clang + OOM retry.
+              HOST_GCC="$(which gcc)"
+              HOST_GXX="$(which g++)"
               if [[ "${TARGET_MODE}" == "proot-bookworm" ]]; then
                 rm -rf /work/build-wine /work/wine-dest
                 mkdir -p /work/build-wine /work/wine-dest
                 cd /work/build-wine
-                /work/hangover-src/wine/configure \
+                if ! /work/hangover-src/wine/configure \
                   --prefix=/usr \
-                  --with-mingw=clang \
+                  --with-mingw="${LLVM_MINGW_BIN}/clang" \
                   --enable-archs=arm64ec,aarch64,i386 \
                   --enable-tools \
-                  --disable-tests
+                  --disable-tests \
+                  CC="${HOST_GCC}" \
+                  CXX="${HOST_GXX}"; then
+                  echo "[ERROR] Wine configure failed; tailing config.log:" >&2
+                  tail -n 120 config.log >&2 || true
+                  exit 1
+                fi
 
                 if ! make -j"${WINE_JOBS}" -l"${NPROC}"; then
                   if (( WINE_JOBS > 1 )); then
@@ -400,6 +559,7 @@ jobs:
                   "export DEB_CFLAGS_MAINT_STRIP = -fstack-protector-strong -fcf-protection=full" \
                   "export DEB_BUILD_MAINT_OPTIONS = optimize=-lto hardening=-relro" \
                   "export CFLAGS = -O2 -g0" \
+                  "export CROSSCFLAGS = -O2 -g0" \
                   "export PATH = /opt/llvm-mingw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
                   "" \
                   "%:" \
@@ -412,7 +572,7 @@ jobs:
                   "\t:" \
                   "" \
                   "override_dh_auto_configure:" \
-                  "\t./configure --prefix=/usr --with-mingw=clang --enable-archs=arm64ec,aarch64,i386 --enable-tools --disable-tests \$(CONFFLAGS)" \
+                  "\t./configure --prefix=/usr --with-mingw=/opt/llvm-mingw/bin/clang --enable-archs=arm64ec,aarch64,i386 --enable-tools --disable-tests CC=${HOST_GCC} CXX=${HOST_GXX} \$(CONFFLAGS)" \
                   "" \
                   "override_dh_auto_test:" \
                   "\t:" \
@@ -447,7 +607,7 @@ jobs:
                     exit 1
                   fi
                 fi
-                DEB_FILE="$(ls /work/hangover-wine_*_arm64.deb | head -n 1)"
+                DEB_FILE="$(ls /work/hangover-wine_*_arm64.deb | sed -n 1p)"
                 cp -f "${DEB_FILE}" /work/dist/
                 mkdir -p /work/deb-extract
                 dpkg-deb -x "${DEB_FILE}" /work/deb-extract
@@ -521,7 +681,7 @@ jobs:
           fi
 
           for dll in libarm64ecfex.dll libwow64fex.dll; do
-            FOUND_DLL="$(find "${STAGE_DIR}" -type f -name "${dll}" | head -n 1 || true)"
+            FOUND_DLL="$(find "${STAGE_DIR}" -type f -name "${dll}" | sed -n 1p)"
             if [[ -z "${FOUND_DLL}" ]]; then
               echo "[ERROR] Missing FEX PE module ${dll} in ${STAGE_DIR}" >&2
               exit 1
