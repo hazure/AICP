@@ -227,9 +227,12 @@ func PatchRegionsAtomic(targetPath string, regions []PatchRegion, backupPath str
 	if err != nil {
 		return AtomicPatchOutcome{}, fmt.Errorf("open target %q for patching: %w", cleanTarget, err)
 	}
+	srcClosed := false
 	defer func() {
-		if closeErr := srcFile.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("close target %q: %w", cleanTarget, closeErr)
+		if !srcClosed {
+			if closeErr := srcFile.Close(); closeErr != nil && err == nil {
+				err = fmt.Errorf("close target %q: %w", cleanTarget, closeErr)
+			}
 		}
 	}()
 
@@ -279,6 +282,12 @@ func PatchRegionsAtomic(targetPath string, regions []PatchRegion, backupPath str
 		}
 		if _, copyErr := io.CopyBuffer(io.MultiWriter(w, origHash), srcFile, buf); copyErr != nil {
 			return fmt.Errorf("stream trailing bytes: %w", copyErr)
+		}
+		// Close srcFile BEFORE WriteFileAtomicStream executes os.Rename(tmpPath, cleanTarget)
+		// to prevent Windows/Wine file-handle lock conflicts (Access is denied).
+		srcClosed = true
+		if closeErr := srcFile.Close(); closeErr != nil {
+			return fmt.Errorf("close target %q before atomic rename: %w", cleanTarget, closeErr)
 		}
 		return nil
 	})

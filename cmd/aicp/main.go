@@ -395,25 +395,32 @@ func loadConfigAndRegistry(
 	modCfgPath := strings.TrimSpace(modCfgFlag)
 	explicitModCfg := modCfgPath != ""
 	if !explicitModCfg {
-		modCfgPath = cfg.ModulesConfigPath
 		if lookupEnv != nil {
 			if envModPath, ok := lookupEnv(config.DefaultEnvPrefix + "MODULES_CONFIG"); ok && strings.TrimSpace(envModPath) != "" {
+				modCfgPath = strings.TrimSpace(envModPath)
 				explicitModCfg = true
 			}
 		}
-	}
-
-	modCfg, foundModCfg, err := config.LoadModulesConfig(ctx, config.ModulesLoadOptions{
-		Path:        modCfgPath,
-		RequireFile: explicitModCfg,
-	})
-	if err != nil {
-		return config.Config{}, nil, emitFlagOrRuntimeError(emitter, cmd, "MODULES_CONFIG_FAILED", err)
+		if !explicitModCfg && strings.TrimSpace(cfgPath) != "" &&
+			strings.TrimSpace(cfg.ModulesConfigPath) != "" &&
+			strings.TrimSpace(cfg.ModulesConfigPath) != config.DefaultModulesConfigName {
+			modCfgPath = strings.TrimSpace(cfg.ModulesConfigPath)
+			explicitModCfg = true
+		}
 	}
 
 	var modCfgPtr *config.ModulesConfig
-	if foundModCfg {
-		modCfgPtr = &modCfg
+	if explicitModCfg {
+		modCfg, foundModCfg, err := config.LoadModulesConfig(ctx, config.ModulesLoadOptions{
+			Path:        modCfgPath,
+			RequireFile: true,
+		})
+		if err != nil {
+			return config.Config{}, nil, emitFlagOrRuntimeError(emitter, cmd, "MODULES_CONFIG_FAILED", err)
+		}
+		if foundModCfg {
+			modCfgPtr = &modCfg
+		}
 	}
 
 	reg, err := bootstrapRegistry(ctx, cfg, modCfgPtr, emitter.Stderr)
@@ -556,13 +563,14 @@ func formatPipelineHuman(cmd string, res patcher.Result) string {
 func buildSandboxPolicy(cfg config.Config, modCfg *config.ModulesConfig) storage.SandboxPolicy {
 	policy := storage.DefaultSandboxPolicy()
 	if modCfg != nil && modCfg.Sandbox != nil {
+		// Built-in security blocklists are append-only and can never be weakened by external config.
 		if len(modCfg.Sandbox.BlockedRelativePrefixes) > 0 {
-			policy.BlockedRelativePrefixes = append([]string(nil), modCfg.Sandbox.BlockedRelativePrefixes...)
+			policy.BlockedRelativePrefixes = append(policy.BlockedRelativePrefixes, modCfg.Sandbox.BlockedRelativePrefixes...)
 		}
 		if len(modCfg.Sandbox.BlockedHostPrefixes) > 0 {
-			policy.BlockedHostPrefixes = append([]string(nil), modCfg.Sandbox.BlockedHostPrefixes...)
+			policy.BlockedHostPrefixes = append(policy.BlockedHostPrefixes, modCfg.Sandbox.BlockedHostPrefixes...)
 		}
-		policy.AllowSymlinksWithinRoot = modCfg.Sandbox.AllowSymlinksWithinRoot
+		policy.AllowSymlinksWithinRoot = policy.AllowSymlinksWithinRoot && modCfg.Sandbox.AllowSymlinksWithinRoot
 	}
 	if len(cfg.ProtectedPaths) > 0 {
 		policy.BlockedRelativePrefixes = append(policy.BlockedRelativePrefixes, cfg.ProtectedPaths...)

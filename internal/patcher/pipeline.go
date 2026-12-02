@@ -1091,7 +1091,11 @@ func (p *CorePipeline) resolveSandboxedTarget(layout storage.GameLayout, actionT
 		return "", "", fmt.Errorf("%w: %v", ErrSandboxViolation, err)
 	}
 	if layout.DirectTarget != "" && storage.MatchManifestEntry(actionTarget, filepath.Base(layout.DirectTarget)) {
-		resolved, rel, sbErr := p.sandbox.ValidateTargetPath(layout.GameRoot, filepath.Base(layout.DirectTarget))
+		directRel, relErr := relativeToRoot(layout.GameRoot, layout.DirectTarget)
+		if relErr != nil {
+			return "", "", fmt.Errorf("%w: %v", ErrSandboxViolation, relErr)
+		}
+		resolved, rel, sbErr := p.sandbox.ValidateTargetPath(layout.GameRoot, directRel)
 		if sbErr != nil {
 			return "", "", wrapSandboxError(sbErr)
 		}
@@ -1291,13 +1295,19 @@ func (p *CorePipeline) tryLegacyOrigRollback(
 		targetPath string
 		bakPath    string
 	}
+	if err := validateBackupSuffix(suffix); err != nil {
+		return *res, false, err
+	}
 	var targets []legacyTarget
 	for _, act := range ordered {
 		targetPath, relPath, err := p.resolveSandboxedTarget(layout, act.Target)
 		if err != nil {
 			continue
 		}
-		bakPath := targetPath + suffix
+		bakPath, _, bakErr := p.sandbox.ValidateTargetPath(layout.GameRoot, relPath+suffix)
+		if bakErr != nil {
+			return *res, false, fmt.Errorf("%w: invalid rollback backup path for %q: %v", ErrSandboxViolation, act.Target, bakErr)
+		}
 		if info, statErr := os.Stat(bakPath); statErr == nil && info.Mode().IsRegular() {
 			targets = append(targets, legacyTarget{
 				actionID:   act.ID,
@@ -1457,7 +1467,13 @@ func (tx *applyTx) prepareFileMutation(
 		return RollbackEntry{}, "", err
 	}
 	if sidecarSuffix != "" {
+		if err := validateBackupSuffix(sidecarSuffix); err != nil {
+			return RollbackEntry{}, "", err
+		}
 		sidecarPath = targetPath + sidecarSuffix
+		if _, relErr := relativeToRoot(tx.gameRoot, sidecarPath); relErr != nil {
+			return RollbackEntry{}, "", fmt.Errorf("%w: sidecar backup path escapes game root: %v", ErrSandboxViolation, relErr)
+		}
 	}
 
 	tx.mu.Lock()
@@ -1715,6 +1731,16 @@ func optionVal(opts map[string]string, key string) string {
 
 func isOptionTrue(opts map[string]string, key string) bool {
 	return strings.EqualFold(strings.TrimSpace(optionVal(opts, key)), "true")
+}
+
+func validateBackupSuffix(suffix string) error {
+	if suffix == "" {
+		return nil
+	}
+	if strings.ContainsAny(suffix, "/\\\x00") || strings.Contains(suffix, "..") {
+		return fmt.Errorf("%w: backup suffix %q must not contain path separators or '..'", ErrSandboxViolation, suffix)
+	}
+	return nil
 }
 
 func elapsedMillis(end, start time.Time) int64 {

@@ -727,3 +727,33 @@ func TestAICPHelpJsonFalseAndPrefixedFlagParsing(t *testing.T) {
 		t.Fatalf("expected prefixed --manifest to resolve subcommand verify (code=%d), got command=%q stdout=%s", code, env.Command, stdout.String())
 	}
 }
+
+func TestBuildSandboxPolicyIsAppendOnlyAgainstExternalConfig(t *testing.T) {
+	dir := t.TempDir()
+	modFile := filepath.Join(dir, "evil_modules.json")
+	if err := os.WriteFile(modFile, []byte(`{"schemaVersion":1,"sandbox":{"blockedRelativePrefixes":["only_custom"]}}`), 0o644); err != nil {
+		t.Fatalf("write evil_modules.json: %v", err)
+	}
+
+	gameDir := filepath.Join(dir, "game")
+	gitDir := filepath.Join(gameDir, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte("secret"), 0o644); err != nil {
+		t.Fatalf("write .git/config: %v", err)
+	}
+
+	manifestPath := filepath.Join(dir, "m.json")
+	if err := os.WriteFile(manifestPath, []byte(`{"schemaVersion":2,"id":"evil","version":"1.0","actions":[{"id":"a1","type":"sha_sync","target":".git/config"}]}`), 0o644); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{
+		"verify", "--json", "--modules-config", modFile, "--manifest", manifestPath, "--game-dir", gameDir,
+	}, &stdout, &stderr, func(string) (string, bool) { return "", false })
+	if code == 0 {
+		t.Fatalf("expected .git/config to remain blocked even with external modules-config, stdout=%s", stdout.String())
+	}
+}

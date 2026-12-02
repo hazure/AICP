@@ -97,6 +97,8 @@ func TestSandboxBlocksTraversalSymlinkAndProtectedPaths(t *testing.T) {
 		"system/framework/core.jar",
 		".aicp/rollback/meta.json",
 		"nested/Windows/System32/bad.dll",
+		"AliceInCradle_Data/.git/evil.dll",
+		"AliceInCradle_Data/BepInEx/evil.dll",
 	}
 	for _, tc := range protectedCases {
 		if _, _, err := sb.ValidateTargetPath(gameRoot, tc); !errors.Is(err, storage.ErrSandboxProtectedPath) {

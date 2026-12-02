@@ -151,8 +151,8 @@
     },
     {
       "id": "mini-libs",
-      "name": "PRoot Mini-Libs Runtime Bundle (Termux Audio & Core Shared Libraries)",
-      "version": "r8h3-hangover-11.16",
+      "name": "PRoot Mini-Libs Runtime Bundle (Debian Trixie Turnip/Lavapipe Vulkan & Xvfb)",
+      "version": "r8h28-turnip-lvp-vulkan-trixie",
       "kind": "archive_extract",
       "required": false,
       "tolerant": true,
@@ -163,8 +163,8 @@
         "https://ghfast.top/https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/mini-libs.tar.gz",
         "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/mini-libs.tar.gz"
       ],
-      "sha256": "23c2cb788d4b0e037c54d2888311876a9cc2fa197e8b46fa1c895d8935e2a449",
-      "sizeBytes": 5111320,
+      "sha256": "de81afbdff502ee89568370aa7e35a849455b154a9151e4f4e82a38d78eff41f",
+      "sizeBytes": 67379128,
       "expectedSha256Status": "verified_published_release",
       "expectedOutputs": [
         "lib/ld-linux-aarch64.so.1",
@@ -172,12 +172,10 @@
         "lib/libm.so.6",
         "lib/libgcc_s.so.1",
         "lib/libstdc++.so.6",
-        "lib/libnoexec_hack.so",
-        "lib/libpulse.so.0",
-        "lib/libasound.so.2",
-        "lib/pulseaudio/libpulsecommon-17.0.so"
+        "lib/libvulkan_freedreno.so",
+        "bin/Xvfb"
       ],
-      "notes": "Contains Termux audio libraries (libpulse.so.0, libasound.so.2) and transitive shared library dependencies mapped into proot guest paths (/usr/lib/mini-libs, /usr/lib/libpulse.so.0, /usr/lib/libasound.so.2, /usr/lib/pulseaudio)."
+      "notes": "Aligned with AICL bundled mini-libs.tar.gz (r8h28-turnip-lvp-vulkan-trixie): Debian Trixie Turnip/Lavapipe Vulkan ICDs, Xvfb, and core shared libraries."
     },
     {
       "id": "bionic_wine",

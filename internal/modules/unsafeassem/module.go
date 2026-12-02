@@ -204,6 +204,9 @@ func (m *Module) ApplyAction(ctx context.Context, actCtx patcher.ActionContext) 
 	sidecarSuffix := ""
 	if actCtx.Action.RequiresBackup {
 		sidecarSuffix = actCtx.SidecarSuffix
+		if strings.ContainsAny(sidecarSuffix, "/\\\x00") || strings.Contains(sidecarSuffix, "..") {
+			return patcher.ActionOutcome{}, fmt.Errorf("%w: invalid backup suffix %q", patcher.ErrSandboxViolation, sidecarSuffix)
+		}
 	}
 	ticket, err := actCtx.PrepareBackup(actCtx.Action.ID, actCtx.TargetPath, sidecarSuffix)
 	if err != nil {

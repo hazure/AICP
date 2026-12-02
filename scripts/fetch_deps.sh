@@ -254,13 +254,17 @@ def fetch_and_verify_sidecar_sha256(
 
 
 def validate_tar_member_rel(member_name: str) -> pathlib.PurePosixPath | None:
-    clean = member_name.strip().lstrip("./")
-    if not clean or clean == ".":
+    raw = member_name.strip().replace("\\", "/")
+    if not raw or raw == ".":
         return None
-    posix_p = pathlib.PurePosixPath(clean)
-    if ".." in posix_p.parts or posix_p.is_absolute():
+    raw_p = pathlib.PurePosixPath(raw)
+    if raw_p.is_absolute() or ".." in raw_p.parts:
         raise ValueError(f"unsafe tar member path blocked: {member_name!r}")
-    return posix_p
+    while raw.startswith("./"):
+        raw = raw[2:]
+    if not raw or raw == ".":
+        return None
+    return pathlib.PurePosixPath(raw)
 
 
 def extract_runtime_bundle_tar(archive_path: pathlib.Path, target_dir: pathlib.Path, repo_root: pathlib.Path) -> list[dict]:
@@ -335,7 +339,7 @@ def extract_runtime_bundle_tar(archive_path: pathlib.Path, target_dir: pathlib.P
 
 
 def extract_selected_from_tar(archive_path: pathlib.Path, target_dir: pathlib.Path, dep: dict) -> list[dict]:
-    exact_list = [x.lstrip("./") for x in dep.get("extractFiles", [])]
+    exact_list = [str(p) for x in dep.get("extractFiles", []) if (p := validate_tar_member_rel(x)) is not None]
     basenames = set(dep.get("extractBasenames", []))
     fallback_suffix = dep.get("fallbackAllPattern", "")
     extracted: list[dict] = []
@@ -345,10 +349,11 @@ def extract_selected_from_tar(archive_path: pathlib.Path, target_dir: pathlib.Pa
         members = [m for m in tf.getmembers() if m.isfile()]
 
         def matches(member_name: str, use_fallback: bool = False) -> str | None:
-            clean = member_name.lstrip("./")
-            if ".." in pathlib.PurePosixPath(clean).parts or os.path.isabs(clean):
-                raise ValueError(f"unsafe tar member path blocked: {member_name!r}")
-            base = pathlib.PurePosixPath(clean).name
+            rel_p = validate_tar_member_rel(member_name)
+            if rel_p is None:
+                return None
+            clean = str(rel_p)
+            base = rel_p.name
             if exact_list:
                 if clean in exact_list:
                     return base
@@ -500,6 +505,20 @@ def main() -> int:
             continue
 
         archive_sha = sha256_file(archive_path)
+        if not dep.get("sha256", "") and not dep.get("sha256Sidecar", False) and not dep.get("allowUnverified", False):
+            log_warn(f"[{dep_id}] Missing both sha256 and sha256Sidecar checksum declaration")
+            if not dep.get("tolerant", False):
+                if archive_path.exists():
+                    archive_path.unlink()
+                log_error(f"[{dep_id}] Refusing unverified mandatory asset without sha256/sha256Sidecar")
+                fatal_failures += 1
+                results.append({
+                    "id": dep_id,
+                    "version": dep.get("version", ""),
+                    "status": "failed",
+                    "error": "missing checksum declaration (sha256 or sha256Sidecar required)",
+                })
+                continue
         if not dep.get("sha256", "") and dep.get("sha256Sidecar", False):
             sc_ok, sc_info = fetch_and_verify_sidecar_sha256(used_url, archive_sha, connect_timeout, max_time)
             if not sc_ok:

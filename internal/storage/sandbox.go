@@ -43,6 +43,7 @@ func DefaultSandboxPolicy() SandboxPolicy {
 			"sys",
 			".git",
 			".aicp",
+			"bepinex",
 		},
 		BlockedHostPrefixes: []string{
 			"/etc",
@@ -155,8 +156,16 @@ func (s *Sandbox) checkProtectedRelative(safeRel string) error {
 		if norm == prefix || strings.HasPrefix(norm, prefix+"/") {
 			return fmt.Errorf("%w: relative path %q matches blocked prefix %q", ErrSandboxProtectedPath, safeRel, rawPrefix)
 		}
-		if strings.Contains(prefix, "/") && strings.Contains("/"+norm+"/", "/"+prefix+"/") {
-			return fmt.Errorf("%w: relative path %q contains protected sub-path %q", ErrSandboxProtectedPath, safeRel, rawPrefix)
+		if strings.Contains(prefix, "/") {
+			if strings.Contains("/"+norm+"/", "/"+prefix+"/") {
+				return fmt.Errorf("%w: relative path %q contains protected sub-path %q", ErrSandboxProtectedPath, safeRel, rawPrefix)
+			}
+		} else {
+			for _, seg := range segments {
+				if seg == prefix {
+					return fmt.Errorf("%w: relative path %q contains protected segment %q", ErrSandboxProtectedPath, safeRel, rawPrefix)
+				}
+			}
 		}
 	}
 	for _, seg := range segments {

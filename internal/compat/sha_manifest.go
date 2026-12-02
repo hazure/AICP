@@ -502,6 +502,19 @@ func evaluateSHATasksParallel(
 	return results, nil
 }
 
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func splitSingleLineSHA(trimmed string) (hashPart, pathPart string, ok bool) {
 	idx := strings.IndexAny(trimmed, " \t")
 	if idx <= 0 {
@@ -509,7 +522,7 @@ func splitSingleLineSHA(trimmed string) (hashPart, pathPart string, ok bool) {
 	}
 	hashPart = strings.TrimSpace(trimmed[:idx])
 	pathPart = strings.TrimSpace(trimmed[idx+1:])
-	if hashPart == "" || pathPart == "" {
+	if !isHexSHA256(hashPart) || pathPart == "" {
 		return "", "", false
 	}
 	return hashPart, pathPart, true

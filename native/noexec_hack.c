@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -9,12 +10,16 @@
 #define MFD_CLOEXEC 0x0001U
 #endif
 
-static __thread int g_in_noexec_hook = 0;
+/*
+ * Avoid __thread TLS here: on Android Bionic, accessing __thread inside an
+ * LD_PRELOAD mmap() interposer before libc TLS initialization deadlocks
+ * before main(). Use raw syscalls + atomic depth guard instead.
+ */
+static atomic_int g_noexec_active = 0;
 
 static void *raw_sys_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset) {
     long ret = syscall(SYS_mmap, addr, length, prot, flags, fd, offset);
-    if (ret < 0 && ret > -4096) {
-        errno = (int)(-ret);
+    if (ret == -1L) {
         return MAP_FAILED;
     }
     return (void *)ret;
@@ -38,6 +43,7 @@ static int create_exec_memfd_copy(int src_fd, int64_t offset, size_t length) {
         } while (nread < 0 && errno == EINTR);
 
         if (nread < 0) {
+            /* Non-seekable FDs (ESPIPE) or unreadable descriptors cannot be copied safely. */
             close(mfd);
             return -1;
         }
@@ -71,39 +77,38 @@ static int create_exec_memfd_copy(int src_fd, int64_t offset, size_t length) {
 
 static void *mmap_common(void *addr, size_t length, int prot, int flags, int fd, int64_t offset) {
     void *res = raw_sys_mmap(addr, length, prot, flags, fd, offset);
-    if (g_in_noexec_hook) {
+    if (res != MAP_FAILED) {
         return res;
     }
-
-    if (res == MAP_FAILED &&
-        (errno == EPERM || errno == EACCES) &&
+    int saved_errno = errno;
+    if ((saved_errno == EPERM || saved_errno == EACCES) &&
         (prot & PROT_EXEC) &&
         fd >= 0 &&
         !(flags & MAP_ANONYMOUS) &&
         length > 0) {
-        g_in_noexec_hook = 1;
-        int saved_errno = errno;
-        int mfd = create_exec_memfd_copy(fd, offset, length);
-        if (mfd >= 0) {
-            int mem_flags = flags;
-            if (!(mem_flags & MAP_PRIVATE) && !(mem_flags & MAP_SHARED)) {
-                mem_flags |= MAP_PRIVATE;
+        if (atomic_fetch_add_explicit(&g_noexec_active, 1, memory_order_acq_rel) == 0) {
+            int mfd = create_exec_memfd_copy(fd, offset, length);
+            if (mfd >= 0) {
+                int mem_flags = flags;
+                if (!(mem_flags & MAP_PRIVATE) && !(mem_flags & MAP_SHARED)) {
+                    mem_flags |= MAP_PRIVATE;
+                }
+                void *mem_res = raw_sys_mmap(addr, length, prot, mem_flags, mfd, 0);
+                int map_errno = errno;
+                close(mfd);
+                atomic_fetch_sub_explicit(&g_noexec_active, 1, memory_order_release);
+                if (mem_res != MAP_FAILED) {
+                    return mem_res;
+                }
+                errno = map_errno;
+                return MAP_FAILED;
             }
-            void *mem_res = raw_sys_mmap(addr, length, prot, mem_flags, mfd, 0);
-            int map_errno = errno;
-            close(mfd);
-            g_in_noexec_hook = 0;
-            if (mem_res != MAP_FAILED) {
-                return mem_res;
-            }
-            errno = map_errno;
-            return MAP_FAILED;
         }
-        errno = saved_errno;
-        g_in_noexec_hook = 0;
+        atomic_fetch_sub_explicit(&g_noexec_active, 1, memory_order_release);
     }
 
-    return res;
+    errno = saved_errno;
+    return MAP_FAILED;
 }
 
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
