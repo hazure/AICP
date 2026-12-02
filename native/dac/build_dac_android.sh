@@ -31,7 +31,6 @@ fi
 
 mkdir -p "${OUT_DIR}"
 "${CC}" -std=c11 -O2 -shared -fPIC -Wall -Wextra -Werror \
-  -D__ANDROID_API__="${ANDROID_API_LEVEL}" \
   -o "${OUT_DIR}/libaicl_dac.so" \
   "${SCRIPT_DIR}/aicl_dac_layer.c" \
   -ldl -llog -landroid

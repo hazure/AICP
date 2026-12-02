@@ -34,12 +34,18 @@ func Run(
 	stdout, stderr io.Writer,
 	lookupEnv func(string) (string, bool),
 ) int {
-	wantJSON := hasFlag(args, "--json")
+	wantJSON := parseBoolFlag(args, "json")
 	emitter := contract.NewEmitter(stdout, stderr, wantJSON)
 
 	subcmd, subArgs := extractSubcommand(args)
-	if subcmd == "" || subcmd == "help" || subcmd == "-h" || subcmd == "--help" {
-		return runHelp(emitter, subcmd == "")
+	if subcmd == "" {
+		if parseBoolFlag(args, "help") || hasExactFlag(args, "-h") {
+			return runHelp(emitter, false)
+		}
+		return runHelp(emitter, true)
+	}
+	if subcmd == "help" || subcmd == "-h" || subcmd == "--help" {
+		return runHelp(emitter, false)
 	}
 
 	switch subcmd {
@@ -697,11 +703,30 @@ func parseFlexibleFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 	return positional, nil
 }
 
+func isAICPBoolFlag(token string) bool {
+	trimmed := strings.TrimLeft(token, "-")
+	switch trimmed {
+	case "json", "help", "h", "dry-run", "progress", "no-sha", "force-skip-sha", "strict", "verbose":
+		return true
+	default:
+		return false
+	}
+}
+
 func extractSubcommand(args []string) (string, []string) {
 	var prefixFlags []string
-	for i, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			prefixFlags = append(prefixFlags, args[i:]...)
+			break
+		}
 		if strings.HasPrefix(a, "-") {
 			prefixFlags = append(prefixFlags, a)
+			if !strings.Contains(a, "=") && !isAICPBoolFlag(a) && i+1 < len(args) {
+				i++
+				prefixFlags = append(prefixFlags, args[i])
+			}
 			continue
 		}
 		rest := make([]string, 0, len(prefixFlags)+len(args)-i-1)
@@ -712,13 +737,35 @@ func extractSubcommand(args []string) (string, []string) {
 	return "", prefixFlags
 }
 
-func hasFlag(args []string, flagName string) bool {
+func hasExactFlag(args []string, target string) bool {
 	for _, a := range args {
-		if a == flagName || strings.HasPrefix(a, flagName+"=") {
+		if a == target {
 			return true
 		}
 	}
 	return false
+}
+
+func parseBoolFlag(args []string, name string) bool {
+	val := false
+	longFlag := "--" + name
+	shortFlag := "-" + name
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		switch {
+		case a == longFlag || a == shortFlag:
+			val = true
+		case strings.HasPrefix(a, longFlag+"="):
+			v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, longFlag+"=")))
+			val = v == "" || v == "1" || v == "true" || v == "yes"
+		case strings.HasPrefix(a, shortFlag+"="):
+			v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, shortFlag+"=")))
+			val = v == "" || v == "1" || v == "true" || v == "yes"
+		}
+	}
+	return val
 }
 
 func emitFlagError(emitter *contract.Emitter, cmd string, err error) int {

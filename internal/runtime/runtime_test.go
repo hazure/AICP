@@ -165,16 +165,18 @@ func TestGpuProbeThreeTierSelection(t *testing.T) {
 		t.Fatalf("expected bionic-turnip, got %+v", adreno)
 	}
 
-	// 2. Mali (no KGSL, Android system Vulkan present) -> android-system-vulkan
+	// 2. Mali (no KGSL, Android system Vulkan present) -> android-system-vulkan (prefers /system/lib64/libvulkan.so)
 	mali := ProbeGPU(fakeProbe{
-		files: map[string]bool{},
+		files: map[string]bool{
+			opts.SystemVulkanCandidates[0]: true,
+		},
 		globs: map[string][]string{
-			opts.SystemVulkanCandidates[0]: {"/vendor/lib64/hw/vulkan.mali.so"},
+			opts.VendorVulkanCandidates[0]: {"/vendor/lib64/hw/vulkan.mali.so"},
 		},
 		props: map[string]string{"AICL_GPU_VENDOR": "Mali-G710"},
 	}, opts)
-	if mali.DriverKind != GpuDriverAndroidSystemVulkan || mali.HasKGSL || mali.SystemVulkanLib == "" {
-		t.Fatalf("expected android-system-vulkan, got %+v", mali)
+	if mali.DriverKind != GpuDriverAndroidSystemVulkan || mali.HasKGSL || mali.SystemVulkanLib != opts.SystemVulkanCandidates[0] || mali.VendorVulkanLib != "/vendor/lib64/hw/vulkan.mali.so" {
+		t.Fatalf("expected android-system-vulkan with /system/lib64/libvulkan.so and vendor diag, got %+v", mali)
 	}
 
 	// 3. No hardware driver -> lavapipe fallback

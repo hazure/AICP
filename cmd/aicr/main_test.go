@@ -221,3 +221,32 @@ func TestAICRConfigFileLoadFlagOverrideAndErrors(t *testing.T) {
 		t.Fatalf("expected invalid json config failure, got code=%d stdout=%s", code, stdout.String())
 	}
 }
+
+func TestAICRHelpJsonFalseAndPrefixedFlagParsing(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := Run(context.Background(), []string{"--help"}, &stdout, &stderr, nil, Dependencies{}); code != 0 {
+		t.Fatalf("expected --help exit 0, got %d (stderr=%s)", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), []string{"-h"}, &stdout, &stderr, nil, Dependencies{}); code != 0 {
+		t.Fatalf("expected -h exit 0, got %d (stderr=%s)", code, stderr.String())
+	}
+
+	// --json=false must emit human output, not JSON
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), []string{"--json=false", "probe"}, &stdout, &stderr, nil, Dependencies{Probe: stubProbe{}}); code != 0 {
+		t.Fatalf("probe --json=false failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if strings.HasPrefix(strings.TrimSpace(stdout.String()), "{") {
+		t.Fatalf("expected human output for --json=false, got JSON: %s", stdout.String())
+	}
+
+	// Prefixed flag with value before subcommand must not treat value as subcommand
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), []string{"--vendor", "Mali", "probe", "--json"}, &stdout, &stderr, nil, Dependencies{Probe: stubProbe{}}); code != 0 {
+		t.Fatalf("prefixed --vendor Mali probe failed: code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+}

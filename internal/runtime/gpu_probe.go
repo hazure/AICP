@@ -56,6 +56,7 @@ type GpuProbeOptions struct {
 	KGSLDeviceCandidates   []string
 	TurnipICDCandidates    []string
 	SystemVulkanCandidates []string
+	VendorVulkanCandidates []string
 	LavapipeICDCandidates  []string
 	VendorHint             string
 }
@@ -78,8 +79,10 @@ func DefaultGpuProbeOptions(runtimeDir string) GpuProbeOptions {
 		KGSLDeviceCandidates: []string{filepath.Join(string(filepath.Separator)+"dev", "kgsl-3d0")},
 		TurnipICDCandidates:  turnipICDs,
 		SystemVulkanCandidates: []string{
-			filepath.Join(string(filepath.Separator)+"vendor", "lib64", "hw", "vulkan.*.so"),
 			filepath.Join(string(filepath.Separator)+"system", "lib64", "libvulkan.so"),
+		},
+		VendorVulkanCandidates: []string{
+			filepath.Join(string(filepath.Separator)+"vendor", "lib64", "hw", "vulkan.*.so"),
 		},
 		LavapipeICDCandidates: lavapipeICDs,
 	}
@@ -92,6 +95,7 @@ type GpuProbeResult struct {
 	KGSLDevicePath  string        `json:"kgslDevicePath,omitempty"`
 	ICDPath         string        `json:"icdPath,omitempty"`
 	SystemVulkanLib string        `json:"systemVulkanLib,omitempty"`
+	VendorVulkanLib string        `json:"vendorVulkanLib,omitempty"`
 	Reason          string        `json:"reason"`
 }
 
@@ -143,6 +147,20 @@ func ProbeGPU(probe SystemProbe, opts GpuProbeOptions) GpuProbeResult {
 		}
 	}
 
+	var vendorVulkan string
+	for _, pattern := range opts.VendorVulkanCandidates {
+		if strings.ContainsAny(pattern, "*?[") {
+			matches, err := probe.Glob(pattern)
+			if err == nil && len(matches) > 0 {
+				vendorVulkan = matches[0]
+				break
+			}
+		} else if probe.PathExists(pattern) {
+			vendorVulkan = pattern
+			break
+		}
+	}
+
 	vendor := strings.TrimSpace(opts.VendorHint)
 	if vendor == "" {
 		vendor = strings.TrimSpace(probe.ReadProperty("AICL_GPU_VENDOR"))
@@ -156,6 +174,7 @@ func ProbeGPU(probe SystemProbe, opts GpuProbeOptions) GpuProbeResult {
 			DriverKind:      GpuDriverAndroidSystemVulkan,
 			HasKGSL:         false,
 			SystemVulkanLib: sysVulkan,
+			VendorVulkanLib: vendorVulkan,
 			Reason:          reason,
 		}
 	}

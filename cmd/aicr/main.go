@@ -37,12 +37,18 @@ func Run(
 	lookupEnv func(string) (string, bool),
 	deps Dependencies,
 ) int {
-	wantJSON := hasFlag(args, "--json")
+	wantJSON := parseBoolFlag(args, "json")
 	emitter := runtime.NewNDJSONEmitter(stdout, stderr, wantJSON)
 
 	subcmd, subArgs := extractSubcommand(args)
-	if subcmd == "" || subcmd == "help" || subcmd == "-h" || subcmd == "--help" {
-		return runHelp(emitter, subcmd == "")
+	if subcmd == "" {
+		if parseBoolFlag(args, "help") || hasExactFlag(args, "-h") {
+			return runHelp(emitter, false)
+		}
+		return runHelp(emitter, true)
+	}
+	if subcmd == "help" || subcmd == "-h" || subcmd == "--help" {
+		return runHelp(emitter, false)
 	}
 
 	switch subcmd {
@@ -178,7 +184,7 @@ func runInit(
 		_ = emitter.EmitError("init", "PREFIX_INIT_FAILED", err.Error(), "", nil)
 		return 2
 	}
-	dxvkReport, err := runtime.MountDXVK(cfg.DXVKDir, cfg.WinePrefixDir, nil)
+	dxvkReport, err := runtime.MountDXVK(cfg.DXVKDir, cfg.WinePrefixDir, cfg.DXVKDLLs)
 	if err != nil {
 		_ = emitter.EmitError("init", "DXVK_MOUNT_FAILED", err.Error(), "", nil)
 		return 2
@@ -267,6 +273,12 @@ func runLaunch(
 	}
 	if visited["pid-file"] || cfg.PIDFilePath == "" {
 		cfg.PIDFilePath = *pidFile
+	}
+	if strings.TrimSpace(cfg.DisplayBackend) == "" {
+		cfg.DisplayBackend = envOrDefault(lookupEnv, "AICL_DISPLAY_BACKEND", "")
+	}
+	if strings.TrimSpace(cfg.DACLayerDir) == "" {
+		cfg.DACLayerDir = envOrDefault(lookupEnv, "AICL_DAC_LAYER_DIR", "")
 	}
 
 	probe := deps.Probe
@@ -363,7 +375,7 @@ func visitedFlags(fs *flag.FlagSet) map[string]bool {
 	return visited
 }
 
-func hasFlag(args []string, target string) bool {
+func hasExactFlag(args []string, target string) bool {
 	for _, a := range args {
 		if a == target {
 			return true
@@ -372,14 +384,54 @@ func hasFlag(args []string, target string) bool {
 	return false
 }
 
-func extractSubcommand(args []string) (string, []string) {
-	for i, a := range args {
-		if !strings.HasPrefix(a, "-") {
-			rest := make([]string, 0, len(args)-1)
-			rest = append(rest, args[:i]...)
-			rest = append(rest, args[i+1:]...)
-			return a, rest
+func parseBoolFlag(args []string, name string) bool {
+	val := false
+	longFlag := "--" + name
+	shortFlag := "-" + name
+	for _, a := range args {
+		if a == "--" {
+			break
 		}
+		switch {
+		case a == longFlag || a == shortFlag:
+			val = true
+		case strings.HasPrefix(a, longFlag+"="):
+			v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, longFlag+"=")))
+			val = v == "" || v == "1" || v == "true" || v == "yes"
+		case strings.HasPrefix(a, shortFlag+"="):
+			v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, shortFlag+"=")))
+			val = v == "" || v == "1" || v == "true" || v == "yes"
+		}
+	}
+	return val
+}
+
+func isAICRBoolFlag(token string) bool {
+	trimmed := strings.TrimLeft(token, "-")
+	switch trimmed {
+	case "json", "help", "h", "fullscreen":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractSubcommand(args []string) (string, []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if strings.HasPrefix(a, "-") {
+			if !strings.Contains(a, "=") && !isAICRBoolFlag(a) && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		rest := make([]string, 0, len(args)-1)
+		rest = append(rest, args[:i]...)
+		rest = append(rest, args[i+1:]...)
+		return a, rest
 	}
 	return "", args
 }

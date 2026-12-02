@@ -697,3 +697,33 @@ func buildCLISynthDLL(is64 bool, ns, tname, mname string, retElem byte, ilBody [
 	binary.LittleEndian.PutUint32(hdr[secOff+36:secOff+40], 0x60000020)
 	return append(hdr, ilBlob...)
 }
+
+func TestAICPHelpJsonFalseAndPrefixedFlagParsing(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := Run(context.Background(), []string{"--help"}, &stdout, &stderr, func(string) (string, bool) { return "", false }); code != 0 {
+		t.Fatalf("expected --help exit 0, got %d (stderr=%s)", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), []string{"-h"}, &stdout, &stderr, func(string) (string, bool) { return "", false }); code != 0 {
+		t.Fatalf("expected -h exit 0, got %d (stderr=%s)", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), []string{"--json=false", "version"}, &stdout, &stderr, func(string) (string, bool) { return "", false }); code != 0 {
+		t.Fatalf("version --json=false failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if strings.HasPrefix(strings.TrimSpace(stdout.String()), "{") {
+		t.Fatalf("expected human output for --json=false, got JSON: %s", stdout.String())
+	}
+
+	validManifest := filepath.Join("..", "..", "testdata", "golden", "manifest", "valid_unmosaic_manifest.json")
+	stdout.Reset()
+	stderr.Reset()
+	code := Run(context.Background(), []string{"--manifest", validManifest, "--game-dir", t.TempDir(), "verify", "--json"}, &stdout, &stderr, func(string) (string, bool) { return "", false })
+	env := decodeEnvelope(t, stdout.Bytes())
+	if env.Command != "verify" {
+		t.Fatalf("expected prefixed --manifest to resolve subcommand verify (code=%d), got command=%q stdout=%s", code, env.Command, stdout.String())
+	}
+}

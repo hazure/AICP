@@ -82,6 +82,19 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 	env["PATH"] = prependUniquePaths([]string{wineBinDir}, env["PATH"])
 	env["LD_LIBRARY_PATH"] = prependUniquePaths([]string{wineLibDir}, env["LD_LIBRARY_PATH"])
 
+	if strings.TrimSpace(env["HOME"]) == "" {
+		env["HOME"] = prefixDir
+	}
+	if strings.TrimSpace(env["TMPDIR"]) == "" {
+		env["TMPDIR"] = filepath.Join(prefixDir, "tmp")
+	}
+	if strings.TrimSpace(env["LANG"]) == "" {
+		env["LANG"] = "C.UTF-8"
+	}
+	if strings.TrimSpace(env["LC_ALL"]) == "" {
+		env["LC_ALL"] = "C.UTF-8"
+	}
+
 	env["FEX_TSOENABLED"] = "1"
 	env["FEX_X87REDUCEDPRECISION"] = "1"
 	if strings.TrimSpace(opts.Session.FEXRootFS) != "" {
@@ -137,10 +150,17 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 		if trimmedKey == "" || isStrippedLegacyEnvKey(trimmedKey) {
 			continue
 		}
-		if trimmedKey == "PATH" || trimmedKey == "LD_LIBRARY_PATH" {
+		if trimmedKey == "PATH" {
 			cleaned := filterLegacyPathSegments(v)
 			if cleaned != "" {
-				env[trimmedKey] = cleaned
+				env["PATH"] = prependUniquePaths([]string{wineBinDir}, env["PATH"]+string(os.PathListSeparator)+cleaned)
+			}
+			continue
+		}
+		if trimmedKey == "LD_LIBRARY_PATH" {
+			cleaned := filterLegacyPathSegments(v)
+			if cleaned != "" {
+				env["LD_LIBRARY_PATH"] = prependUniquePaths([]string{wineLibDir}, env["LD_LIBRARY_PATH"]+string(os.PathListSeparator)+cleaned)
 			}
 			continue
 		}

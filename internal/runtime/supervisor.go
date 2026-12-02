@@ -47,6 +47,7 @@ type OSCommandRunner struct{}
 // Start spawns the process using exec.CommandContext.
 func (OSCommandRunner) Start(ctx context.Context, spec CommandSpec) (ManagedProcess, error) {
 	cmd := exec.CommandContext(ctx, spec.Path, spec.Args...)
+	cmd.WaitDelay = 500 * time.Millisecond
 	if spec.Dir != "" {
 		cmd.Dir = spec.Dir
 	}
@@ -88,11 +89,12 @@ func (p *osManagedProcess) Kill() error {
 	return p.cmd.Process.Kill()
 }
 
-// DXVKMountReport summarizes idempotent DXVK DLL mounting into system32.
+// DXVKMountReport summarizes idempotent DXVK DLL mounting into system32 and optional syswow64.
 type DXVKMountReport struct {
 	CopiedCount  int    `json:"copiedCount"`
 	SkippedCount int    `json:"skippedCount"`
 	System32Dir  string `json:"system32Dir"`
+	SysWOW64Dir  string `json:"syswow64Dir,omitempty"`
 }
 
 // LaunchResult summarizes a completed or stopped Bionic Wine runtime session.
@@ -207,11 +209,11 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 	for !HasConvergedPrefix(cfg.WinePrefixDir) {
 		select {
 		case <-ctx.Done():
-			s.terminateProcess(proc)
+			_ = s.terminateProcessWithWait(proc, waitCh)
 			streamWG.Wait()
 			return false, ctx.Err()
 		case <-deadline.C:
-			s.terminateProcess(proc)
+			_ = s.terminateProcessWithWait(proc, waitCh)
 			streamWG.Wait()
 			return false, fmt.Errorf("wineboot -u timed out waiting for .update-timestamp and system.reg in %s", cfg.WinePrefixDir)
 		case err := <-waitCh:
@@ -233,7 +235,7 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 		case err := <-waitCh:
 			procErr = err
 		case <-ctx.Done():
-			s.terminateProcess(proc)
+			_ = s.terminateProcessWithWait(proc, waitCh)
 			streamWG.Wait()
 			return false, ctx.Err()
 		}
@@ -254,10 +256,12 @@ func HasConvergedPrefix(prefixDir string) bool {
 	return err1 == nil && !tsInfo.IsDir() && err2 == nil && !regInfo.IsDir()
 }
 
-// MountDXVK idempotently copies DXVK DLLs into `<prefix>/drive_c/windows/system32` using
+// MountDXVK idempotently copies DXVK DLLs into `<prefix>/drive_c/windows/system32`
+// (and optional `<prefix>/drive_c/windows/syswow64` when x32 DLLs exist) using
 // streaming SHA-256 comparison and atomic `.tmp` + rename writes.
 func MountDXVK(dxvkDir, winePrefixDir string, dllNames []string) (DXVKMountReport, error) {
 	system32Dir := filepath.Join(winePrefixDir, "drive_c", "windows", "system32")
+	syswow64Dir := filepath.Join(winePrefixDir, "drive_c", "windows", "syswow64")
 	report := DXVKMountReport{System32Dir: system32Dir}
 	if strings.TrimSpace(dxvkDir) == "" {
 		return report, nil
@@ -269,32 +273,87 @@ func MountDXVK(dxvkDir, winePrefixDir string, dllNames []string) (DXVKMountRepor
 		dllNames = []string{"d3d11.dll", "dxgi.dll"}
 	}
 
-	for _, name := range dllNames {
-		srcPath := filepath.Join(dxvkDir, name)
-		if _, err := os.Stat(srcPath); errors.Is(err, os.ErrNotExist) {
-			report.SkippedCount++
-			continue
-		} else if err != nil {
-			return report, fmt.Errorf("stat dxvk dll %s: %w", srcPath, err)
+	copyIfChanged := func(srcPath, dstDir, name string) (bool, error) {
+		if err := os.MkdirAll(dstDir, 0o755); err != nil {
+			return false, fmt.Errorf("create target dir %s: %w", dstDir, err)
 		}
-		dstPath := filepath.Join(system32Dir, name)
+		dstPath := filepath.Join(dstDir, name)
 		srcHash, err := streamFileSHA256(srcPath)
 		if err != nil {
-			return report, fmt.Errorf("hash dxvk source %s: %w", srcPath, err)
+			return false, fmt.Errorf("hash dxvk source %s: %w", srcPath, err)
 		}
 		if _, err := os.Stat(dstPath); err == nil {
 			dstHash, hashErr := streamFileSHA256(dstPath)
 			if hashErr == nil && dstHash == srcHash {
-				report.SkippedCount++
-				continue
+				return false, nil
 			}
 		}
 		if err := atomicCopyFile(srcPath, dstPath); err != nil {
-			return report, fmt.Errorf("atomic mount dxvk %s: %w", name, err)
+			return false, fmt.Errorf("atomic mount dxvk %s: %w", name, err)
 		}
-		report.CopiedCount++
+		return true, nil
+	}
+
+	for _, name := range dllNames {
+		src64, err := findDXVKSource(dxvkDir, "x64", name, true)
+		if err != nil {
+			return report, fmt.Errorf("locate dxvk x64 dll %s: %w", name, err)
+		}
+		if src64 == "" {
+			report.SkippedCount++
+		} else {
+			copied, copyErr := copyIfChanged(src64, system32Dir, name)
+			if copyErr != nil {
+				return report, copyErr
+			}
+			if copied {
+				report.CopiedCount++
+			} else {
+				report.SkippedCount++
+			}
+		}
+
+		src32, err := findDXVKSource(dxvkDir, "x32", name, false)
+		if err != nil {
+			return report, fmt.Errorf("locate dxvk x32 dll %s: %w", name, err)
+		}
+		if src32 != "" {
+			report.SysWOW64Dir = syswow64Dir
+			copied, copyErr := copyIfChanged(src32, syswow64Dir, name)
+			if copyErr != nil {
+				return report, copyErr
+			}
+			if copied {
+				report.CopiedCount++
+			} else {
+				report.SkippedCount++
+			}
+		}
 	}
 	return report, nil
+}
+
+func findDXVKSource(dxvkDir, archDir, dllName string, allowFlat bool) (string, error) {
+	candidates := make([]string, 0, 4)
+	if allowFlat {
+		candidates = append(candidates, filepath.Join(dxvkDir, dllName))
+	}
+	candidates = append(candidates, filepath.Join(dxvkDir, archDir, dllName))
+
+	if matches, err := filepath.Glob(filepath.Join(dxvkDir, "*", archDir, dllName)); err == nil && len(matches) > 0 {
+		candidates = append(candidates, matches[0])
+	}
+
+	for _, candidate := range candidates {
+		info, err := os.Stat(candidate)
+		if err == nil && !info.IsDir() {
+			return candidate, nil
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
+	return "", nil
 }
 
 // Launch orchestrates the full Bionic Wine + DAC session lifecycle.
@@ -340,6 +399,24 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 				s.logf("[DAC_DISPLAY][WARN] close error: %v", closeErr)
 			}
 		}()
+
+		if s.Emitter != nil {
+			transport := strings.TrimSpace(cfg.DisplayBackend)
+			if transport == "" {
+				transport = DisplayBackendAHBDAC
+			}
+			displayPayload := map[string]any{
+				"sessionId":         cfg.SessionID,
+				"transport":         transport,
+				"displaySocket":     cfg.DisplaySocketPath,
+				"displaySocketPath": cfg.DisplaySocketPath,
+				"inputSocketPath":   cfg.InputSocketPath,
+				"fullscreen":        cfg.Fullscreen,
+			}
+			if emitErr := s.Emitter.EmitEvent("launch", "display", true, displayPayload, nil, ""); emitErr != nil {
+				s.logf("[DAC_DISPLAY][WARN] emit display event failed: %v", emitErr)
+			}
+		}
 	}
 
 	var inputServer *DACInputServer
@@ -355,6 +432,15 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 				s.logf("[DAC_INPUT][WARN] close error: %v", closeErr)
 			}
 		}()
+	}
+
+	if err := os.MkdirAll(cfg.WinePrefixDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create wine prefix dir: %w", err)
+	}
+	if tmpDir := strings.TrimSpace(builtEnv.EnvMap["TMPDIR"]); tmpDir != "" {
+		if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+			return nil, fmt.Errorf("create runtime tmp dir: %w", err)
+		}
 	}
 
 	wineserverBin := filepath.Join(cfg.WineRuntimeDir, "bin", "wineserver")
@@ -379,8 +465,12 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		wsStreamWG.Wait()
 		return nil, fmt.Errorf("start wineserver: %w", err)
 	}
+	wsWaitCh := make(chan error, 1)
+	go func() {
+		wsWaitCh <- wsProc.Wait()
+	}()
 	defer func() {
-		s.terminateProcess(wsProc)
+		_ = s.terminateProcessWithWait(wsProc, wsWaitCh)
 		_ = wsOutW.Close()
 		_ = wsErrW.Close()
 		wsStreamWG.Wait()
@@ -443,8 +533,7 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	select {
 	case waitErr = <-waitCh:
 	case <-ctx.Done():
-		s.terminateProcess(gameProc)
-		waitErr = <-waitCh
+		waitErr = s.terminateProcessWithWait(gameProc, waitCh)
 		if waitErr == nil {
 			waitErr = ctx.Err()
 		}
@@ -483,6 +572,7 @@ func WriteSessionPIDFile(pidFilePath string, pid int) error {
 }
 
 // StopSessionByPIDFile sends SIGTERM to the PID stored in pidFilePath and cleans up the file.
+// If the process has already exited, the stale pidfile is cleaned up and nil error is returned.
 func StopSessionByPIDFile(pidFilePath string) (int, error) {
 	raw, err := os.ReadFile(pidFilePath)
 	if err != nil {
@@ -492,17 +582,64 @@ func StopSessionByPIDFile(pidFilePath string) (int, error) {
 	if err != nil || pid <= 0 {
 		return 0, fmt.Errorf("invalid pid in %s: %q", pidFilePath, strings.TrimSpace(string(raw)))
 	}
+
+	// Verify /proc/<pid>/cmdline when available to avoid killing reused unrelated system daemons
+	// and to gracefully clean stale pidfiles for already-exited processes.
+	procCmdlinePath := filepath.Join(string(filepath.Separator)+"proc", strconv.Itoa(pid), "cmdline")
+	if cmdBytes, readErr := os.ReadFile(procCmdlinePath); readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			if rmErr := os.Remove(pidFilePath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return pid, fmt.Errorf("remove stale pidfile %s: %w", pidFilePath, rmErr)
+			}
+			return pid, nil
+		}
+	} else {
+		cmdline := strings.TrimSpace(strings.ReplaceAll(string(cmdBytes), "\x00", " "))
+		if cmdline == "" {
+			if rmErr := os.Remove(pidFilePath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return pid, fmt.Errorf("remove stale pidfile %s: %w", pidFilePath, rmErr)
+			}
+			return pid, nil
+		}
+		if isProtectedSystemProcess(cmdline) {
+			if rmErr := os.Remove(pidFilePath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return pid, fmt.Errorf("remove reused pidfile %s: %w", pidFilePath, rmErr)
+			}
+			return pid, fmt.Errorf("refusing to signal reused system pid %d (%s)", pid, cmdline)
+		}
+	}
+
 	proc, err := os.FindProcess(pid)
 	if err != nil {
 		return pid, fmt.Errorf("find process %d: %w", pid, err)
 	}
 	if err := proc.Signal(syscall.SIGTERM); err != nil {
+		if errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
+			if rmErr := os.Remove(pidFilePath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return pid, fmt.Errorf("remove stale pidfile %s: %w", pidFilePath, rmErr)
+			}
+			return pid, nil
+		}
 		return pid, fmt.Errorf("signal SIGTERM to %d: %w", pid, err)
 	}
 	if err := os.Remove(pidFilePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return pid, fmt.Errorf("remove pidfile %s: %w", pidFilePath, err)
 	}
 	return pid, nil
+}
+
+func isProtectedSystemProcess(cmdline string) bool {
+	fields := strings.Fields(cmdline)
+	if len(fields) == 0 {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(fields[0]))
+	switch base {
+	case "init", "systemd", "zygote", "zygote64", "system_server", "surfaceflinger", "adbd":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Supervisor) streamLines(tag string, r io.Reader, wg *sync.WaitGroup) {
@@ -523,29 +660,35 @@ func (s *Supervisor) logf(format string, args ...any) {
 	}
 }
 
-func (s *Supervisor) terminateProcess(proc ManagedProcess) {
+func (s *Supervisor) terminateProcessWithWait(proc ManagedProcess, waitCh <-chan error) error {
 	if proc == nil {
-		return
+		return nil
 	}
-	if err := proc.Signal(syscall.SIGTERM); err != nil {
+	// If already exited, drain immediately without signaling.
+	select {
+	case err := <-waitCh:
+		return err
+	default:
+	}
+
+	if err := proc.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
 		s.logf("[WARN] SIGTERM pid=%d failed: %v", proc.PID(), err)
 	}
 	grace := s.GracePeriod
 	if grace <= 0 {
 		grace = 2 * time.Second
 	}
-	done := make(chan struct{})
-	go func() {
-		_ = proc.Wait()
-		close(done)
-	}()
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+
 	select {
-	case <-done:
-	case <-time.After(grace):
-		if killErr := proc.Kill(); killErr != nil {
+	case err := <-waitCh:
+		return err
+	case <-timer.C:
+		if killErr := proc.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) && !errors.Is(killErr, syscall.ESRCH) {
 			s.logf("[WARN] SIGKILL pid=%d failed: %v", proc.PID(), killErr)
 		}
-		<-done
+		return <-waitCh
 	}
 }
 
