@@ -54,7 +54,7 @@ jobs:
           NDK_SHA256: ${{ inputs.ndk_sha256 }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl unzip tar gzip coreutils binutils file python3
+          sudo apt-get install -y --no-install-recommends curl unzip tar gzip xz-utils zstd coreutils binutils file python3
           NDK_DIR="${RUNNER_TEMP}/android-ndk-${NDK_VERSION}"
           if [ ! -d "${NDK_DIR}" ]; then
             curl -fsSL -o "${RUNNER_TEMP}/ndk.zip" "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
@@ -95,23 +95,81 @@ jobs:
           mkdir -p dist/bionic_wine/bin dist/bionic_wine/lib/wine/aarch64-windows dist/bionic_wine/share/wine dist/bionic_wine/vulkan/icd.d
           if [ -n "${BIONIC_WINE_URL}" ]; then
             echo "Fetching prebuilt Bionic Wine bundle from ${BIONIC_WINE_URL}"
-            curl -fsSL -o dist/artifacts/wine-bionic-arm64.tar.gz "${BIONIC_WINE_URL}"
-            if [ -n "${BIONIC_WINE_SHA256}" ]; then
-              ACTUAL_WINE_SHA="$(sha256sum dist/artifacts/wine-bionic-arm64.tar.gz | awk '{print $1}')"
-              if [ "${ACTUAL_WINE_SHA}" != "${BIONIC_WINE_SHA256}" ]; then
-                echo "[ERROR] bionic_wine SHA-256 mismatch: expected ${BIONIC_WINE_SHA256}, got ${ACTUAL_WINE_SHA}" >&2
+            RAW_ARCHIVE="${RUNNER_TEMP}/bionic_wine_upstream.archive"
+            EXTRACT_DIR="${RUNNER_TEMP}/verify_bionic_wine"
+            rm -rf "${RAW_ARCHIVE}" "${EXTRACT_DIR}"
+            mkdir -p "${EXTRACT_DIR}"
+            curl -fsSL -o "${RAW_ARCHIVE}" "${BIONIC_WINE_URL}"
+            ACTUAL_WINE_SHA="$(sha256sum "${RAW_ARCHIVE}" | awk '{print $1}')"
+            echo "Upstream archive SHA-256: ${ACTUAL_WINE_SHA}"
+            if [ -n "${BIONIC_WINE_SHA256}" ] && [ "${ACTUAL_WINE_SHA}" != "${BIONIC_WINE_SHA256}" ]; then
+              echo "[ERROR] bionic_wine SHA-256 mismatch: expected ${BIONIC_WINE_SHA256}, got ${ACTUAL_WINE_SHA}" >&2
+              exit 1
+            fi
+            ARCHIVE_TYPE="$(file -b "${RAW_ARCHIVE}")"
+            echo "Detected upstream archive type: ${ARCHIVE_TYPE}"
+            case "${ARCHIVE_TYPE}" in
+              *"XZ compressed"*)
+                tar --xz -xf "${RAW_ARCHIVE}" -C "${EXTRACT_DIR}"
+                ;;
+              *"Zstandard compressed"*)
+                tar --zstd -xf "${RAW_ARCHIVE}" -C "${EXTRACT_DIR}"
+                ;;
+              *"gzip compressed"*)
+                tar -xzf "${RAW_ARCHIVE}" -C "${EXTRACT_DIR}"
+                ;;
+              *"POSIX tar archive"*|*"tar archive"*)
+                tar -xf "${RAW_ARCHIVE}" -C "${EXTRACT_DIR}"
+                ;;
+              *)
+                echo "[ERROR] Unsupported upstream archive format: ${ARCHIVE_TYPE}" >&2
+                exit 1
+                ;;
+            esac
+
+            WINE_BIN="$(find "${EXTRACT_DIR}" \( -type f -o -type l \) -path '*/bin/wine' | head -n 1 || true)"
+            if [ -z "${WINE_BIN}" ]; then
+              echo "[ERROR] Could not locate bin/wine inside extracted upstream archive" >&2
+              find "${EXTRACT_DIR}" -maxdepth 4 | head -n 40 >&2
+              exit 1
+            fi
+            NORM_ROOT="$(dirname "$(dirname "${WINE_BIN}")")"
+            echo "Normalized Bionic Wine root: ${NORM_ROOT}"
+            if [ ! -e "${NORM_ROOT}/bin/wineserver" ]; then
+              echo "[ERROR] Could not locate bin/wineserver under ${NORM_ROOT}" >&2
+              exit 1
+            fi
+
+            # Strictly verify ELF interpreter is Android Bionic (/system/bin/linker64), never glibc
+            for TARGET_BIN in "${NORM_ROOT}/bin/wine" "${NORM_ROOT}/bin/wineserver"; do
+              REAL_BIN="$(readlink -f "${TARGET_BIN}")"
+              echo "=== readelf -l ${REAL_BIN} ==="
+              INTERP_OUT="$(readelf -l "${REAL_BIN}" | grep -E 'INTERP|interpreter' || true)"
+              echo "${INTERP_OUT}"
+              if echo "${INTERP_OUT}" | grep -q '/lib/ld-linux-aarch64.so.1'; then
+                echo "[ERROR] ${REAL_BIN} depends on glibc (/lib/ld-linux-aarch64.so.1)!" >&2
                 exit 1
               fi
-            fi
-            # Verify ELF interpreter is Android Bionic (/system/bin/linker64), not glibc
-            VERIFY_DIR="${RUNNER_TEMP}/verify_bionic_wine"
-            rm -rf "${VERIFY_DIR}" && mkdir -p "${VERIFY_DIR}"
-            tar -xzf dist/artifacts/wine-bionic-arm64.tar.gz -C "${VERIFY_DIR}"
-            WINE_BIN="$(find "${VERIFY_DIR}" -type f -path '*/bin/wine' | head -n 1 || true)"
-            if [ -n "${WINE_BIN}" ]; then
-              readelf -l "${WINE_BIN}" | grep -E 'interpreter|/system/bin/linker64' || true
-            fi
-            rm -rf "${VERIFY_DIR}"
+              if ! echo "${INTERP_OUT}" | grep -q '/system/bin/linker64'; then
+                echo "[ERROR] ${REAL_BIN} does not use Android Bionic (/system/bin/linker64)!" >&2
+                exit 1
+              fi
+            done
+
+            cat > "${NORM_ROOT}/BUILD_METADATA.json" <<EOF
+          {
+            "kind": "bionic_wine",
+            "wineSourceRef": "${WINE_SOURCE_REF}",
+            "upstreamUrl": "${BIONIC_WINE_URL}",
+            "upstreamSha256": "${ACTUAL_WINE_SHA}",
+            "enableArm64ec": "${ENABLE_ARM64EC}",
+            "ndkVersion": "${NDK_VERSION}",
+            "apiLevel": 28,
+            "status": "verified_bionic_prebuilt"
+          }
+          EOF
+            tar -czf dist/artifacts/wine-bionic-arm64.tar.gz -C "${NORM_ROOT}" .
+            rm -rf "${RAW_ARCHIVE}" "${EXTRACT_DIR}"
           else
             cat > dist/bionic_wine/BUILD_METADATA.json <<EOF
           {
