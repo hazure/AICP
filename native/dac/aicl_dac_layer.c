@@ -1,6 +1,8 @@
 /*
  * AICL Bionic Native DAC Vulkan Implicit Layer (libaicl_dac.so)
  * Pure C11, zero C++ STL dependencies, Android NDK API 28+ compatible.
+ * Supports multi-instance dispatch tables, WSI extension filtering,
+ * Headless/AHardwareBuffer Swapchain proxy, and SCM_RIGHTS FD transmission.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -12,9 +14,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#ifndef MFD_CLOEXEC
+#  define MFD_CLOEXEC 0x0001U
+#endif
 
 #if defined(__has_include)
 #  if __has_include(<vulkan/vulkan.h>)
@@ -47,9 +54,16 @@ typedef void *VkPhysicalDevice;
 typedef void *VkDevice;
 typedef void *VkQueue;
 typedef struct VkAllocationCallbacks VkAllocationCallbacks;
+typedef struct VkApplicationInfo VkApplicationInfo;
 typedef struct VkInstanceCreateInfo {
     uint32_t sType;
     const void *pNext;
+    VkFlags flags;
+    const VkApplicationInfo *pApplicationInfo;
+    uint32_t enabledLayerCount;
+    const char *const *ppEnabledLayerNames;
+    uint32_t enabledExtensionCount;
+    const char *const *ppEnabledExtensionNames;
 } VkInstanceCreateInfo;
 typedef struct VkDeviceCreateInfo {
     uint32_t sType;
@@ -79,6 +93,10 @@ typedef struct VkPresentInfoKHR {
     const uint32_t *pImageIndices;
     VkResult *pResults;
 } VkPresentInfoKHR;
+typedef struct VkExtensionProperties {
+    char extensionName[256];
+    uint32_t specVersion;
+} VkExtensionProperties;
 typedef void (*PFN_vkVoidFunction)(void);
 typedef PFN_vkVoidFunction (*PFN_vkGetInstanceProcAddr)(VkInstance instance, const char *pName);
 typedef PFN_vkVoidFunction (*PFN_vkGetDeviceProcAddr)(VkDevice device, const char *pName);
@@ -94,6 +112,9 @@ typedef VkResult (*PFN_vkQueuePresentKHR)(VkQueue, const VkPresentInfoKHR *);
 
 #ifndef VK_SUCCESS
 #  define VK_SUCCESS 0
+#endif
+#ifndef VK_INCOMPLETE
+#  define VK_INCOMPLETE 5
 #endif
 #ifndef VK_ERROR_INITIALIZATION_FAILED
 #  define VK_ERROR_INITIALIZATION_FAILED (-3)
@@ -161,6 +182,8 @@ typedef struct AHardwareBuffer AHardwareBuffer;
 
 #define AICL_LOG(fmt, ...) fprintf(stderr, "[AICL_DAC] " fmt "\n", ##__VA_ARGS__)
 #define AICL_MAX_DISPATCH_SLOTS 32
+#define AICL_MAX_HEADLESS_SWAPCHAINS 8
+#define AICL_HEADLESS_HANDLE_TAG 0xA1C10000ULL
 #define AICL_SOCKET_TIMEOUT_USEC 200000
 
 typedef int (*PFN_AHardwareBuffer_sendHandleToUnixSocket)(const AHardwareBuffer *buffer, int socketFd);
@@ -185,15 +208,28 @@ typedef struct aicl_device_slot {
     PFN_vkQueuePresentKHR next_queue_present;
 } aicl_device_slot_t;
 
+typedef struct aicl_headless_swapchain {
+    int in_use;
+    VkSwapchainKHR handle;
+    uint32_t width;
+    uint32_t height;
+    uint32_t image_count;
+    int shm_fd;
+    AHardwareBuffer *ahb;
+} aicl_headless_swapchain_t;
+
 typedef struct aicl_dispatch_table {
     pthread_mutex_t mu;
     aicl_instance_slot_t instances[AICL_MAX_DISPATCH_SLOTS];
     aicl_device_slot_t devices[AICL_MAX_DISPATCH_SLOTS];
+    aicl_headless_swapchain_t headless[AICL_MAX_HEADLESS_SWAPCHAINS];
+    uint32_t next_swapchain_seq;
 } aicl_dispatch_table_t;
 
 typedef struct aicl_dac_io_state {
     pthread_mutex_t mu;
     int enabled;
+    int force_headless;
     int sock_fd;
     char socket_path[256];
     char session_id[128];
@@ -205,11 +241,13 @@ typedef struct aicl_dac_io_state {
 
 static aicl_dispatch_table_t g_dispatch = {
     .mu = PTHREAD_MUTEX_INITIALIZER,
+    .next_swapchain_seq = 1,
 };
 
 static aicl_dac_io_state_t g_io = {
     .mu = PTHREAD_MUTEX_INITIALIZER,
     .enabled = -1,
+    .force_headless = 0,
     .sock_fd = -1,
     .width = 1280,
     .height = 720,
@@ -220,6 +258,100 @@ static void *get_dispatch_key(const void *obj) {
         return NULL;
     }
     return *(void * const *)obj;
+}
+
+static int is_desktop_wsi_ext(const char *name) {
+    if (name == NULL) return 0;
+    return strcmp(name, "VK_KHR_xlib_surface") == 0 ||
+           strcmp(name, "VK_KHR_xcb_surface") == 0 ||
+           strcmp(name, "VK_KHR_wayland_surface") == 0 ||
+           strcmp(name, "VK_KHR_win32_surface") == 0;
+}
+
+static int create_linear_shm_fd(uint32_t width, uint32_t height) {
+    if (width == 0 || height == 0) return -1;
+    uint64_t bytes = (uint64_t)width * (uint64_t)height * 4ULL;
+    if (bytes == 0 || bytes > (64ULL * 1024ULL * 1024ULL)) {
+        return -1;
+    }
+    int fd = -1;
+#ifdef SYS_memfd_create
+    fd = (int)syscall(SYS_memfd_create, "aicl_dac_fb", MFD_CLOEXEC);
+#endif
+    if (fd < 0) {
+        return -1;
+    }
+    if (ftruncate(fd, (off_t)bytes) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static VkSwapchainKHR alloc_headless_swapchain(uint32_t width, uint32_t height, uint32_t min_images) {
+    if (min_images < 2) min_images = 2;
+    if (min_images > 4) min_images = 4;
+    int shm_fd = create_linear_shm_fd(width, height);
+
+    pthread_mutex_lock(&g_dispatch.mu);
+    VkSwapchainKHR result = 0;
+    for (int i = 0; i < AICL_MAX_HEADLESS_SWAPCHAINS; i++) {
+        if (!g_dispatch.headless[i].in_use) {
+            uint32_t seq = g_dispatch.next_swapchain_seq++;
+            VkSwapchainKHR handle = (VkSwapchainKHR)(AICL_HEADLESS_HANDLE_TAG | (uint64_t)seq);
+            g_dispatch.headless[i].in_use = 1;
+            g_dispatch.headless[i].handle = handle;
+            g_dispatch.headless[i].width = width;
+            g_dispatch.headless[i].height = height;
+            g_dispatch.headless[i].image_count = min_images;
+            g_dispatch.headless[i].shm_fd = shm_fd;
+            g_dispatch.headless[i].ahb = NULL;
+            result = handle;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_dispatch.mu);
+    if (result == 0 && shm_fd >= 0) {
+        close(shm_fd);
+    }
+    return result;
+}
+
+static int lookup_headless_swapchain(VkSwapchainKHR handle, aicl_headless_swapchain_t *out) {
+    if (handle == 0) return 0;
+    int found = 0;
+    pthread_mutex_lock(&g_dispatch.mu);
+    for (int i = 0; i < AICL_MAX_HEADLESS_SWAPCHAINS; i++) {
+        if (g_dispatch.headless[i].in_use && g_dispatch.headless[i].handle == handle) {
+            if (out != NULL) {
+                *out = g_dispatch.headless[i];
+            }
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_dispatch.mu);
+    return found;
+}
+
+static int destroy_headless_swapchain(VkSwapchainKHR handle) {
+    int shm_to_close = -1;
+    int found = 0;
+    pthread_mutex_lock(&g_dispatch.mu);
+    for (int i = 0; i < AICL_MAX_HEADLESS_SWAPCHAINS; i++) {
+        if (g_dispatch.headless[i].in_use && g_dispatch.headless[i].handle == handle) {
+            shm_to_close = g_dispatch.headless[i].shm_fd;
+            memset(&g_dispatch.headless[i], 0, sizeof(g_dispatch.headless[i]));
+            g_dispatch.headless[i].shm_fd = -1;
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_dispatch.mu);
+    if (shm_to_close >= 0) {
+        close(shm_to_close);
+    }
+    return found;
 }
 
 static void register_instance_slot(
@@ -451,6 +583,9 @@ static void init_dac_config_locked(void) {
     const char *en = getenv("AICL_DAC_ENABLE");
     g_io.enabled = (en != NULL && strcmp(en, "1") == 0) ? 1 : 0;
 
+    const char *hl = getenv("AICL_DAC_HEADLESS");
+    g_io.force_headless = (hl != NULL && strcmp(hl, "1") == 0) ? 1 : 0;
+
     const char *sock = getenv("AICL_DAC_SOCKET");
     if (sock != NULL && sock[0] != '\0') {
         snprintf(g_io.socket_path, sizeof(g_io.socket_path), "%s", sock);
@@ -469,7 +604,7 @@ static void init_dac_config_locked(void) {
         if (sym != NULL) {
             memcpy(&g_io.pfn_ahb_send, &sym, sizeof(sym));
         } else {
-            AICL_LOG("AHardwareBuffer_sendHandleToUnixSocket unavailable (%s); metadata-only fallback ready",
+            AICL_LOG("AHardwareBuffer_sendHandleToUnixSocket unavailable (%s); linear SHM/metadata fallback ready",
                      dlerror());
         }
     }
@@ -484,7 +619,13 @@ static void close_socket_locked(void) {
     }
 }
 
-static int send_control_json_locked(const char *msg_type, uint32_t w, uint32_t h, const char *detail) {
+static int send_control_json_with_fd_locked(
+    const char *msg_type,
+    uint32_t w,
+    uint32_t h,
+    const char *detail,
+    int attach_fd
+) {
     if (g_io.sock_fd < 0) {
         return -1;
     }
@@ -499,20 +640,49 @@ static int send_control_json_locked(const char *msg_type, uint32_t w, uint32_t h
     int len = snprintf(
         buf,
         sizeof(buf),
-        "{\"type\":\"%s\",\"sessionId\":\"%s\",\"width\":%u,\"height\":%u,\"format\":\"RGBA8888\",\"message\":\"%s\"}\n",
+        "{\"type\":\"%s\",\"sessionId\":\"%s\",\"width\":%u,\"height\":%u,\"format\":\"RGBA8888\",\"hasFd\":%s,\"message\":\"%s\"}\n",
         esc_type,
         esc_sess,
         w,
         h,
+        attach_fd >= 0 ? "true" : "false",
         esc_detail
     );
     if (len <= 0 || (size_t)len >= sizeof(buf)) {
         AICL_LOG("control JSON truncated for type=%s", msg_type != NULL ? msg_type : "");
         return -1;
     }
-    ssize_t sent = send(g_io.sock_fd, buf, (size_t)len, MSG_NOSIGNAL);
+
+    struct iovec iov;
+    iov.iov_base = buf;
+    iov.iov_len = (size_t)len;
+
+    struct msghdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.msg_iov = &iov;
+    hdr.msg_iovlen = 1;
+
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } cmsg_buf;
+
+    if (attach_fd >= 0) {
+        memset(&cmsg_buf, 0, sizeof(cmsg_buf));
+        hdr.msg_control = cmsg_buf.buf;
+        hdr.msg_controllen = sizeof(cmsg_buf.buf);
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&hdr);
+        if (cmsg != NULL) {
+            cmsg->cmsg_level = SOL_SOCKET;
+            cmsg->cmsg_type = SCM_RIGHTS;
+            cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+            memcpy(CMSG_DATA(cmsg), &attach_fd, sizeof(int));
+        }
+    }
+
+    ssize_t sent = sendmsg(g_io.sock_fd, &hdr, MSG_NOSIGNAL);
     if (sent < 0 || (size_t)sent != (size_t)len) {
-        AICL_LOG("send(%s) failed: %s", msg_type != NULL ? msg_type : "", sent < 0 ? strerror(errno) : "short write");
+        AICL_LOG("sendmsg(%s) failed: %s", msg_type != NULL ? msg_type : "", sent < 0 ? strerror(errno) : "short write");
         close_socket_locked();
         return -1;
     }
@@ -526,6 +696,10 @@ static int send_control_json_locked(const char *msg_type, uint32_t w, uint32_t h
         return -1;
     }
     return 0;
+}
+
+static int send_control_json_locked(const char *msg_type, uint32_t w, uint32_t h, const char *detail) {
+    return send_control_json_with_fd_locked(msg_type, w, h, detail, -1);
 }
 
 static int ensure_connected_locked(void) {
@@ -597,6 +771,34 @@ static const VkLayerDeviceCreateInfo *find_layer_device_info(const VkDeviceCreat
     return NULL;
 }
 
+static VkResult aicl_vkEnumerateInstanceExtensionProperties(
+    const char *pLayerName,
+    uint32_t *pPropertyCount,
+    VkExtensionProperties *pProperties
+) {
+    (void)pLayerName;
+    static const char *const kProxyExts[] = {
+        "VK_KHR_surface",
+        "VK_KHR_xlib_surface",
+    };
+    const uint32_t total = (uint32_t)(sizeof(kProxyExts) / sizeof(kProxyExts[0]));
+    if (pPropertyCount == NULL) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pProperties == NULL) {
+        *pPropertyCount = total;
+        return VK_SUCCESS;
+    }
+    uint32_t to_copy = *pPropertyCount < total ? *pPropertyCount : total;
+    for (uint32_t i = 0; i < to_copy; i++) {
+        memset(&pProperties[i], 0, sizeof(pProperties[i]));
+        snprintf(pProperties[i].extensionName, sizeof(pProperties[i].extensionName), "%s", kProxyExts[i]);
+        pProperties[i].specVersion = 25;
+    }
+    *pPropertyCount = to_copy;
+    return to_copy < total ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
 static VkResult aicl_vkCreateInstance(
     const VkInstanceCreateInfo *pCreateInfo,
     const VkAllocationCallbacks *pAllocator,
@@ -615,7 +817,27 @@ static VkResult aicl_vkCreateInstance(
         AICL_LOG("failed resolving next vkCreateInstance");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    VkResult res = next_create(pCreateInfo, pAllocator, pInstance);
+
+    /* Filter desktop-only WSI extensions unsupported by Android /system/lib64/libvulkan.so */
+    VkInstanceCreateInfo filtered_info = *pCreateInfo;
+    const char **filtered_exts = NULL;
+    if (pCreateInfo->enabledExtensionCount > 0 && pCreateInfo->ppEnabledExtensionNames != NULL) {
+        filtered_exts = (const char **)calloc(pCreateInfo->enabledExtensionCount, sizeof(const char *));
+        if (filtered_exts != NULL) {
+            uint32_t out_cnt = 0;
+            for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; i++) {
+                const char *ext = pCreateInfo->ppEnabledExtensionNames[i];
+                if (!is_desktop_wsi_ext(ext)) {
+                    filtered_exts[out_cnt++] = ext;
+                }
+            }
+            filtered_info.enabledExtensionCount = out_cnt;
+            filtered_info.ppEnabledExtensionNames = filtered_exts;
+        }
+    }
+
+    VkResult res = next_create(&filtered_info, pAllocator, pInstance);
+    free(filtered_exts);
     if (res != VK_SUCCESS) {
         return res;
     }
@@ -691,21 +913,39 @@ static VkResult aicl_vkCreateSwapchainKHR(
     VkSwapchainKHR *pSwapchain
 ) {
     aicl_device_slot_t slot;
-    if (!lookup_device_slot(device, &slot) || slot.next_create_swapchain == NULL) {
+    int has_slot = lookup_device_slot(device, &slot);
+
+    uint32_t w = (pCreateInfo != NULL && pCreateInfo->imageExtent.width > 0) ? pCreateInfo->imageExtent.width : 1280;
+    uint32_t h = (pCreateInfo != NULL && pCreateInfo->imageExtent.height > 0) ? pCreateInfo->imageExtent.height : 720;
+    uint32_t min_imgs = (pCreateInfo != NULL && pCreateInfo->minImageCount > 0) ? pCreateInfo->minImageCount : 2;
+
+    pthread_mutex_lock(&g_io.mu);
+    init_dac_config_locked();
+    int force_headless = g_io.force_headless;
+    g_io.width = w;
+    g_io.height = h;
+    if (g_io.sock_fd >= 0) {
+        (void)send_control_json_locked("surface_resize", g_io.width, g_io.height, "swapchain created");
+    }
+    pthread_mutex_unlock(&g_io.mu);
+
+    if (!force_headless && has_slot && slot.next_create_swapchain != NULL) {
+        VkResult res = slot.next_create_swapchain(device, pCreateInfo, pAllocator, pSwapchain);
+        if (res == VK_SUCCESS) {
+            return VK_SUCCESS;
+        }
+        AICL_LOG("next vkCreateSwapchainKHR failed (%d); falling back to DAC headless swapchain proxy", (int)res);
+    }
+
+    if (pSwapchain == NULL) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-
-    if (pCreateInfo != NULL && pCreateInfo->imageExtent.width > 0 && pCreateInfo->imageExtent.height > 0) {
-        pthread_mutex_lock(&g_io.mu);
-        g_io.width = pCreateInfo->imageExtent.width;
-        g_io.height = pCreateInfo->imageExtent.height;
-        if (g_io.sock_fd >= 0) {
-            (void)send_control_json_locked("surface_resize", g_io.width, g_io.height, "swapchain created");
-        }
-        pthread_mutex_unlock(&g_io.mu);
+    VkSwapchainKHR proxy = alloc_headless_swapchain(w, h, min_imgs);
+    if (proxy == 0) {
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
-
-    return slot.next_create_swapchain(device, pCreateInfo, pAllocator, pSwapchain);
+    *pSwapchain = proxy;
+    return VK_SUCCESS;
 }
 
 static void aicl_vkDestroySwapchainKHR(
@@ -713,6 +953,9 @@ static void aicl_vkDestroySwapchainKHR(
     VkSwapchainKHR swapchain,
     const VkAllocationCallbacks *pAllocator
 ) {
+    if (destroy_headless_swapchain(swapchain)) {
+        return;
+    }
     aicl_device_slot_t slot;
     if (lookup_device_slot(device, &slot) && slot.next_destroy_swapchain != NULL) {
         slot.next_destroy_swapchain(device, swapchain, pAllocator);
@@ -725,6 +968,23 @@ static VkResult aicl_vkGetSwapchainImagesKHR(
     uint32_t *pSwapchainImageCount,
     VkImage *pSwapchainImages
 ) {
+    aicl_headless_swapchain_t hl;
+    if (lookup_headless_swapchain(swapchain, &hl)) {
+        if (pSwapchainImageCount == NULL) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (pSwapchainImages == NULL) {
+            *pSwapchainImageCount = hl.image_count;
+            return VK_SUCCESS;
+        }
+        uint32_t n = *pSwapchainImageCount < hl.image_count ? *pSwapchainImageCount : hl.image_count;
+        for (uint32_t i = 0; i < n; i++) {
+            pSwapchainImages[i] = (VkImage)((uint64_t)swapchain + (uint64_t)(i + 1));
+        }
+        *pSwapchainImageCount = n;
+        return n < hl.image_count ? VK_INCOMPLETE : VK_SUCCESS;
+    }
+
     aicl_device_slot_t slot;
     if (!lookup_device_slot(device, &slot) || slot.next_get_swapchain_images == NULL) {
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -733,9 +993,15 @@ static VkResult aicl_vkGetSwapchainImagesKHR(
 }
 
 static VkResult aicl_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo) {
-    aicl_device_slot_t slot;
-    if (!lookup_device_slot(queue, &slot) || slot.next_queue_present == NULL) {
-        return VK_ERROR_INITIALIZATION_FAILED;
+    int is_headless_present = 0;
+    aicl_headless_swapchain_t hl;
+    memset(&hl, 0, sizeof(hl));
+    hl.shm_fd = -1;
+
+    if (pPresentInfo != NULL && pPresentInfo->swapchainCount > 0 && pPresentInfo->pSwapchains != NULL) {
+        if (lookup_headless_swapchain(pPresentInfo->pSwapchains[0], &hl)) {
+            is_headless_present = 1;
+        }
     }
 
     pthread_mutex_lock(&g_io.mu);
@@ -744,12 +1010,30 @@ static VkResult aicl_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pP
         g_io.frame_count++;
         char detail[64];
         snprintf(detail, sizeof(detail), "frame=%llu", (unsigned long long)g_io.frame_count);
-        /* AHardwareBuffer_sendHandleToUnixSocket is invoked here once ANativeWindow/AHB backing is bound;
-           otherwise safely emit frame_presented heartbeat so Wine rendering is never blocked. */
-        (void)send_control_json_locked("frame_presented", g_io.width, g_io.height, detail);
+        if (is_headless_present && hl.ahb != NULL && g_io.pfn_ahb_send != NULL) {
+            (void)g_io.pfn_ahb_send(hl.ahb, g_io.sock_fd);
+            (void)send_control_json_locked("frame_presented", hl.width, hl.height, detail);
+        } else if (is_headless_present && hl.shm_fd >= 0) {
+            (void)send_control_json_with_fd_locked("frame_presented", hl.width, hl.height, detail, hl.shm_fd);
+        } else {
+            (void)send_control_json_locked("frame_presented", g_io.width, g_io.height, detail);
+        }
     }
     pthread_mutex_unlock(&g_io.mu);
 
+    if (is_headless_present) {
+        if (pPresentInfo != NULL && pPresentInfo->pResults != NULL) {
+            for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+                pPresentInfo->pResults[i] = VK_SUCCESS;
+            }
+        }
+        return VK_SUCCESS;
+    }
+
+    aicl_device_slot_t slot;
+    if (!lookup_device_slot(queue, &slot) || slot.next_queue_present == NULL) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return slot.next_queue_present(queue, pPresentInfo);
 }
 
@@ -776,6 +1060,7 @@ AICL_EXPORT PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const 
         return NULL;
     }
     if (strcmp(pName, "vkGetInstanceProcAddr") == 0) return (PFN_vkVoidFunction)vkGetInstanceProcAddr;
+    if (strcmp(pName, "vkEnumerateInstanceExtensionProperties") == 0) return (PFN_vkVoidFunction)aicl_vkEnumerateInstanceExtensionProperties;
     if (strcmp(pName, "vkCreateInstance") == 0) return (PFN_vkVoidFunction)aicl_vkCreateInstance;
     if (strcmp(pName, "vkDestroyInstance") == 0) return (PFN_vkVoidFunction)aicl_vkDestroyInstance;
     if (strcmp(pName, "vkCreateDevice") == 0) return (PFN_vkVoidFunction)aicl_vkCreateDevice;

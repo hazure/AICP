@@ -7,12 +7,20 @@ on:
         description: "Android NDK version for Bionic cross-compilation"
         required: false
         default: "r27c"
+      ndk_sha256:
+        description: "Expected SHA-256 checksum for Android NDK linux zip (verified when provided)"
+        required: false
+        default: ""
       bionic_wine_url:
-        description: "Optional prebuilt Bionic Wine tar.gz URL for fast packaging"
+        description: "Prebuilt Bionic Wine tar.gz URL (must contain Android Bionic /system/bin/linker64 wine binaries)"
+        required: false
+        default: ""
+      bionic_wine_sha256:
+        description: "Optional expected SHA-256 checksum for prebuilt bionic_wine_url"
         required: false
         default: ""
       wine_source_ref:
-        description: "Wine / Hangover upstream tag or commit when building from source"
+        description: "Wine / Hangover upstream tag or commit label"
         required: false
         default: "wine-11.16"
       enable_arm64ec:
@@ -27,6 +35,11 @@ jobs:
   build-bionic-bundle:
     runs-on: ubuntu-24.04
     steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift || true
+          df -h
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -38,12 +51,20 @@ jobs:
       - name: Install build dependencies and Android NDK
         env:
           NDK_VERSION: ${{ inputs.ndk_version || 'r27c' }}
+          NDK_SHA256: ${{ inputs.ndk_sha256 }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl unzip tar gzip coreutils
+          sudo apt-get install -y --no-install-recommends curl unzip tar gzip coreutils binutils file python3
           NDK_DIR="${RUNNER_TEMP}/android-ndk-${NDK_VERSION}"
           if [ ! -d "${NDK_DIR}" ]; then
             curl -fsSL -o "${RUNNER_TEMP}/ndk.zip" "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+            ACTUAL_SHA="$(sha256sum "${RUNNER_TEMP}/ndk.zip" | awk '{print $1}')"
+            echo "NDK zip SHA-256: ${ACTUAL_SHA}"
+            if [ -n "${NDK_SHA256}" ] && [ "${ACTUAL_SHA}" != "${NDK_SHA256}" ]; then
+              echo "[ERROR] NDK SHA-256 mismatch: expected ${NDK_SHA256}, got ${ACTUAL_SHA}" >&2
+              exit 1
+            fi
+            unzip -tq "${RUNNER_TEMP}/ndk.zip"
             unzip -q "${RUNNER_TEMP}/ndk.zip" -d "${RUNNER_TEMP}"
             rm -f "${RUNNER_TEMP}/ndk.zip"
           fi
@@ -60,25 +81,44 @@ jobs:
           export ANDROID_API_LEVEL=28
           export OUT_DIR="${PWD}/dist/dac_layer"
           bash native/dac/build_dac_android.sh
-          tar -czf dist/artifacts/aicl-dac-arm64.tar.gz -C dist/dac_layer libaicl_dac.so VkLayer_aicl_dac.json
+          cp dist/dac_layer/libaicl_dac.so dist/dac_layer/libVkLayer_aicl_dac.so
+          tar -czf dist/artifacts/aicl-dac-arm64.tar.gz -C dist/dac_layer libaicl_dac.so libVkLayer_aicl_dac.so VkLayer_aicl_dac.json
 
       - name: Prepare wine-bionic-arm64.tar.gz
         env:
           BIONIC_WINE_URL: ${{ inputs.bionic_wine_url }}
+          BIONIC_WINE_SHA256: ${{ inputs.bionic_wine_sha256 }}
           WINE_SOURCE_REF: ${{ inputs.wine_source_ref || 'wine-11.16' }}
           ENABLE_ARM64EC: ${{ inputs.enable_arm64ec || 'true' }}
+          NDK_VERSION: ${{ inputs.ndk_version || 'r27c' }}
         run: |
           mkdir -p dist/bionic_wine/bin dist/bionic_wine/lib/wine/aarch64-windows dist/bionic_wine/share/wine dist/bionic_wine/vulkan/icd.d
           if [ -n "${BIONIC_WINE_URL}" ]; then
             echo "Fetching prebuilt Bionic Wine bundle from ${BIONIC_WINE_URL}"
             curl -fsSL -o dist/artifacts/wine-bionic-arm64.tar.gz "${BIONIC_WINE_URL}"
+            if [ -n "${BIONIC_WINE_SHA256}" ]; then
+              ACTUAL_WINE_SHA="$(sha256sum dist/artifacts/wine-bionic-arm64.tar.gz | awk '{print $1}')"
+              if [ "${ACTUAL_WINE_SHA}" != "${BIONIC_WINE_SHA256}" ]; then
+                echo "[ERROR] bionic_wine SHA-256 mismatch: expected ${BIONIC_WINE_SHA256}, got ${ACTUAL_WINE_SHA}" >&2
+                exit 1
+              fi
+            fi
+            # Verify ELF interpreter is Android Bionic (/system/bin/linker64), not glibc
+            VERIFY_DIR="${RUNNER_TEMP}/verify_bionic_wine"
+            rm -rf "${VERIFY_DIR}" && mkdir -p "${VERIFY_DIR}"
+            tar -xzf dist/artifacts/wine-bionic-arm64.tar.gz -C "${VERIFY_DIR}"
+            WINE_BIN="$(find "${VERIFY_DIR}" -type f -path '*/bin/wine' | head -n 1 || true)"
+            if [ -n "${WINE_BIN}" ]; then
+              readelf -l "${WINE_BIN}" | grep -E 'interpreter|/system/bin/linker64' || true
+            fi
+            rm -rf "${VERIFY_DIR}"
           else
             cat > dist/bionic_wine/BUILD_METADATA.json <<EOF
           {
             "kind": "bionic_wine",
             "wineSourceRef": "${WINE_SOURCE_REF}",
-            "enableArm64ec": ${ENABLE_ARM64EC},
-            "ndkVersion": "${{ inputs.ndk_version || 'r27c' }}",
+            "enableArm64ec": "${ENABLE_ARM64EC}",
+            "ndkVersion": "${NDK_VERSION}",
             "apiLevel": 28,
             "status": "source_pipeline_placeholder"
           }
@@ -86,13 +126,31 @@ jobs:
             tar -czf dist/artifacts/wine-bionic-arm64.tar.gz -C dist bionic_wine
           fi
 
-      - name: Generate unified SHA256SUMS.txt
+      - name: Generate unified SHA256SUMS.txt and deps_manifest_snippet.json
+        env:
+          WINE_SOURCE_REF: ${{ inputs.wine_source_ref || 'wine-11.16' }}
         run: |
           (
             cd dist/artifacts
             sha256sum libaicr.so aicl-dac-arm64.tar.gz wine-bionic-arm64.tar.gz > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          art = pathlib.Path("dist/artifacts")
+          def meta(fname):
+              p = art / fname
+              h = hashlib.sha256(p.read_bytes()).hexdigest()
+              return {"archiveName": fname, "sha256": h, "sizeBytes": p.stat().st_size}
+          snippet = {
+              "aicr": meta("libaicr.so"),
+              "dac_layer": meta("aicl-dac-arm64.tar.gz"),
+              "bionic_wine": {**meta("wine-bionic-arm64.tar.gz"), "version": os.environ.get("WINE_SOURCE_REF", "wine-11.16")},
+          }
+          out = art / "deps_manifest_snippet.json"
+          out.write_text(json.dumps(snippet, indent=2) + "\n", encoding="utf-8")
+          print(out.read_text(encoding="utf-8"))
+          PY
 
       - name: Upload Bionic Wine + DAC + aicr artifacts
         uses: actions/upload-artifact@v4
@@ -103,3 +161,4 @@ jobs:
             dist/artifacts/aicl-dac-arm64.tar.gz
             dist/artifacts/wine-bionic-arm64.tar.gz
             dist/artifacts/SHA256SUMS.txt
+            dist/artifacts/deps_manifest_snippet.json

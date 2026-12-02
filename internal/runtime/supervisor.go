@@ -111,14 +111,15 @@ type LaunchResult struct {
 // Supervisor orchestrates Bionic Wine, wineserver, wineboot convergence, DXVK mounting,
 // DAC IPC sockets, and dual-stream log capture.
 type Supervisor struct {
-	Runner           CommandRunner
-	Probe            SystemProbe
-	Registry         *Registry
-	Emitter          *NDJSONEmitter
-	DisplayHandler   FDMessageHandler
-	GracePeriod      time.Duration
-	PrefixTimeout    time.Duration
-	PrefixPollPeriod time.Duration
+	Runner            CommandRunner
+	Probe             SystemProbe
+	Registry          *Registry
+	Emitter           *NDJSONEmitter
+	DisplayHandler    FDMessageHandler
+	InputBridgeWriter io.Writer
+	GracePeriod       time.Duration
+	PrefixTimeout     time.Duration
+	PrefixPollPeriod  time.Duration
 }
 
 // NewSupervisor creates a Supervisor with sensible defaults.
@@ -421,6 +422,30 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 
 	var inputServer *DACInputServer
 	if cfg.InputSocketPath != "" {
+		var autoBridge *WineInputBridge
+		if len(s.Registry.ListInputSinks()) == 0 {
+			logicalW := cfg.Width
+			logicalH := cfg.Height
+			if logicalW <= 0 {
+				logicalW = 1280
+			}
+			if logicalH <= 0 {
+				logicalH = 720
+			}
+			bridgeWriter := s.InputBridgeWriter
+			if bridgeWriter == nil {
+				bridgeWriter = io.Discard
+			}
+			bridge, bridgeErr := NewWineInputBridge("wine-input-"+cfg.SessionID, logicalW, logicalH, bridgeWriter)
+			if bridgeErr != nil {
+				return nil, fmt.Errorf("init wine input bridge: %w", bridgeErr)
+			}
+			if regErr := s.Registry.RegisterInputSink(bridge); regErr != nil {
+				return nil, fmt.Errorf("register wine input bridge: %w", regErr)
+			}
+			autoBridge = bridge
+			defer s.Registry.UnregisterInputSink(autoBridge.ID())
+		}
 		inputServer, err = StartDACInputServer(ipcCtx, cfg.InputSocketPath, s.Registry, func(e error) {
 			s.logf("[DAC_INPUT][WARN] %v", e)
 		})
