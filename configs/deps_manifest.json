@@ -180,28 +180,39 @@
     {
       "id": "bionic_wine",
       "name": "AICP Bionic ARM64 Wine + FEX + DAC Runtime Bundle (via build-wine-bionic-arm64.yml)",
-      "version": "pending",
+      "version": "proton-11.0-3-20261201",
       "kind": "runtime_bundle",
       "required": false,
       "tolerant": true,
       "targetDir": "deps/bionic_wine",
-      "archiveName": "aicp-wine-bionic-arm64.tar.gz",
+      "archiveName": "wine-bionic-arm64.tar.gz",
       "url": "",
       "mirrors": [],
-      "sha256": "",
-      "expectedSha256Status": "pending_manual_workflow_build",
+      "sha256": "db9d130823ef90a9764d8feac7916ad5f12a496839dc637ff463e274f5868f2a",
+      "sizeBytes": 158349057,
+      "expectedSha256Status": "verified_ci_artifact",
       "expectedOutputs": [
         "bin/wine",
         "bin/wineserver",
         "lib/wine/aarch64-windows",
         "BUILD_METADATA.json"
       ],
-      "notes": "Reserved slot for pure Bionic ARM64 Wine + FEX + Native DAC runtime bundle built manually via .github/workflows/build-wine-bionic-arm64.yml."
+      "metadataOnly": {
+        "ciWorkflow": ".github/workflows/build-wine-bionic-arm64.yml",
+        "ciRunUrl": "https://github.com/hazure/AICP/actions/runs/46928242421",
+        "ciArtifactName": "aicp-bionic-arm64-bundle",
+        "upstreamUrl": "https://github.com/GameNative/proton-wine/releases/download/proton-11.0-3-20261201/proton-wine-11.0-3-arm64ec.wcp.xz",
+        "upstreamSha256": "8d7eb158257208c8d43eca999581916f472ce5117299958bc1dbfb6ea17806aa",
+        "upstreamSizeBytes": 89032580,
+        "elfInterpreterVerified": "/system/bin/linker64",
+        "ndkVersion": "r27c"
+      },
+      "notes": "Verified pure Android Bionic ARM64EC Wine runtime repacked to root layout from GameNative/proton-wine (proton-11.0-3-20261201) via CI run 46928242421; url remains empty until published to a GitHub Release."
     },
     {
       "id": "dac_layer",
-      "name": "AICL Bionic Native DAC Vulkan Implicit Layer (libaicl_dac.so + VkLayer_aicl_dac.json)",
-      "version": "pending",
+      "name": "AICL Bionic Native DAC Vulkan Implicit Layer (libaicl_dac.so + libVkLayer_aicl_dac.so + VkLayer_aicl_dac.json)",
+      "version": "r14-b4-ndk-r27c-api28",
       "kind": "archive_extract",
       "required": false,
       "tolerant": true,
@@ -209,13 +220,22 @@
       "archiveName": "aicl-dac-arm64.tar.gz",
       "url": "",
       "mirrors": [],
-      "sha256": "",
-      "expectedSha256Status": "pending_manual_workflow_build",
+      "sha256": "b3b7e3483fbbc29849bf7182d314fb2da1c1bbc50f5fda15ef7c9405b056ee46",
+      "sizeBytes": 9775,
+      "expectedSha256Status": "verified_ci_artifact",
       "expectedOutputs": [
         "libaicl_dac.so",
+        "libVkLayer_aicl_dac.so",
         "VkLayer_aicl_dac.json"
       ],
-      "notes": "Reserved slot for Android NDK API 28 Vulkan Implicit Layer built manually via .github/workflows/build-wine-bionic-arm64.yml."
+      "metadataOnly": {
+        "ciWorkflow": ".github/workflows/build-wine-bionic-arm64.yml",
+        "ciRunUrl": "https://github.com/hazure/AICP/actions/runs/46928242421",
+        "ciArtifactName": "aicp-bionic-arm64-bundle",
+        "ndkVersion": "r27c",
+        "apiLevel": 28
+      },
+      "notes": "Verified Android NDK r27c API 28 Vulkan Implicit Layer archive built via CI run 46928242421; url remains empty until published to a GitHub Release."
     }
   ]
 }
