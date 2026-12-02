@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -116,6 +117,19 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 		env[EnvDACFullscreen] = "1"
 	} else {
 		env[EnvDACFullscreen] = "0"
+	}
+	if opts.Session.Width > 0 {
+		env[EnvDACWidth] = strconv.Itoa(opts.Session.Width)
+	}
+	if opts.Session.Height > 0 {
+		env[EnvDACHeight] = strconv.Itoa(opts.Session.Height)
+	}
+	if strings.EqualFold(strings.TrimSpace(opts.Session.DisplayBackend), DisplayBackendAHBDAC) &&
+		strings.TrimSpace(opts.Session.DACLayerDir) != "" {
+		layerDir := filepath.Clean(opts.Session.DACLayerDir)
+		env[EnvDACEnable] = "1"
+		env[EnvVKInstanceLayers] = prependUniquePaths([]string{DefaultDACLayerName}, env[EnvVKInstanceLayers])
+		env[EnvVKLayerPath] = prependUniquePaths([]string{layerDir}, env[EnvVKLayerPath])
 	}
 
 	for k, v := range opts.Session.ExtraEnv {

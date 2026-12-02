@@ -18,7 +18,8 @@ import (
 // FDMessageHandler processes a display control message along with any received SCM_RIGHTS FDs.
 type FDMessageHandler func(ctx context.Context, msg DisplayControlMessage, fds []int) (*DisplayControlMessage, error)
 
-// DACDisplayServer implements DisplayBridge over a Unix Domain Socket supporting SCM_RIGHTS FD passing.
+// DACDisplayServer implements DisplayBridge over a Unix Domain Socket supporting SCM_RIGHTS FD passing
+// and zero-copy Producer -> Consumer FD relay.
 type DACDisplayServer struct {
 	id         string
 	socketPath string
@@ -26,9 +27,10 @@ type DACDisplayServer struct {
 	handler    FDMessageHandler
 	onError    func(error)
 
-	mu     sync.Mutex
-	closed bool
-	wg     sync.WaitGroup
+	mu        sync.Mutex
+	closed    bool
+	consumers map[*net.UnixConn]struct{}
+	wg        sync.WaitGroup
 }
 
 // StartDACDisplayServer binds a Unix Domain Socket at socketPath and serves display control messages.
@@ -62,6 +64,7 @@ func StartDACDisplayServer(
 		listener:   ln,
 		handler:    handler,
 		onError:    onError,
+		consumers:  make(map[*net.UnixConn]struct{}),
 	}
 
 	srv.wg.Add(1)
@@ -92,9 +95,19 @@ func (s *DACDisplayServer) Close() error {
 	}
 	s.closed = true
 	ln := s.listener
+	consumers := make([]*net.UnixConn, 0, len(s.consumers))
+	for c := range s.consumers {
+		consumers = append(consumers, c)
+		delete(s.consumers, c)
+	}
 	s.mu.Unlock()
 
 	var errs []error
+	for _, c := range consumers {
+		if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
+	}
 	if ln != nil {
 		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 			errs = append(errs, err)
@@ -130,6 +143,7 @@ func (s *DACDisplayServer) acceptLoop(ctx context.Context) {
 
 func (s *DACDisplayServer) serveConn(ctx context.Context, conn *net.UnixConn) {
 	defer func() {
+		s.unregisterConsumer(conn)
 		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) && s.onError != nil {
 			s.onError(err)
 		}
@@ -183,6 +197,17 @@ func (s *DACDisplayServer) serveConn(ctx context.Context, conn *net.UnixConn) {
 			ctrlMsg.HasFD = true
 		}
 
+		if ctrlMsg.Type == DisplayMsgConsumerSubscribe {
+			closeReceivedFDs(fds)
+			s.registerConsumer(conn)
+			s.writeControlResponse(conn, DisplayControlMessage{
+				Type:      DisplayMsgAck,
+				SessionID: ctrlMsg.SessionID,
+				Message:   "consumer subscribed",
+			})
+			continue
+		}
+
 		var resp *DisplayControlMessage
 		if s.handler != nil {
 			var handleErr error
@@ -197,10 +222,17 @@ func (s *DACDisplayServer) serveConn(ctx context.Context, conn *net.UnixConn) {
 				continue
 			}
 		} else {
+			relayed := s.relayToConsumers(ctrlMsg, fds)
 			closeReceivedFDs(fds)
+			msgText := "relayed"
+			if relayed == 0 && len(fds) > 0 {
+				msgText = "no consumer connected; unclaimed FDs closed"
+			}
 			resp = &DisplayControlMessage{
 				Type:      DisplayMsgAck,
 				SessionID: ctrlMsg.SessionID,
+				HasFD:     len(fds) > 0,
+				Message:   msgText,
 			}
 		}
 
@@ -208,6 +240,65 @@ func (s *DACDisplayServer) serveConn(ctx context.Context, conn *net.UnixConn) {
 			s.writeControlResponse(conn, *resp)
 		}
 	}
+}
+
+func (s *DACDisplayServer) registerConsumer(conn *net.UnixConn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.consumers[conn] = struct{}{}
+	}
+}
+
+func (s *DACDisplayServer) unregisterConsumer(conn *net.UnixConn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.consumers, conn)
+}
+
+func (s *DACDisplayServer) relayToConsumers(msg DisplayControlMessage, fds []int) int {
+	s.mu.Lock()
+	targets := make([]*net.UnixConn, 0, len(s.consumers))
+	for c := range s.consumers {
+		targets = append(targets, c)
+	}
+	s.mu.Unlock()
+
+	if len(targets) == 0 {
+		if len(fds) > 0 && s.onError != nil {
+			s.onError(fmt.Errorf("no DAC display consumer connected; closing %d unclaimed FD(s)", len(fds)))
+		}
+		return 0
+	}
+
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		if s.onError != nil {
+			s.onError(fmt.Errorf("marshal relay display msg: %w", err))
+		}
+		return 0
+	}
+	raw = append(raw, '\n')
+	var oob []byte
+	if len(fds) > 0 {
+		oob = syscall.UnixRights(fds...)
+	}
+
+	relayed := 0
+	for _, c := range targets {
+		if _, _, writeErr := c.WriteMsgUnix(raw, oob, nil); writeErr != nil {
+			if s.onError != nil {
+				s.onError(fmt.Errorf("relay to consumer failed: %w", writeErr))
+			}
+			s.mu.Lock()
+			delete(s.consumers, c)
+			s.mu.Unlock()
+			_ = c.Close()
+			continue
+		}
+		relayed++
+	}
+	return relayed
 }
 
 func (s *DACDisplayServer) writeControlResponse(conn *net.UnixConn, msg DisplayControlMessage) {
@@ -265,6 +356,92 @@ func SendDisplayMessageWithFDs(socketPath string, msg DisplayControlMessage, fds
 		return nil, fmt.Errorf("decode display ack: %w", err)
 	}
 	return &resp, nil
+}
+
+// DACDisplayConsumer connects to DACDisplayServer as a zero-copy SCM_RIGHTS frame consumer.
+type DACDisplayConsumer struct {
+	conn *net.UnixConn
+}
+
+// ConnectDACDisplayConsumer dials socketPath and subscribes to relayed display messages + FDs.
+func ConnectDACDisplayConsumer(socketPath, sessionID string) (*DACDisplayConsumer, error) {
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: socketPath, Net: "unix"})
+	if err != nil {
+		return nil, fmt.Errorf("dial display consumer socket: %w", err)
+	}
+	sub := DisplayControlMessage{
+		Type:      DisplayMsgConsumerSubscribe,
+		SessionID: sessionID,
+	}
+	payload, err := json.Marshal(sub)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if _, _, err := conn.WriteMsgUnix(payload, nil, nil); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("send consumer subscribe: %w", err)
+	}
+	ackBuf := make([]byte, 4096)
+	n, _, _, _, err := conn.ReadMsgUnix(ackBuf, nil)
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("read consumer subscribe ack: %w", err)
+	}
+	var ack DisplayControlMessage
+	if err := json.Unmarshal(ackBuf[:n], &ack); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("decode consumer subscribe ack: %w", err)
+	}
+	if ack.Type != DisplayMsgAck {
+		_ = conn.Close()
+		return nil, fmt.Errorf("unexpected consumer subscribe response: %+v", ack)
+	}
+	return &DACDisplayConsumer{conn: conn}, nil
+}
+
+// ReceiveMessageWithFDs blocks until a relayed DisplayControlMessage (+ optional SCM_RIGHTS FDs) arrives.
+func (c *DACDisplayConsumer) ReceiveMessageWithFDs() (DisplayControlMessage, []int, error) {
+	buf := make([]byte, 16*1024)
+	oob := make([]byte, syscall.CmsgSpace(8*4))
+	n, oobn, _, _, err := c.conn.ReadMsgUnix(buf, oob)
+	if err != nil {
+		return DisplayControlMessage{}, nil, err
+	}
+	var fds []int
+	if oobn > 0 {
+		msgs, parseErr := syscall.ParseSocketControlMessage(oob[:oobn])
+		if parseErr != nil {
+			return DisplayControlMessage{}, nil, parseErr
+		}
+		for _, m := range msgs {
+			parsedFDs, fdErr := syscall.ParseUnixRights(&m)
+			if fdErr == nil && len(parsedFDs) > 0 {
+				fds = append(fds, parsedFDs...)
+			}
+		}
+	}
+	var msg DisplayControlMessage
+	if err := json.Unmarshal(bytesTrimSpace(buf[:n]), &msg); err != nil {
+		closeReceivedFDs(fds)
+		return DisplayControlMessage{}, nil, err
+	}
+	if len(fds) > 0 {
+		msg.HasFD = true
+	}
+	return msg, fds, nil
+}
+
+// Close closes the consumer Unix socket connection.
+func (c *DACDisplayConsumer) Close() error {
+	if c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
 }
 
 // DACInputServer receives NDJSON InputEvent messages over a Unix Domain Socket and forwards
