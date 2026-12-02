@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -119,6 +120,7 @@ func runInit(
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(emitter.Stderr)
 	jsonFlag := fs.Bool("json", false, "output NDJSON to stdout")
+	configPath := fs.String("config", "", "path to SessionConfig JSON file")
 	runtimeDir := fs.String("runtime-dir", envOrDefault(lookupEnv, "AICR_WINE_RUNTIME_DIR", ""), "Bionic Wine runtime directory")
 	prefixDir := fs.String("prefix", envOrDefault(lookupEnv, "AICR_WINE_PREFIX_DIR", ""), "Writable Wine prefix directory")
 	dxvkDir := fs.String("dxvk-dir", envOrDefault(lookupEnv, "AICR_DXVK_DIR", ""), "Optional DXVK DLL directory")
@@ -129,18 +131,37 @@ func runInit(
 	}
 	emitter.JSONMode = emitter.JSONMode || *jsonFlag
 
-	cfg := runtime.SessionConfig{
-		SessionID:      "init",
-		WineRuntimeDir: *runtimeDir,
-		WinePrefixDir:  *prefixDir,
-		DXVKDir:        *dxvkDir,
-		FEXRootFS:      *fexRootFS,
+	var cfg runtime.SessionConfig
+	if strings.TrimSpace(*configPath) != "" {
+		loaded, err := loadSessionConfigFile(*configPath)
+		if err != nil {
+			_ = emitter.EmitError("init", "CONFIG_LOAD_FAILED", err.Error(), "", nil)
+			return 1
+		}
+		cfg = loaded
 	}
+	visited := visitedFlags(fs)
+	if cfg.SessionID == "" {
+		cfg.SessionID = "init"
+	}
+	if visited["runtime-dir"] || cfg.WineRuntimeDir == "" {
+		cfg.WineRuntimeDir = *runtimeDir
+	}
+	if visited["prefix"] || cfg.WinePrefixDir == "" {
+		cfg.WinePrefixDir = *prefixDir
+	}
+	if visited["dxvk-dir"] || cfg.DXVKDir == "" {
+		cfg.DXVKDir = *dxvkDir
+	}
+	if visited["fex-rootfs"] || cfg.FEXRootFS == "" {
+		cfg.FEXRootFS = *fexRootFS
+	}
+
 	probe := deps.Probe
 	if probe == nil {
 		probe = runtime.OSProbe{LookupEnv: lookupEnv}
 	}
-	gpu := runtime.ProbeGPU(probe, runtime.DefaultGpuProbeOptions(*runtimeDir))
+	gpu := runtime.ProbeGPU(probe, runtime.DefaultGpuProbeOptions(cfg.WineRuntimeDir))
 	builtEnv, err := runtime.BuildBionicEnv(runtime.BionicEnvOptions{
 		Session: cfg,
 		GPU:     gpu,
@@ -185,6 +206,7 @@ func runLaunch(
 	fs := flag.NewFlagSet("launch", flag.ContinueOnError)
 	fs.SetOutput(emitter.Stderr)
 	jsonFlag := fs.Bool("json", false, "output NDJSON to stdout")
+	configPath := fs.String("config", "", "path to SessionConfig JSON file")
 	sessionID := fs.String("session-id", envOrDefault(lookupEnv, runtime.EnvDACSessionID, "default-session"), "DAC session ID")
 	displaySocket := fs.String("display-socket", envOrDefault(lookupEnv, runtime.EnvDACSocket, ""), "DAC display Unix socket path")
 	inputSocket := fs.String("input-socket", envOrDefault(lookupEnv, runtime.EnvDACInputSocket, ""), "DAC input Unix socket path")
@@ -202,18 +224,49 @@ func runLaunch(
 	}
 	emitter.JSONMode = emitter.JSONMode || *jsonFlag
 
-	cfg := runtime.SessionConfig{
-		SessionID:         *sessionID,
-		DisplaySocketPath: *displaySocket,
-		InputSocketPath:   *inputSocket,
-		Fullscreen:        *fullscreen,
-		WineRuntimeDir:    *runtimeDir,
-		WinePrefixDir:     *prefixDir,
-		GameRootDir:       *gameDir,
-		ExecutablePath:    *exePath,
-		DXVKDir:           *dxvkDir,
-		FEXRootFS:         *fexRootFS,
-		PIDFilePath:       *pidFile,
+	var cfg runtime.SessionConfig
+	hasConfig := strings.TrimSpace(*configPath) != ""
+	if hasConfig {
+		loaded, err := loadSessionConfigFile(*configPath)
+		if err != nil {
+			_ = emitter.EmitError("launch", "CONFIG_LOAD_FAILED", err.Error(), "", nil)
+			return 1
+		}
+		cfg = loaded
+	}
+	visited := visitedFlags(fs)
+	if visited["session-id"] || cfg.SessionID == "" {
+		cfg.SessionID = *sessionID
+	}
+	if visited["display-socket"] || cfg.DisplaySocketPath == "" {
+		cfg.DisplaySocketPath = *displaySocket
+	}
+	if visited["input-socket"] || cfg.InputSocketPath == "" {
+		cfg.InputSocketPath = *inputSocket
+	}
+	if visited["fullscreen"] || !hasConfig {
+		cfg.Fullscreen = *fullscreen
+	}
+	if visited["runtime-dir"] || cfg.WineRuntimeDir == "" {
+		cfg.WineRuntimeDir = *runtimeDir
+	}
+	if visited["prefix"] || cfg.WinePrefixDir == "" {
+		cfg.WinePrefixDir = *prefixDir
+	}
+	if visited["game-dir"] || cfg.GameRootDir == "" {
+		cfg.GameRootDir = *gameDir
+	}
+	if visited["exe"] || cfg.ExecutablePath == "" {
+		cfg.ExecutablePath = *exePath
+	}
+	if visited["dxvk-dir"] || cfg.DXVKDir == "" {
+		cfg.DXVKDir = *dxvkDir
+	}
+	if visited["fex-rootfs"] || cfg.FEXRootFS == "" {
+		cfg.FEXRootFS = *fexRootFS
+	}
+	if visited["pid-file"] || cfg.PIDFilePath == "" {
+		cfg.PIDFilePath = *pidFile
 	}
 
 	probe := deps.Probe
@@ -247,6 +300,7 @@ func runStop(
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
 	fs.SetOutput(emitter.Stderr)
 	jsonFlag := fs.Bool("json", false, "output NDJSON to stdout")
+	configPath := fs.String("config", "", "path to SessionConfig JSON file")
 	pidFile := fs.String("pid-file", envOrDefault(lookupEnv, "AICR_PID_FILE", ""), "PID file path to terminate")
 	if err := fs.Parse(args); err != nil {
 		_ = emitter.EmitError("stop", "INVALID_ARGS", "failed parsing stop flags", err.Error(), nil)
@@ -254,7 +308,22 @@ func runStop(
 	}
 	emitter.JSONMode = emitter.JSONMode || *jsonFlag
 
-	if strings.TrimSpace(*pidFile) == "" {
+	var cfg runtime.SessionConfig
+	if strings.TrimSpace(*configPath) != "" {
+		loaded, err := loadSessionConfigFile(*configPath)
+		if err != nil {
+			_ = emitter.EmitError("stop", "CONFIG_LOAD_FAILED", err.Error(), "", nil)
+			return 1
+		}
+		cfg = loaded
+	}
+	visited := visitedFlags(fs)
+	resolvedPIDFile := cfg.PIDFilePath
+	if visited["pid-file"] || resolvedPIDFile == "" {
+		resolvedPIDFile = *pidFile
+	}
+
+	if strings.TrimSpace(resolvedPIDFile) == "" {
 		_ = emitter.EmitError("stop", "PID_FILE_REQUIRED", "--pid-file is required", "", nil)
 		return 1
 	}
@@ -263,15 +332,35 @@ func runStop(
 	if stopFn == nil {
 		stopFn = runtime.StopSessionByPIDFile
 	}
-	pid, err := stopFn(*pidFile)
+	pid, err := stopFn(resolvedPIDFile)
 	if err != nil {
-		_ = emitter.EmitError("stop", "STOP_FAILED", err.Error(), "", map[string]any{"pid": pid, "pidFile": *pidFile})
+		_ = emitter.EmitError("stop", "STOP_FAILED", err.Error(), "", map[string]any{"pid": pid, "pidFile": resolvedPIDFile})
 		return 2
 	}
-	if err := emitter.EmitResult("stop", map[string]any{"stopped": true, "pid": pid, "pidFile": *pidFile}, fmt.Sprintf("stopped pid=%d", pid)); err != nil {
+	if err := emitter.EmitResult("stop", map[string]any{"stopped": true, "pid": pid, "pidFile": resolvedPIDFile}, fmt.Sprintf("stopped pid=%d", pid)); err != nil {
 		return 2
 	}
 	return 0
+}
+
+func loadSessionConfigFile(path string) (runtime.SessionConfig, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return runtime.SessionConfig{}, fmt.Errorf("read session config %s: %w", path, err)
+	}
+	var cfg runtime.SessionConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return runtime.SessionConfig{}, fmt.Errorf("parse session config %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+func visitedFlags(fs *flag.FlagSet) map[string]bool {
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+	return visited
 }
 
 func hasFlag(args []string, target string) bool {
