@@ -1,0 +1,60 @@
+name: Build Bionic Wine + FEX + DAC Bundle (ARM64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      wine_version:
+        description: "Wine / Hangover upstream tag or commit for Bionic ARM64 build"
+        required: false
+        default: "wine-11.16"
+      ndk_version:
+        description: "Android NDK version for Bionic cross-compilation"
+        required: false
+        default: "r27c"
+      fex_version:
+        description: "FEX-Emu ARM64EC / WoW64 module tag"
+        required: false
+        default: "FEX-2611.1"
+      release_tag:
+        description: "Optional GitHub Release tag for artifact upload"
+        required: false
+        default: "wine-bionic-arm64-draft"
+
+permissions:
+  contents: write
+
+jobs:
+  build-wine-bionic-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print Bionic build configuration skeleton
+        run: |
+          echo "Wine Version: ${{ inputs.wine_version }}"
+          echo "Android NDK:  ${{ inputs.ndk_version }}"
+          echo "FEX Version:  ${{ inputs.fex_version }}"
+          echo "Release Tag:  ${{ inputs.release_tag }}"
+          echo "Target:       aarch64-linux-android28 (Bionic, no proot/glibc)"
+
+      - name: Prepare Bionic bundle layout skeleton
+        run: |
+          mkdir -p dist/bionic_wine/bin dist/bionic_wine/lib/wine/aarch64-windows dist/bionic_wine/share/wine dist/bionic_wine/vulkan/icd.d
+          cat > dist/bionic_wine/BUILD_METADATA.json <<EOF
+          {
+            "kind": "bionic_wine",
+            "wineVersion": "${{ inputs.wine_version }}",
+            "ndkVersion": "${{ inputs.ndk_version }}",
+            "fexVersion": "${{ inputs.fex_version }}",
+            "status": "skeleton_placeholder"
+          }
+          EOF
+          tar -czf aicp-wine-bionic-arm64.tar.gz -C dist bionic_wine
+          sha256sum aicp-wine-bionic-arm64.tar.gz
+
+      - name: Upload Bionic Wine skeleton artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aicp-wine-bionic-arm64
+          path: aicp-wine-bionic-arm64.tar.gz

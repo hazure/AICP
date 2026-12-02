@@ -1,0 +1,226 @@
+package runtime
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// BionicEnvOptions configures environment construction for Bionic Wine + FEX + DAC.
+type BionicEnvOptions struct {
+	Session   SessionConfig
+	GPU       GpuProbeResult
+	BaseEnv   map[string]string
+	WineDebug string
+	DXVKHUD   string
+}
+
+// BuiltBionicEnv holds the sanitized, proot-free environment map and slice for exec.
+type BuiltBionicEnv struct {
+	EnvMap   map[string]string `json:"envMap"`
+	EnvSlice []string          `json:"-"`
+	Warnings []string          `json:"warnings,omitempty"`
+}
+
+// BuildBionicEnv builds a pure Bionic Wine + FEX + DAC environment, completely stripping
+// any legacy proot, mini-libs, or glibc variables/path segments.
+func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
+	if strings.TrimSpace(opts.Session.WineRuntimeDir) == "" {
+		return nil, errors.New("wineRuntimeDir is required")
+	}
+	if strings.TrimSpace(opts.Session.WinePrefixDir) == "" {
+		return nil, errors.New("winePrefixDir is required")
+	}
+
+	wineRoot := filepath.Clean(opts.Session.WineRuntimeDir)
+	prefixDir := filepath.Clean(opts.Session.WinePrefixDir)
+	if opts.Session.GameRootDir != "" {
+		if err := ensurePrefixIsolatedFromGame(prefixDir, filepath.Clean(opts.Session.GameRootDir)); err != nil {
+			return nil, err
+		}
+	}
+
+	env := make(map[string]string)
+	var warnings []string
+
+	for k, v := range opts.BaseEnv {
+		if isStrippedLegacyEnvKey(k) {
+			continue
+		}
+		if k == "PATH" || k == "LD_LIBRARY_PATH" {
+			cleaned := filterLegacyPathSegments(v)
+			if cleaned != "" {
+				env[k] = cleaned
+			}
+			continue
+		}
+		env[k] = v
+	}
+
+	wineBinDir := filepath.Join(wineRoot, "bin")
+	wineLibDir := filepath.Join(wineRoot, "lib")
+	wineShareDir := filepath.Join(wineRoot, "share", "wine")
+	wineDllAarch64 := filepath.Join(wineLibDir, "wine", "aarch64-windows")
+	wineDllBase := filepath.Join(wineLibDir, "wine")
+
+	env["WINEPREFIX"] = prefixDir
+	env["WINELOADER"] = filepath.Join(wineBinDir, "wine")
+	env["WINESERVER"] = filepath.Join(wineBinDir, "wineserver")
+	env["WINEDLLPATH"] = strings.Join([]string{wineDllAarch64, wineDllBase}, string(os.PathListSeparator))
+	env["WINEDATADIR"] = wineShareDir
+	env["WINEDLLOVERRIDES"] = "d3d11,dxgi=n,b;winepulse.drv,winealsa.drv=b"
+
+	wineDebug := strings.TrimSpace(opts.WineDebug)
+	if wineDebug == "" {
+		wineDebug = "err+all,fixme-all"
+	}
+	env["WINEDEBUG"] = wineDebug
+
+	env["PATH"] = prependUniquePaths([]string{wineBinDir}, env["PATH"])
+	env["LD_LIBRARY_PATH"] = prependUniquePaths([]string{wineLibDir}, env["LD_LIBRARY_PATH"])
+
+	env["FEX_TSOENABLED"] = "1"
+	env["FEX_X87REDUCEDPRECISION"] = "1"
+	if strings.TrimSpace(opts.Session.FEXRootFS) != "" {
+		env["FEX_ROOTFS"] = filepath.Clean(opts.Session.FEXRootFS)
+	}
+
+	switch opts.GPU.DriverKind {
+	case GpuDriverBionicTurnip, GpuDriverLavapipe:
+		if opts.GPU.ICDPath != "" {
+			env["VK_ICD_FILENAMES"] = opts.GPU.ICDPath
+		} else {
+			warnings = append(warnings, fmt.Sprintf("gpu driver %s selected without explicit ICD path", opts.GPU.DriverKind))
+		}
+	case GpuDriverAndroidSystemVulkan:
+		delete(env, "VK_ICD_FILENAMES")
+	}
+
+	if dxvkHUD := strings.TrimSpace(opts.DXVKHUD); dxvkHUD != "" {
+		env["DXVK_HUD"] = dxvkHUD
+	}
+
+	// Inject DAC IPC & fullscreen contract variables for Android :game isolation.
+	if opts.Session.SessionID != "" {
+		env[EnvDACSessionID] = opts.Session.SessionID
+	}
+	if opts.Session.DisplaySocketPath != "" {
+		env[EnvDACSocket] = opts.Session.DisplaySocketPath
+	}
+	if opts.Session.InputSocketPath != "" {
+		env[EnvDACInputSocket] = opts.Session.InputSocketPath
+	}
+	if opts.Session.Fullscreen {
+		env[EnvDACFullscreen] = "1"
+	} else {
+		env[EnvDACFullscreen] = "0"
+	}
+
+	for k, v := range opts.Session.ExtraEnv {
+		trimmedKey := strings.TrimSpace(k)
+		if trimmedKey == "" || isStrippedLegacyEnvKey(trimmedKey) {
+			continue
+		}
+		if trimmedKey == "PATH" || trimmedKey == "LD_LIBRARY_PATH" {
+			cleaned := filterLegacyPathSegments(v)
+			if cleaned != "" {
+				env[trimmedKey] = cleaned
+			}
+			continue
+		}
+		env[trimmedKey] = v
+	}
+
+	slice := make([]string, 0, len(env))
+	for k, v := range env {
+		slice = append(slice, k+"="+v)
+	}
+
+	return &BuiltBionicEnv{
+		EnvMap:   env,
+		EnvSlice: slice,
+		Warnings: warnings,
+	}, nil
+}
+
+func isStrippedLegacyEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if strings.HasPrefix(upper, "PROOT_") {
+		return true
+	}
+	switch upper {
+	case "LD_PRELOAD", "GLIBC_TUNABLES", "GCONV_PATH", "FEX_ROOTFS":
+		return true
+	default:
+		return false
+	}
+}
+
+func filterLegacyPathSegments(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	sep := string(os.PathListSeparator)
+	parts := strings.Split(raw, sep)
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.Contains(lower, "proot") ||
+			strings.Contains(lower, "mini-libs") ||
+			strings.Contains(lower, "glibc") {
+			continue
+		}
+		kept = append(kept, trimmed)
+	}
+	return strings.Join(kept, sep)
+}
+
+func prependUniquePaths(prefixes []string, existing string) string {
+	sep := string(os.PathListSeparator)
+	seen := make(map[string]struct{})
+	out := make([]string, 0, len(prefixes)+4)
+	for _, p := range prefixes {
+		cleaned := strings.TrimSpace(p)
+		if cleaned == "" {
+			continue
+		}
+		if _, ok := seen[cleaned]; !ok {
+			seen[cleaned] = struct{}{}
+			out = append(out, cleaned)
+		}
+	}
+	if existing != "" {
+		for _, p := range strings.Split(existing, sep) {
+			cleaned := strings.TrimSpace(p)
+			if cleaned == "" {
+				continue
+			}
+			if _, ok := seen[cleaned]; !ok {
+				seen[cleaned] = struct{}{}
+				out = append(out, cleaned)
+			}
+		}
+	}
+	return strings.Join(out, sep)
+}
+
+func ensurePrefixIsolatedFromGame(prefixDir, gameDir string) error {
+	if prefixDir == gameDir {
+		return fmt.Errorf("winePrefixDir (%s) must not equal gameRootDir (%s)", prefixDir, gameDir)
+	}
+	rel1, err1 := filepath.Rel(gameDir, prefixDir)
+	if err1 == nil && rel1 != ".." && !strings.HasPrefix(rel1, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("winePrefixDir (%s) must not reside inside gameRootDir (%s)", prefixDir, gameDir)
+	}
+	rel2, err2 := filepath.Rel(prefixDir, gameDir)
+	if err2 == nil && rel2 != ".." && !strings.HasPrefix(rel2, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("gameRootDir (%s) must not reside inside winePrefixDir (%s)", gameDir, prefixDir)
+	}
+	return nil
+}
