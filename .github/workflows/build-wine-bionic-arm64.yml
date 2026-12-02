@@ -1,0 +1,105 @@
+name: Build Bionic Wine + DAC Layer + aicr (ARM64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ndk_version:
+        description: "Android NDK version for Bionic cross-compilation"
+        required: false
+        default: "r27c"
+      bionic_wine_url:
+        description: "Optional prebuilt Bionic Wine tar.gz URL for fast packaging"
+        required: false
+        default: ""
+      wine_source_ref:
+        description: "Wine / Hangover upstream tag or commit when building from source"
+        required: false
+        default: "wine-11.16"
+      enable_arm64ec:
+        description: "Enable ARM64EC / WoW64 FEX module support"
+        required: false
+        default: "true"
+
+permissions:
+  contents: write
+
+jobs:
+  build-bionic-bundle:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Install build dependencies and Android NDK
+        env:
+          NDK_VERSION: ${{ inputs.ndk_version || 'r27c' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl unzip tar gzip coreutils
+          NDK_DIR="${RUNNER_TEMP}/android-ndk-${NDK_VERSION}"
+          if [ ! -d "${NDK_DIR}" ]; then
+            curl -fsSL -o "${RUNNER_TEMP}/ndk.zip" "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+            unzip -q "${RUNNER_TEMP}/ndk.zip" -d "${RUNNER_TEMP}"
+            rm -f "${RUNNER_TEMP}/ndk.zip"
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "${GITHUB_ENV}"
+
+      - name: Build libaicr.so (CGO_ENABLED=0 arm64)
+        run: |
+          mkdir -p dist/artifacts
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/artifacts/libaicr.so ./cmd/aicr
+          file dist/artifacts/libaicr.so
+
+      - name: Build libaicl_dac.so and package aicl-dac-arm64.tar.gz
+        run: |
+          export ANDROID_API_LEVEL=28
+          export OUT_DIR="${PWD}/dist/dac_layer"
+          bash native/dac/build_dac_android.sh
+          tar -czf dist/artifacts/aicl-dac-arm64.tar.gz -C dist/dac_layer libaicl_dac.so VkLayer_aicl_dac.json
+
+      - name: Prepare wine-bionic-arm64.tar.gz
+        env:
+          BIONIC_WINE_URL: ${{ inputs.bionic_wine_url }}
+          WINE_SOURCE_REF: ${{ inputs.wine_source_ref || 'wine-11.16' }}
+          ENABLE_ARM64EC: ${{ inputs.enable_arm64ec || 'true' }}
+        run: |
+          mkdir -p dist/bionic_wine/bin dist/bionic_wine/lib/wine/aarch64-windows dist/bionic_wine/share/wine dist/bionic_wine/vulkan/icd.d
+          if [ -n "${BIONIC_WINE_URL}" ]; then
+            echo "Fetching prebuilt Bionic Wine bundle from ${BIONIC_WINE_URL}"
+            curl -fsSL -o dist/artifacts/wine-bionic-arm64.tar.gz "${BIONIC_WINE_URL}"
+          else
+            cat > dist/bionic_wine/BUILD_METADATA.json <<EOF
+          {
+            "kind": "bionic_wine",
+            "wineSourceRef": "${WINE_SOURCE_REF}",
+            "enableArm64ec": ${ENABLE_ARM64EC},
+            "ndkVersion": "${{ inputs.ndk_version || 'r27c' }}",
+            "apiLevel": 28,
+            "status": "source_pipeline_placeholder"
+          }
+          EOF
+            tar -czf dist/artifacts/wine-bionic-arm64.tar.gz -C dist bionic_wine
+          fi
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          (
+            cd dist/artifacts
+            sha256sum libaicr.so aicl-dac-arm64.tar.gz wine-bionic-arm64.tar.gz > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload Bionic Wine + DAC + aicr artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aicp-bionic-arm64-bundle
+          path: |
+            dist/artifacts/libaicr.so
+            dist/artifacts/aicl-dac-arm64.tar.gz
+            dist/artifacts/wine-bionic-arm64.tar.gz
+            dist/artifacts/SHA256SUMS.txt

@@ -148,6 +148,76 @@
         "hasOfficialBinaryAssets": false,
         "notes": "FEX-Emu GitHub releases publish source tags only. Ubuntu PPAs (fex-emu-wine) target Linux ARM64; Termux requires PRoot/container or Wine ARM64EC DLLs."
       }
+    },
+    {
+      "id": "mini-libs",
+      "name": "PRoot Mini-Libs Runtime Bundle (Termux Audio & Core Shared Libraries)",
+      "version": "r8h3-hangover-11.16",
+      "kind": "archive_extract",
+      "required": false,
+      "tolerant": true,
+      "targetDir": "deps/mini-libs",
+      "archiveName": "mini-libs.tar.gz",
+      "url": "https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/mini-libs.tar.gz",
+      "mirrors": [
+        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/mini-libs.tar.gz",
+        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/mini-libs.tar.gz"
+      ],
+      "sha256": "23c2cb788d4b0e037c54d2888311876a9cc2fa197e8b46fa1c895d8935e2a449",
+      "sizeBytes": 5111320,
+      "expectedSha256Status": "verified_published_release",
+      "expectedOutputs": [
+        "lib/ld-linux-aarch64.so.1",
+        "lib/libc.so.6",
+        "lib/libm.so.6",
+        "lib/libgcc_s.so.1",
+        "lib/libstdc++.so.6",
+        "lib/libnoexec_hack.so",
+        "lib/libpulse.so.0",
+        "lib/libasound.so.2",
+        "lib/pulseaudio/libpulsecommon-17.0.so"
+      ],
+      "notes": "Contains Termux audio libraries (libpulse.so.0, libasound.so.2) and transitive shared library dependencies mapped into proot guest paths (/usr/lib/mini-libs, /usr/lib/libpulse.so.0, /usr/lib/libasound.so.2, /usr/lib/pulseaudio)."
+    },
+    {
+      "id": "bionic_wine",
+      "name": "AICP Bionic ARM64 Wine + FEX + DAC Runtime Bundle (via build-wine-bionic-arm64.yml)",
+      "version": "pending",
+      "kind": "runtime_bundle",
+      "required": false,
+      "tolerant": true,
+      "targetDir": "deps/bionic_wine",
+      "archiveName": "aicp-wine-bionic-arm64.tar.gz",
+      "url": "",
+      "mirrors": [],
+      "sha256": "",
+      "expectedSha256Status": "pending_manual_workflow_build",
+      "expectedOutputs": [
+        "bin/wine",
+        "bin/wineserver",
+        "lib/wine/aarch64-windows",
+        "BUILD_METADATA.json"
+      ],
+      "notes": "Reserved slot for pure Bionic ARM64 Wine + FEX + Native DAC runtime bundle built manually via .github/workflows/build-wine-bionic-arm64.yml."
+    },
+    {
+      "id": "dac_layer",
+      "name": "AICL Bionic Native DAC Vulkan Implicit Layer (libaicl_dac.so + VkLayer_aicl_dac.json)",
+      "version": "pending",
+      "kind": "archive_extract",
+      "required": false,
+      "tolerant": true,
+      "targetDir": "deps/dac_layer",
+      "archiveName": "aicl-dac-arm64.tar.gz",
+      "url": "",
+      "mirrors": [],
+      "sha256": "",
+      "expectedSha256Status": "pending_manual_workflow_build",
+      "expectedOutputs": [
+        "libaicl_dac.so",
+        "VkLayer_aicl_dac.json"
+      ],
+      "notes": "Reserved slot for Android NDK API 28 Vulkan Implicit Layer built manually via .github/workflows/build-wine-bionic-arm64.yml."
     }
   ]
 }

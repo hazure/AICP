@@ -1,0 +1,611 @@
+package runtime
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// CommandSpec describes a process launch request for CommandRunner.
+type CommandSpec struct {
+	Path   string
+	Args   []string
+	Dir    string
+	Env    []string
+	Stdout io.Writer
+	Stderr io.Writer
+}
+
+// ManagedProcess represents a running OS or mocked child process.
+type ManagedProcess interface {
+	PID() int
+	Wait() error
+	Signal(sig os.Signal) error
+	Kill() error
+}
+
+// CommandRunner abstracts process creation for testability.
+type CommandRunner interface {
+	Start(ctx context.Context, spec CommandSpec) (ManagedProcess, error)
+}
+
+// OSCommandRunner executes processes via os/exec.
+type OSCommandRunner struct{}
+
+// Start spawns the process using exec.CommandContext.
+func (OSCommandRunner) Start(ctx context.Context, spec CommandSpec) (ManagedProcess, error) {
+	cmd := exec.CommandContext(ctx, spec.Path, spec.Args...)
+	if spec.Dir != "" {
+		cmd.Dir = spec.Dir
+	}
+	if spec.Env != nil {
+		cmd.Env = spec.Env
+	}
+	cmd.Stdout = spec.Stdout
+	cmd.Stderr = spec.Stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &osManagedProcess{cmd: cmd}, nil
+}
+
+type osManagedProcess struct {
+	cmd *exec.Cmd
+}
+
+func (p *osManagedProcess) PID() int {
+	if p.cmd.Process == nil {
+		return 0
+	}
+	return p.cmd.Process.Pid
+}
+
+func (p *osManagedProcess) Wait() error { return p.cmd.Wait() }
+
+func (p *osManagedProcess) Signal(sig os.Signal) error {
+	if p.cmd.Process == nil {
+		return nil
+	}
+	return p.cmd.Process.Signal(sig)
+}
+
+func (p *osManagedProcess) Kill() error {
+	if p.cmd.Process == nil {
+		return nil
+	}
+	return p.cmd.Process.Kill()
+}
+
+// DXVKMountReport summarizes idempotent DXVK DLL mounting into system32.
+type DXVKMountReport struct {
+	CopiedCount  int    `json:"copiedCount"`
+	SkippedCount int    `json:"skippedCount"`
+	System32Dir  string `json:"system32Dir"`
+}
+
+// LaunchResult summarizes a completed or stopped Bionic Wine runtime session.
+type LaunchResult struct {
+	SessionID         string          `json:"sessionId"`
+	ExitCode          int             `json:"exitCode"`
+	GPU               GpuProbeResult  `json:"gpu"`
+	PrefixInitialized bool            `json:"prefixInitialized"`
+	DXVK              DXVKMountReport `json:"dxvk"`
+	DisplaySocketPath string          `json:"displaySocketPath,omitempty"`
+	InputSocketPath   string          `json:"inputSocketPath,omitempty"`
+}
+
+// Supervisor orchestrates Bionic Wine, wineserver, wineboot convergence, DXVK mounting,
+// DAC IPC sockets, and dual-stream log capture.
+type Supervisor struct {
+	Runner           CommandRunner
+	Probe            SystemProbe
+	Registry         *Registry
+	Emitter          *NDJSONEmitter
+	DisplayHandler   FDMessageHandler
+	GracePeriod      time.Duration
+	PrefixTimeout    time.Duration
+	PrefixPollPeriod time.Duration
+}
+
+// NewSupervisor creates a Supervisor with sensible defaults.
+func NewSupervisor(runner CommandRunner, probe SystemProbe, registry *Registry, emitter *NDJSONEmitter) *Supervisor {
+	if runner == nil {
+		runner = OSCommandRunner{}
+	}
+	if probe == nil {
+		probe = OSProbe{}
+	}
+	if registry == nil {
+		registry = NewRegistry()
+	}
+	return &Supervisor{
+		Runner:           runner,
+		Probe:            probe,
+		Registry:         registry,
+		Emitter:          emitter,
+		GracePeriod:      2 * time.Second,
+		PrefixTimeout:    25 * time.Second,
+		PrefixPollPeriod: 100 * time.Millisecond,
+	}
+}
+
+// InitPrefix ensures WinePrefixDir is initialized and converges on `.update-timestamp` + `system.reg`.
+func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []string) (bool, error) {
+	if strings.TrimSpace(cfg.WinePrefixDir) == "" {
+		return false, errors.New("winePrefixDir is required")
+	}
+	if err := os.MkdirAll(cfg.WinePrefixDir, 0o755); err != nil {
+		return false, fmt.Errorf("create wineprefix: %w", err)
+	}
+	if HasConvergedPrefix(cfg.WinePrefixDir) {
+		return false, nil
+	}
+
+	wineBin := filepath.Join(cfg.WineRuntimeDir, "bin", "wine")
+	bootEnv := append([]string(nil), env...)
+	bootEnv = append(bootEnv, "WINEDLLOVERRIDES=mscoree,mshtml=d")
+
+	outR, outW := io.Pipe()
+	errR, errW := io.Pipe()
+	var streamWG sync.WaitGroup
+	streamWG.Add(2)
+	go s.streamLines("wineboot:out", outR, &streamWG)
+	go s.streamLines("wineboot:err", errR, &streamWG)
+
+	proc, err := s.Runner.Start(ctx, CommandSpec{
+		Path:   wineBin,
+		Args:   []string{"wineboot", "-u"},
+		Dir:    cfg.WinePrefixDir,
+		Env:    bootEnv,
+		Stdout: outW,
+		Stderr: errW,
+	})
+	if err != nil {
+		_ = outW.Close()
+		_ = errW.Close()
+		streamWG.Wait()
+		return false, fmt.Errorf("start wineboot -u: %w", err)
+	}
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitErr := proc.Wait()
+		_ = outW.Close()
+		_ = errW.Close()
+		waitCh <- waitErr
+	}()
+
+	timeout := s.PrefixTimeout
+	if timeout <= 0 {
+		timeout = 25 * time.Second
+	}
+	poll := s.PrefixPollPeriod
+	if poll <= 0 {
+		poll = 100 * time.Millisecond
+	}
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+
+	var procErr error
+	procExited := false
+
+	for !HasConvergedPrefix(cfg.WinePrefixDir) {
+		select {
+		case <-ctx.Done():
+			s.terminateProcess(proc)
+			streamWG.Wait()
+			return false, ctx.Err()
+		case <-deadline.C:
+			s.terminateProcess(proc)
+			streamWG.Wait()
+			return false, fmt.Errorf("wineboot -u timed out waiting for .update-timestamp and system.reg in %s", cfg.WinePrefixDir)
+		case err := <-waitCh:
+			procExited = true
+			procErr = err
+			if !HasConvergedPrefix(cfg.WinePrefixDir) {
+				streamWG.Wait()
+				if procErr != nil {
+					return false, fmt.Errorf("wineboot -u failed before prefix convergence: %w", procErr)
+				}
+				return false, fmt.Errorf("wineboot -u exited without generating .update-timestamp and system.reg in %s", cfg.WinePrefixDir)
+			}
+		case <-ticker.C:
+		}
+	}
+
+	if !procExited {
+		select {
+		case err := <-waitCh:
+			procErr = err
+		case <-ctx.Done():
+			s.terminateProcess(proc)
+			streamWG.Wait()
+			return false, ctx.Err()
+		}
+	}
+	streamWG.Wait()
+	if procErr != nil {
+		return false, fmt.Errorf("wineboot -u exited with error: %w", procErr)
+	}
+	return true, nil
+}
+
+// HasConvergedPrefix reports whether `.update-timestamp` and `system.reg` exist in prefixDir.
+func HasConvergedPrefix(prefixDir string) bool {
+	ts := filepath.Join(prefixDir, ".update-timestamp")
+	reg := filepath.Join(prefixDir, "system.reg")
+	tsInfo, err1 := os.Stat(ts)
+	regInfo, err2 := os.Stat(reg)
+	return err1 == nil && !tsInfo.IsDir() && err2 == nil && !regInfo.IsDir()
+}
+
+// MountDXVK idempotently copies DXVK DLLs into `<prefix>/drive_c/windows/system32` using
+// streaming SHA-256 comparison and atomic `.tmp` + rename writes.
+func MountDXVK(dxvkDir, winePrefixDir string, dllNames []string) (DXVKMountReport, error) {
+	system32Dir := filepath.Join(winePrefixDir, "drive_c", "windows", "system32")
+	report := DXVKMountReport{System32Dir: system32Dir}
+	if strings.TrimSpace(dxvkDir) == "" {
+		return report, nil
+	}
+	if err := os.MkdirAll(system32Dir, 0o755); err != nil {
+		return report, fmt.Errorf("create system32 dir: %w", err)
+	}
+	if len(dllNames) == 0 {
+		dllNames = []string{"d3d11.dll", "dxgi.dll"}
+	}
+
+	for _, name := range dllNames {
+		srcPath := filepath.Join(dxvkDir, name)
+		if _, err := os.Stat(srcPath); errors.Is(err, os.ErrNotExist) {
+			report.SkippedCount++
+			continue
+		} else if err != nil {
+			return report, fmt.Errorf("stat dxvk dll %s: %w", srcPath, err)
+		}
+		dstPath := filepath.Join(system32Dir, name)
+		srcHash, err := streamFileSHA256(srcPath)
+		if err != nil {
+			return report, fmt.Errorf("hash dxvk source %s: %w", srcPath, err)
+		}
+		if _, err := os.Stat(dstPath); err == nil {
+			dstHash, hashErr := streamFileSHA256(dstPath)
+			if hashErr == nil && dstHash == srcHash {
+				report.SkippedCount++
+				continue
+			}
+		}
+		if err := atomicCopyFile(srcPath, dstPath); err != nil {
+			return report, fmt.Errorf("atomic mount dxvk %s: %w", name, err)
+		}
+		report.CopiedCount++
+	}
+	return report, nil
+}
+
+// Launch orchestrates the full Bionic Wine + DAC session lifecycle.
+func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[string]string) (*LaunchResult, error) {
+	if strings.TrimSpace(cfg.ExecutablePath) == "" {
+		return nil, errors.New("executablePath is required")
+	}
+
+	gpuOpts := DefaultGpuProbeOptions(cfg.WineRuntimeDir)
+	gpu := ProbeGPU(s.Probe, gpuOpts)
+	s.logf("[GPU] driver=%s hasKgsl=%v icd=%s reason=%s", gpu.DriverKind, gpu.HasKGSL, gpu.ICDPath, gpu.Reason)
+
+	builtEnv, err := BuildBionicEnv(BionicEnvOptions{
+		Session: cfg,
+		GPU:     gpu,
+		BaseEnv: baseEnv,
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, w := range builtEnv.Warnings {
+		s.logf("[WARN] %s", w)
+	}
+
+	ipcCtx, ipcCancel := context.WithCancel(ctx)
+	defer ipcCancel()
+
+	var displayBridge *DACDisplayServer
+	if cfg.DisplaySocketPath != "" {
+		displayBridge, err = StartDACDisplayServer(ipcCtx, "dac-display-"+cfg.SessionID, cfg.DisplaySocketPath, s.DisplayHandler, func(e error) {
+			s.logf("[DAC_DISPLAY][WARN] %v", e)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if regErr := s.Registry.RegisterDisplayBridge(displayBridge); regErr != nil {
+			_ = displayBridge.Close()
+			return nil, regErr
+		}
+		defer func() {
+			s.Registry.UnregisterDisplayBridge(displayBridge.ID())
+			if closeErr := displayBridge.Close(); closeErr != nil {
+				s.logf("[DAC_DISPLAY][WARN] close error: %v", closeErr)
+			}
+		}()
+	}
+
+	var inputServer *DACInputServer
+	if cfg.InputSocketPath != "" {
+		inputServer, err = StartDACInputServer(ipcCtx, cfg.InputSocketPath, s.Registry, func(e error) {
+			s.logf("[DAC_INPUT][WARN] %v", e)
+		})
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if closeErr := inputServer.Close(); closeErr != nil {
+				s.logf("[DAC_INPUT][WARN] close error: %v", closeErr)
+			}
+		}()
+	}
+
+	wineserverBin := filepath.Join(cfg.WineRuntimeDir, "bin", "wineserver")
+	wsOutR, wsOutW := io.Pipe()
+	wsErrR, wsErrW := io.Pipe()
+	var wsStreamWG sync.WaitGroup
+	wsStreamWG.Add(2)
+	go s.streamLines("wineserver:out", wsOutR, &wsStreamWG)
+	go s.streamLines("wineserver:err", wsErrR, &wsStreamWG)
+
+	wsProc, err := s.Runner.Start(ctx, CommandSpec{
+		Path:   wineserverBin,
+		Args:   []string{"-f", "-p"},
+		Dir:    cfg.WinePrefixDir,
+		Env:    builtEnv.EnvSlice,
+		Stdout: wsOutW,
+		Stderr: wsErrW,
+	})
+	if err != nil {
+		_ = wsOutW.Close()
+		_ = wsErrW.Close()
+		wsStreamWG.Wait()
+		return nil, fmt.Errorf("start wineserver: %w", err)
+	}
+	defer func() {
+		s.terminateProcess(wsProc)
+		_ = wsOutW.Close()
+		_ = wsErrW.Close()
+		wsStreamWG.Wait()
+	}()
+
+	prefixInit, err := s.InitPrefix(ctx, cfg, builtEnv.EnvSlice)
+	if err != nil {
+		return nil, err
+	}
+
+	dxvkReport, err := MountDXVK(cfg.DXVKDir, cfg.WinePrefixDir, cfg.DXVKDLLs)
+	if err != nil {
+		return nil, err
+	}
+
+	wineBin := filepath.Join(cfg.WineRuntimeDir, "bin", "wine")
+	gameOutR, gameOutW := io.Pipe()
+	gameErrR, gameErrW := io.Pipe()
+	var gameStreamWG sync.WaitGroup
+	gameStreamWG.Add(2)
+	go s.streamLines("wine:out", gameOutR, &gameStreamWG)
+	go s.streamLines("wine:err", gameErrR, &gameStreamWG)
+
+	gameProc, err := s.Runner.Start(ctx, CommandSpec{
+		Path:   wineBin,
+		Args:   []string{cfg.ExecutablePath},
+		Dir:    cfg.GameRootDir,
+		Env:    builtEnv.EnvSlice,
+		Stdout: gameOutW,
+		Stderr: gameErrW,
+	})
+	if err != nil {
+		_ = gameOutW.Close()
+		_ = gameErrW.Close()
+		gameStreamWG.Wait()
+		return nil, fmt.Errorf("start game process: %w", err)
+	}
+
+	if cfg.PIDFilePath != "" && gameProc.PID() > 0 {
+		if writeErr := WriteSessionPIDFile(cfg.PIDFilePath, gameProc.PID()); writeErr != nil {
+			s.logf("[WARN] failed writing pidfile %s: %v", cfg.PIDFilePath, writeErr)
+		} else {
+			defer func() {
+				if rmErr := os.Remove(cfg.PIDFilePath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					s.logf("[WARN] failed removing pidfile %s: %v", cfg.PIDFilePath, rmErr)
+				}
+			}()
+		}
+	}
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitErr := gameProc.Wait()
+		_ = gameOutW.Close()
+		_ = gameErrW.Close()
+		waitCh <- waitErr
+	}()
+
+	var waitErr error
+	select {
+	case waitErr = <-waitCh:
+	case <-ctx.Done():
+		s.terminateProcess(gameProc)
+		waitErr = <-waitCh
+		if waitErr == nil {
+			waitErr = ctx.Err()
+		}
+	}
+	gameStreamWG.Wait()
+
+	exitCode := extractExitCode(waitErr)
+	res := &LaunchResult{
+		SessionID:         cfg.SessionID,
+		ExitCode:          exitCode,
+		GPU:               gpu,
+		PrefixInitialized: prefixInit,
+		DXVK:              dxvkReport,
+		DisplaySocketPath: cfg.DisplaySocketPath,
+		InputSocketPath:   cfg.InputSocketPath,
+	}
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
+	if waitErr != nil {
+		return res, fmt.Errorf("game process exited with code %d: %w", exitCode, waitErr)
+	}
+	return res, nil
+}
+
+// WriteSessionPIDFile atomically writes pid to pidFilePath.
+func WriteSessionPIDFile(pidFilePath string, pid int) error {
+	if err := os.MkdirAll(filepath.Dir(pidFilePath), 0o755); err != nil {
+		return err
+	}
+	tmpPath := pidFilePath + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte(strconv.Itoa(pid)+"\n"), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, pidFilePath)
+}
+
+// StopSessionByPIDFile sends SIGTERM to the PID stored in pidFilePath and cleans up the file.
+func StopSessionByPIDFile(pidFilePath string) (int, error) {
+	raw, err := os.ReadFile(pidFilePath)
+	if err != nil {
+		return 0, fmt.Errorf("read pidfile: %w", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		return 0, fmt.Errorf("invalid pid in %s: %q", pidFilePath, strings.TrimSpace(string(raw)))
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return pid, fmt.Errorf("find process %d: %w", pid, err)
+	}
+	if err := proc.Signal(syscall.SIGTERM); err != nil {
+		return pid, fmt.Errorf("signal SIGTERM to %d: %w", pid, err)
+	}
+	if err := os.Remove(pidFilePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return pid, fmt.Errorf("remove pidfile %s: %w", pidFilePath, err)
+	}
+	return pid, nil
+}
+
+func (s *Supervisor) streamLines(tag string, r io.Reader, wg *sync.WaitGroup) {
+	defer wg.Done()
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 4096), 256*1024)
+	for scanner.Scan() {
+		s.logf("[%s] %s", tag, scanner.Text())
+	}
+	if err := scanner.Err(); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+		s.logf("[%s][WARN] stream error: %v", tag, err)
+	}
+}
+
+func (s *Supervisor) logf(format string, args ...any) {
+	if s.Emitter != nil {
+		s.Emitter.Logf(format, args...)
+	}
+}
+
+func (s *Supervisor) terminateProcess(proc ManagedProcess) {
+	if proc == nil {
+		return
+	}
+	if err := proc.Signal(syscall.SIGTERM); err != nil {
+		s.logf("[WARN] SIGTERM pid=%d failed: %v", proc.PID(), err)
+	}
+	grace := s.GracePeriod
+	if grace <= 0 {
+		grace = 2 * time.Second
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = proc.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(grace):
+		if killErr := proc.Kill(); killErr != nil {
+			s.logf("[WARN] SIGKILL pid=%d failed: %v", proc.PID(), killErr)
+		}
+		<-done
+	}
+}
+
+func extractExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var exitErr interface{ ExitCode() int }
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return 1
+}
+
+func streamFileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func atomicCopyFile(srcPath, dstPath string) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = src.Close()
+	}()
+
+	tmpPath := dstPath + ".tmp"
+	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := dst.Sync(); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
