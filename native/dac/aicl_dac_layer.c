@@ -97,6 +97,27 @@ typedef struct VkExtensionProperties {
     char extensionName[256];
     uint32_t specVersion;
 } VkExtensionProperties;
+typedef uint64_t VkSwapchainKHR;
+typedef uint64_t VkImage;
+typedef uint64_t VkSurfaceKHR;
+typedef uint32_t VkBool32;
+typedef uint32_t VkPresentModeKHR;
+typedef struct VkSurfaceCapabilitiesKHR {
+    uint32_t minImageCount;
+    uint32_t maxImageCount;
+    VkExtent2D currentExtent;
+    VkExtent2D minImageExtent;
+    VkExtent2D maxImageExtent;
+    uint32_t maxImageArrayLayers;
+    VkFlags supportedTransforms;
+    uint32_t currentTransform;
+    VkFlags supportedCompositeAlpha;
+    VkFlags supportedUsageFlags;
+} VkSurfaceCapabilitiesKHR;
+typedef struct VkSurfaceFormatKHR {
+    uint32_t format;
+    uint32_t colorSpace;
+} VkSurfaceFormatKHR;
 typedef void (*PFN_vkVoidFunction)(void);
 typedef PFN_vkVoidFunction (*PFN_vkGetInstanceProcAddr)(VkInstance instance, const char *pName);
 typedef PFN_vkVoidFunction (*PFN_vkGetDeviceProcAddr)(VkDevice device, const char *pName);
@@ -119,6 +140,35 @@ typedef VkResult (*PFN_vkQueuePresentKHR)(VkQueue, const VkPresentInfoKHR *);
 #ifndef VK_ERROR_INITIALIZATION_FAILED
 #  define VK_ERROR_INITIALIZATION_FAILED (-3)
 #endif
+#ifndef VK_TRUE
+#  define VK_TRUE 1U
+#endif
+#ifndef VK_FALSE
+#  define VK_FALSE 0U
+#endif
+#ifndef VK_FORMAT_R8G8B8A8_UNORM
+#  define VK_FORMAT_R8G8B8A8_UNORM 37
+#endif
+#ifndef VK_FORMAT_B8G8R8A8_UNORM
+#  define VK_FORMAT_B8G8R8A8_UNORM 44
+#endif
+#ifndef VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+#  define VK_COLOR_SPACE_SRGB_NONLINEAR_KHR 0
+#endif
+#ifndef VK_PRESENT_MODE_IMMEDIATE_KHR
+#  define VK_PRESENT_MODE_IMMEDIATE_KHR 0
+#endif
+#ifndef VK_PRESENT_MODE_FIFO_KHR
+#  define VK_PRESENT_MODE_FIFO_KHR 2
+#endif
+#ifndef VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+#  define VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR 0x00000001U
+#endif
+#ifndef VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+#  define VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR 0x00000001U
+#endif
+
+typedef void (*PFN_vkDestroySurfaceKHR_aicl)(VkInstance, VkSurfaceKHR, const VkAllocationCallbacks *);
 
 #ifndef AICL_HAVE_VK_LAYER_H
 #  ifndef VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO
@@ -780,6 +830,7 @@ static VkResult aicl_vkEnumerateInstanceExtensionProperties(
     static const char *const kProxyExts[] = {
         "VK_KHR_surface",
         "VK_KHR_xlib_surface",
+        "VK_KHR_wayland_surface",
     };
     const uint32_t total = (uint32_t)(sizeof(kProxyExts) / sizeof(kProxyExts[0]));
     if (pPropertyCount == NULL) {
@@ -796,6 +847,211 @@ static VkResult aicl_vkEnumerateInstanceExtensionProperties(
         pProperties[i].specVersion = 25;
     }
     *pPropertyCount = to_copy;
+    return to_copy < total ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+/* ---- DAC Wayland / Headless WSI Surface Proxy ---- */
+#define AICL_MAX_SURFACES 16
+static pthread_mutex_t g_surface_mu = PTHREAD_MUTEX_INITIALIZER;
+static VkSurfaceKHR g_dac_surfaces[AICL_MAX_SURFACES];
+static uint64_t g_next_surface_id = 0xDACC0001ULL;
+
+static VkSurfaceKHR alloc_dac_surface(void) {
+    pthread_mutex_lock(&g_surface_mu);
+    for (int i = 0; i < AICL_MAX_SURFACES; i++) {
+        if (g_dac_surfaces[i] == 0) {
+            VkSurfaceKHR handle = (VkSurfaceKHR)(g_next_surface_id++);
+            g_dac_surfaces[i] = handle;
+            pthread_mutex_unlock(&g_surface_mu);
+            return handle;
+        }
+    }
+    pthread_mutex_unlock(&g_surface_mu);
+    return (VkSurfaceKHR)0;
+}
+
+static int is_dac_surface(VkSurfaceKHR surface) {
+    if (surface == 0) return 0;
+    pthread_mutex_lock(&g_surface_mu);
+    for (int i = 0; i < AICL_MAX_SURFACES; i++) {
+        if (g_dac_surfaces[i] == surface) {
+            pthread_mutex_unlock(&g_surface_mu);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&g_surface_mu);
+    return 0;
+}
+
+static int destroy_dac_surface(VkSurfaceKHR surface) {
+    if (surface == 0) return 0;
+    pthread_mutex_lock(&g_surface_mu);
+    for (int i = 0; i < AICL_MAX_SURFACES; i++) {
+        if (g_dac_surfaces[i] == surface) {
+            g_dac_surfaces[i] = (VkSurfaceKHR)0;
+            pthread_mutex_unlock(&g_surface_mu);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&g_surface_mu);
+    return 0;
+}
+
+static VkResult aicl_vkCreateWaylandSurfaceKHR(
+    VkInstance instance,
+    const void *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator,
+    VkSurfaceKHR *pSurface
+) {
+    (void)instance;
+    (void)pCreateInfo;
+    (void)pAllocator;
+    if (pSurface == NULL) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    pthread_mutex_lock(&g_io.mu);
+    init_dac_config_locked();
+    (void)ensure_connected_locked();
+    pthread_mutex_unlock(&g_io.mu);
+
+    VkSurfaceKHR handle = alloc_dac_surface();
+    if (handle == 0) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    *pSurface = handle;
+    return VK_SUCCESS;
+}
+
+static void aicl_vkDestroySurfaceKHR(
+    VkInstance instance,
+    VkSurfaceKHR surface,
+    const VkAllocationCallbacks *pAllocator
+) {
+    if (destroy_dac_surface(surface)) {
+        return;
+    }
+    PFN_vkGetInstanceProcAddr next_gipa = lookup_next_gipa(instance);
+    if (next_gipa != NULL) {
+        PFN_vkDestroySurfaceKHR_aicl next_fn = (PFN_vkDestroySurfaceKHR_aicl)next_gipa(instance, "vkDestroySurfaceKHR");
+        if (next_fn != NULL) {
+            next_fn(instance, surface, pAllocator);
+        }
+    }
+}
+
+static VkBool32 aicl_vkGetPhysicalDeviceWaylandPresentationSupportKHR(
+    VkPhysicalDevice physicalDevice,
+    uint32_t queueFamilyIndex,
+    void *display
+) {
+    (void)physicalDevice;
+    (void)queueFamilyIndex;
+    (void)display;
+    return VK_TRUE;
+}
+
+static VkResult aicl_vkGetPhysicalDeviceSurfaceSupportKHR(
+    VkPhysicalDevice physicalDevice,
+    uint32_t queueFamilyIndex,
+    VkSurfaceKHR surface,
+    VkBool32 *pSupported
+) {
+    (void)physicalDevice;
+    (void)queueFamilyIndex;
+    (void)surface;
+    if (pSupported == NULL) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    *pSupported = VK_TRUE;
+    return VK_SUCCESS;
+}
+
+static VkResult aicl_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+    VkPhysicalDevice physicalDevice,
+    VkSurfaceKHR surface,
+    VkSurfaceCapabilitiesKHR *pSurfaceCapabilities
+) {
+    (void)physicalDevice;
+    (void)surface;
+    if (pSurfaceCapabilities == NULL) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    pthread_mutex_lock(&g_io.mu);
+    init_dac_config_locked();
+    uint32_t w = g_io.width > 0 ? g_io.width : 1280;
+    uint32_t h = g_io.height > 0 ? g_io.height : 720;
+    pthread_mutex_unlock(&g_io.mu);
+
+    memset(pSurfaceCapabilities, 0, sizeof(*pSurfaceCapabilities));
+    pSurfaceCapabilities->minImageCount = 2;
+    pSurfaceCapabilities->maxImageCount = 3;
+    pSurfaceCapabilities->currentExtent.width = w;
+    pSurfaceCapabilities->currentExtent.height = h;
+    pSurfaceCapabilities->minImageExtent.width = 1;
+    pSurfaceCapabilities->minImageExtent.height = 1;
+    pSurfaceCapabilities->maxImageExtent.width = w > 4096 ? w : 4096;
+    pSurfaceCapabilities->maxImageExtent.height = h > 4096 ? h : 4096;
+    pSurfaceCapabilities->maxImageArrayLayers = 1;
+    pSurfaceCapabilities->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    pSurfaceCapabilities->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    pSurfaceCapabilities->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    pSurfaceCapabilities->supportedUsageFlags = 0x1FU; /* TRANSFER_SRC|TRANSFER_DST|SAMPLED|STORAGE|COLOR_ATTACHMENT */
+    return VK_SUCCESS;
+}
+
+static VkResult aicl_vkGetPhysicalDeviceSurfaceFormatsKHR(
+    VkPhysicalDevice physicalDevice,
+    VkSurfaceKHR surface,
+    uint32_t *pSurfaceFormatCount,
+    VkSurfaceFormatKHR *pSurfaceFormats
+) {
+    (void)physicalDevice;
+    (void)surface;
+    static const VkSurfaceFormatKHR kFormats[] = {
+        { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+    };
+    const uint32_t total = (uint32_t)(sizeof(kFormats) / sizeof(kFormats[0]));
+    if (pSurfaceFormatCount == NULL) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pSurfaceFormats == NULL) {
+        *pSurfaceFormatCount = total;
+        return VK_SUCCESS;
+    }
+    uint32_t to_copy = *pSurfaceFormatCount < total ? *pSurfaceFormatCount : total;
+    for (uint32_t i = 0; i < to_copy; i++) {
+        pSurfaceFormats[i] = kFormats[i];
+    }
+    *pSurfaceFormatCount = to_copy;
+    return to_copy < total ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VkResult aicl_vkGetPhysicalDeviceSurfacePresentModesKHR(
+    VkPhysicalDevice physicalDevice,
+    VkSurfaceKHR surface,
+    uint32_t *pPresentModeCount,
+    VkPresentModeKHR *pPresentModes
+) {
+    (void)physicalDevice;
+    (void)surface;
+    static const VkPresentModeKHR kModes[] = {
+        VK_PRESENT_MODE_FIFO_KHR,
+        VK_PRESENT_MODE_IMMEDIATE_KHR,
+    };
+    const uint32_t total = (uint32_t)(sizeof(kModes) / sizeof(kModes[0]));
+    if (pPresentModeCount == NULL) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pPresentModes == NULL) {
+        *pPresentModeCount = total;
+        return VK_SUCCESS;
+    }
+    uint32_t to_copy = *pPresentModeCount < total ? *pPresentModeCount : total;
+    for (uint32_t i = 0; i < to_copy; i++) {
+        pPresentModes[i] = kModes[i];
+    }
+    *pPresentModeCount = to_copy;
     return to_copy < total ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
@@ -929,7 +1185,8 @@ static VkResult aicl_vkCreateSwapchainKHR(
     }
     pthread_mutex_unlock(&g_io.mu);
 
-    if (!force_headless && has_slot && slot.next_create_swapchain != NULL) {
+    int dac_surface = (pCreateInfo != NULL && is_dac_surface((VkSurfaceKHR)pCreateInfo->surface));
+    if (!force_headless && !dac_surface && has_slot && slot.next_create_swapchain != NULL) {
         VkResult res = slot.next_create_swapchain(device, pCreateInfo, pAllocator, pSwapchain);
         if (res == VK_SUCCESS) {
             return VK_SUCCESS;
@@ -1065,6 +1322,13 @@ AICL_EXPORT PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const 
     if (strcmp(pName, "vkDestroyInstance") == 0) return (PFN_vkVoidFunction)aicl_vkDestroyInstance;
     if (strcmp(pName, "vkCreateDevice") == 0) return (PFN_vkVoidFunction)aicl_vkCreateDevice;
     if (strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
+    if (strcmp(pName, "vkCreateWaylandSurfaceKHR") == 0) return (PFN_vkVoidFunction)aicl_vkCreateWaylandSurfaceKHR;
+    if (strcmp(pName, "vkDestroySurfaceKHR") == 0) return (PFN_vkVoidFunction)aicl_vkDestroySurfaceKHR;
+    if (strcmp(pName, "vkGetPhysicalDeviceWaylandPresentationSupportKHR") == 0) return (PFN_vkVoidFunction)aicl_vkGetPhysicalDeviceWaylandPresentationSupportKHR;
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfaceSupportKHR") == 0) return (PFN_vkVoidFunction)aicl_vkGetPhysicalDeviceSurfaceSupportKHR;
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR") == 0) return (PFN_vkVoidFunction)aicl_vkGetPhysicalDeviceSurfaceCapabilitiesKHR;
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfaceFormatsKHR") == 0) return (PFN_vkVoidFunction)aicl_vkGetPhysicalDeviceSurfaceFormatsKHR;
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfacePresentModesKHR") == 0) return (PFN_vkVoidFunction)aicl_vkGetPhysicalDeviceSurfacePresentModesKHR;
 
     PFN_vkGetInstanceProcAddr next_gipa = lookup_next_gipa(instance);
     if (next_gipa == NULL) {

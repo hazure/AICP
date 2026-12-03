@@ -1,0 +1,272 @@
+//go:build !windows
+
+package runtime
+
+import (
+	"context"
+	"encoding/binary"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type wlEventFrame struct {
+	objID   uint32
+	opcode  uint16
+	payload []byte
+}
+
+func readWLEvents(t *testing.T, conn *net.UnixConn, wait time.Duration) []wlEventFrame {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(wait))
+	var raw []byte
+	buf := make([]byte, 8192)
+	for {
+		n, err := conn.Read(buf)
+		if n > 0 {
+			raw = append(raw, buf[:n]...)
+		}
+		if err != nil {
+			break
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+	}
+	var events []wlEventFrame
+	for len(raw) >= 8 {
+		objID := binary.LittleEndian.Uint32(raw[0:4])
+		word1 := binary.LittleEndian.Uint32(raw[4:8])
+		opcode := uint16(word1 & 0xFFFF)
+		size := int(word1 >> 16)
+		if size < 8 || len(raw) < size {
+			break
+		}
+		p := make([]byte, size-8)
+		copy(p, raw[8:size])
+		events = append(events, wlEventFrame{objID: objID, opcode: opcode, payload: p})
+		raw = raw[size:]
+	}
+	return events
+}
+
+func sendWLReq(t *testing.T, conn *net.UnixConn, objID uint32, opcode uint16, payload []byte) {
+	t.Helper()
+	if err := writeWLMessage(conn, objID, opcode, payload); err != nil {
+		t.Fatalf("sendWLReq(obj=%d op=%d): %v", objID, opcode, err)
+	}
+}
+
+func TestWaylandStubEndToEndProtocolAndSCMRights(t *testing.T) {
+	runtimeDir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stub, err := StartWaylandStub(ctx, runtimeDir, DefaultWaylandDisplayName, 1920, 1080, func(e error) {
+		t.Logf("wayland stub warn: %v", e)
+	})
+	if err != nil {
+		t.Fatalf("StartWaylandStub failed: %v", err)
+	}
+	defer func() { _ = stub.Close() }()
+
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: stub.SocketPath(), Net: "unix"})
+	if err != nil {
+		t.Fatalf("DialUnix wayland stub: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// 1. wl_display(1).get_registry(regID=2) + wl_display(1).sync(cbID=3)
+	sendWLReq(t, conn, 1, 1, encodeUint32(2))
+	sendWLReq(t, conn, 1, 0, encodeUint32(3))
+
+	ev1 := readWLEvents(t, conn, 250*time.Millisecond)
+	globals := make(map[string]uint32)
+	gotSyncDone := false
+	gotSyncDelete := false
+	for _, ev := range ev1 {
+		if ev.objID == 2 && ev.opcode == 0 && len(ev.payload) >= 12 {
+			name := binary.LittleEndian.Uint32(ev.payload[0:4])
+			sLen := int(binary.LittleEndian.Uint32(ev.payload[4:8]))
+			if sLen > 1 && 8+sLen <= len(ev.payload) {
+				iface := string(ev.payload[8 : 8+sLen-1])
+				globals[iface] = name
+			}
+		}
+		if ev.objID == 3 && ev.opcode == 0 {
+			gotSyncDone = true
+		}
+		if ev.objID == 1 && ev.opcode == 1 && len(ev.payload) >= 4 && binary.LittleEndian.Uint32(ev.payload[0:4]) == 3 {
+			gotSyncDelete = true
+		}
+	}
+	for _, want := range []string{"wl_compositor", "wl_shm", "wl_output", "xdg_wm_base", "wl_seat"} {
+		if _, ok := globals[want]; !ok {
+			t.Fatalf("expected global %q advertised by registry, got %v", want, globals)
+		}
+	}
+	if !gotSyncDone || !gotSyncDelete {
+		t.Fatalf("expected wl_display.sync callback done + delete_id, got done=%v del=%v", gotSyncDone, gotSyncDelete)
+	}
+
+	// 2. Bind wl_compositor(10), wl_shm(11), wl_output(12), xdg_wm_base(13), wl_seat(14)
+	bindGlobal := func(iface string, newID uint32) {
+		var p []byte
+		p = appendUint32(p, globals[iface])
+		p = appendWLString(p, iface)
+		p = appendUint32(p, 1)
+		p = appendUint32(p, newID)
+		sendWLReq(t, conn, 2, 0, p)
+	}
+	bindGlobal("wl_compositor", 10)
+	bindGlobal("wl_shm", 11)
+	bindGlobal("wl_output", 12)
+	bindGlobal("xdg_wm_base", 13)
+	bindGlobal("wl_seat", 14)
+
+	ev2 := readWLEvents(t, conn, 250*time.Millisecond)
+	var gotShmARGB, gotShmXRGB, gotOutputMode, gotOutputDone, gotSeatCaps bool
+	for _, ev := range ev2 {
+		switch {
+		case ev.objID == 11 && ev.opcode == 0 && len(ev.payload) >= 4:
+			f := binary.LittleEndian.Uint32(ev.payload[0:4])
+			if f == 0 {
+				gotShmARGB = true
+			} else if f == 1 {
+				gotShmXRGB = true
+			}
+		case ev.objID == 12 && ev.opcode == 1 && len(ev.payload) >= 16:
+			w := int32(binary.LittleEndian.Uint32(ev.payload[4:8]))
+			h := int32(binary.LittleEndian.Uint32(ev.payload[8:12]))
+			if w == 1920 && h == 1080 {
+				gotOutputMode = true
+			}
+		case ev.objID == 12 && ev.opcode == 2:
+			gotOutputDone = true
+		case ev.objID == 14 && ev.opcode == 0 && len(ev.payload) >= 4:
+			if binary.LittleEndian.Uint32(ev.payload[0:4]) == 3 {
+				gotSeatCaps = true
+			}
+		}
+	}
+	if !gotShmARGB || !gotShmXRGB {
+		t.Fatalf("expected wl_shm ARGB8888 and XRGB8888 formats")
+	}
+	if !gotOutputMode || !gotOutputDone {
+		t.Fatalf("expected wl_output mode(1920x1080) and done, got mode=%v done=%v", gotOutputMode, gotOutputDone)
+	}
+	if !gotSeatCaps {
+		t.Fatalf("expected wl_seat POINTER|KEYBOARD capabilities")
+	}
+
+	// 3. Test SCM_RIGHTS FD passing on wl_shm.create_pool(poolID=20, size=4096)
+	tmpFile, err := os.CreateTemp(runtimeDir, "wl_shm_pool_")
+	if err != nil {
+		t.Fatalf("create temp shm file: %v", err)
+	}
+	defer func() { _ = tmpFile.Close() }()
+	var poolPayload []byte
+	poolPayload = appendUint32(poolPayload, 20)
+	poolPayload = appendUint32(poolPayload, 4096)
+	poolFrame := make([]byte, 8+len(poolPayload))
+	binary.LittleEndian.PutUint32(poolFrame[0:4], 11)
+	binary.LittleEndian.PutUint32(poolFrame[4:8], uint32(len(poolFrame))<<16|0)
+	copy(poolFrame[8:], poolPayload)
+	rights := syscall.UnixRights(int(tmpFile.Fd()))
+	if _, _, err := conn.WriteMsgUnix(poolFrame, rights, nil); err != nil {
+		t.Fatalf("WriteMsgUnix create_pool with SCM_RIGHTS: %v", err)
+	}
+
+	// Create buffer(21) on pool(20)
+	sendWLReq(t, conn, 20, 0, encodeUint32(21))
+
+	// 4. create_surface(30) -> get_xdg_surface(31, 30) -> get_toplevel(32)
+	sendWLReq(t, conn, 10, 0, encodeUint32(30))
+	var xdgSurfP []byte
+	xdgSurfP = appendUint32(xdgSurfP, 31)
+	xdgSurfP = appendUint32(xdgSurfP, 30)
+	sendWLReq(t, conn, 13, 2, xdgSurfP)
+	sendWLReq(t, conn, 31, 1, encodeUint32(32))
+
+	ev3 := readWLEvents(t, conn, 250*time.Millisecond)
+	var gotTopConfigure, gotSurfConfigure bool
+	for _, ev := range ev3 {
+		if ev.objID == 32 && ev.opcode == 0 && len(ev.payload) >= 16 {
+			w := int32(binary.LittleEndian.Uint32(ev.payload[0:4]))
+			h := int32(binary.LittleEndian.Uint32(ev.payload[4:8]))
+			stateVal := binary.LittleEndian.Uint32(ev.payload[12:16])
+			if w == 1920 && h == 1080 && stateVal == 4 {
+				gotTopConfigure = true
+			}
+		}
+		if ev.objID == 31 && ev.opcode == 0 && len(ev.payload) >= 4 {
+			gotSurfConfigure = true
+		}
+	}
+	if !gotTopConfigure || !gotSurfConfigure {
+		t.Fatalf("expected xdg_toplevel.configure(ACTIVATED) + xdg_surface.configure, got top=%v surf=%v",
+			gotTopConfigure, gotSurfConfigure)
+	}
+
+	// 5. wl_surface(30): attach(buffer=21,0,0), frame(cb=33), unknown opcode(99), commit()
+	var attachP []byte
+	attachP = appendUint32(attachP, 21)
+	attachP = appendUint32(attachP, 0)
+	attachP = appendUint32(attachP, 0)
+	sendWLReq(t, conn, 30, 1, attachP)
+	sendWLReq(t, conn, 30, 3, encodeUint32(33))
+	sendWLReq(t, conn, 30, 99, encodeUint32(0xDEAD)) // unknown opcode must be skipped cleanly
+	sendWLReq(t, conn, 30, 6, nil)                   // commit
+
+	ev4 := readWLEvents(t, conn, 250*time.Millisecond)
+	var gotBufRelease, gotFrameDone, gotFrameDelete bool
+	for _, ev := range ev4 {
+		if ev.objID == 21 && ev.opcode == 0 {
+			gotBufRelease = true
+		}
+		if ev.objID == 33 && ev.opcode == 0 {
+			gotFrameDone = true
+		}
+		if ev.objID == 1 && ev.opcode == 1 && len(ev.payload) >= 4 && binary.LittleEndian.Uint32(ev.payload[0:4]) == 33 {
+			gotFrameDelete = true
+		}
+	}
+	if !gotBufRelease || !gotFrameDone || !gotFrameDelete {
+		t.Fatalf("expected buffer.release + frame callback.done + delete_id, got rel=%v done=%v del=%v",
+			gotBufRelease, gotFrameDone, gotFrameDelete)
+	}
+}
+
+func TestBuildBionicEnvIncludesWaylandAndSelfLibDir(t *testing.T) {
+	root := t.TempDir()
+	wineDir := filepath.Join(root, "bionic_wine")
+	prefixDir := filepath.Join(root, "wineprefix")
+	xdgDir := filepath.Join(prefixDir, ".xdg_runtime")
+	selfDir := filepath.Join(root, "native_libs")
+
+	built, err := BuildBionicEnv(BionicEnvOptions{
+		Session: SessionConfig{
+			SessionID:      "wl-env-test",
+			WineRuntimeDir: wineDir,
+			WinePrefixDir:  prefixDir,
+		},
+		GPU:            GpuProbeResult{DriverKind: GpuDriverAndroidSystemVulkan},
+		XDGRuntimeDir:  xdgDir,
+		WaylandDisplay: DefaultWaylandDisplayName,
+		SelfLibDir:     selfDir,
+	})
+	if err != nil {
+		t.Fatalf("BuildBionicEnv failed: %v", err)
+	}
+	if built.EnvMap["XDG_RUNTIME_DIR"] != xdgDir {
+		t.Fatalf("expected XDG_RUNTIME_DIR=%q, got %q", xdgDir, built.EnvMap["XDG_RUNTIME_DIR"])
+	}
+	if built.EnvMap["WAYLAND_DISPLAY"] != DefaultWaylandDisplayName {
+		t.Fatalf("expected WAYLAND_DISPLAY=%q, got %q", DefaultWaylandDisplayName, built.EnvMap["WAYLAND_DISPLAY"])
+	}
+	if !strings.Contains(built.EnvMap["LD_LIBRARY_PATH"], selfDir) {
+		t.Fatalf("expected LD_LIBRARY_PATH %q to contain selfLibDir %q", built.EnvMap["LD_LIBRARY_PATH"], selfDir)
+	}
+}

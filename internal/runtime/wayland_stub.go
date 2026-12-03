@@ -1,0 +1,615 @@
+//go:build !windows
+
+package runtime
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// DefaultWaylandDisplayName is the default Wayland socket name exposed to Bionic Wine.
+const DefaultWaylandDisplayName = "wayland-0"
+
+// WaylandStub is a lightweight pure-Go headless Wayland compositor stub that satisfies
+// winewayland.drv initialization (wl_display, wl_registry, wl_compositor, wl_subcompositor,
+// wl_shm, wl_output, xdg_wm_base, xdg_surface, xdg_toplevel, wl_seat, wl_surface) while
+// immediately closing any SCM_RIGHTS FDs received over the socket to prevent FD leaks.
+type WaylandStub struct {
+	socketPath string
+	width      int32
+	height     int32
+	listener   *net.UnixListener
+	onErr      func(error)
+
+	mu        sync.Mutex
+	conns     map[*net.UnixConn]struct{}
+	closed    bool
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+}
+
+// StartWaylandStub creates runtimeDir (0700), binds a Unix SOCK_STREAM socket at
+// `<runtimeDir>/<displayName>`, and serves headless Wayland clients until ctx is cancelled
+// or Close is called.
+func StartWaylandStub(ctx context.Context, runtimeDir, displayName string, width, height int, onErr func(error)) (*WaylandStub, error) {
+	cleanedDir := strings.TrimSpace(runtimeDir)
+	if cleanedDir == "" {
+		return nil, errors.New("wayland runtimeDir is required")
+	}
+	if strings.TrimSpace(displayName) == "" {
+		displayName = DefaultWaylandDisplayName
+	}
+	if width <= 0 {
+		width = 1280
+	}
+	if height <= 0 {
+		height = 720
+	}
+	if err := os.MkdirAll(cleanedDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create wayland runtime dir: %w", err)
+	}
+	sockPath := filepath.Join(cleanedDir, displayName)
+	if err := os.Remove(sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("remove stale wayland socket: %w", err)
+	}
+
+	addr := &net.UnixAddr{Name: sockPath, Net: "unix"}
+	ln, err := net.ListenUnix("unix", addr)
+	if err != nil {
+		return nil, fmt.Errorf("listen wayland socket %s: %w", sockPath, err)
+	}
+	_ = os.Chmod(sockPath, 0o600)
+
+	stub := &WaylandStub{
+		socketPath: sockPath,
+		width:      int32(width),
+		height:     int32(height),
+		listener:   ln,
+		onErr:      onErr,
+		conns:      make(map[*net.UnixConn]struct{}),
+	}
+
+	stub.wg.Add(1)
+	go stub.acceptLoop()
+
+	if ctx != nil {
+		go func() {
+			<-ctx.Done()
+			_ = stub.Close()
+		}()
+	}
+	return stub, nil
+}
+
+// SocketPath returns the bound Unix socket path.
+func (s *WaylandStub) SocketPath() string { return s.socketPath }
+
+// Close stops accepting new clients, closes all active client connections, and removes the socket.
+func (s *WaylandStub) Close() error {
+	var closeErr error
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		conns := make([]*net.UnixConn, 0, len(s.conns))
+		for c := range s.conns {
+			conns = append(conns, c)
+		}
+		s.conns = make(map[*net.UnixConn]struct{})
+		s.mu.Unlock()
+
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		if s.listener != nil {
+			closeErr = s.listener.Close()
+		}
+		s.wg.Wait()
+		if err := os.Remove(s.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) && closeErr == nil {
+			closeErr = err
+		}
+	})
+	return closeErr
+}
+
+func (s *WaylandStub) acceptLoop() {
+	defer s.wg.Done()
+	for {
+		conn, err := s.listener.AcceptUnix()
+		if err != nil {
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if s.onErr != nil {
+				s.onErr(fmt.Errorf("wayland accept: %w", err))
+			}
+			return
+		}
+
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		s.conns[conn] = struct{}{}
+		s.mu.Unlock()
+
+		s.wg.Add(1)
+		go s.serveClient(conn)
+	}
+}
+
+type wlObjKind int
+
+const (
+	wlObjDisplay wlObjKind = iota + 1
+	wlObjRegistry
+	wlObjCompositor
+	wlObjSubcompositor
+	wlObjShm
+	wlObjShmPool
+	wlObjBuffer
+	wlObjOutput
+	wlObjXdgWmBase
+	wlObjXdgSurface
+	wlObjXdgToplevel
+	wlObjXdgPopup
+	wlObjXdgPositioner
+	wlObjSeat
+	wlObjPointer
+	wlObjKeyboard
+	wlObjTouch
+	wlObjSurface
+	wlObjSubsurface
+	wlObjRegion
+	wlObjCallback
+	wlObjUnknown
+)
+
+type wlObject struct {
+	id               uint32
+	kind             wlObjKind
+	pendingBuffer    uint32
+	pendingCallbacks []uint32
+}
+
+type wlGlobalDef struct {
+	name    uint32
+	iface   string
+	version uint32
+	kind    wlObjKind
+}
+
+var defaultWaylandGlobals = []wlGlobalDef{
+	{name: 1, iface: "wl_compositor", version: 4, kind: wlObjCompositor},
+	{name: 2, iface: "wl_subcompositor", version: 1, kind: wlObjSubcompositor},
+	{name: 3, iface: "wl_shm", version: 1, kind: wlObjShm},
+	{name: 4, iface: "wl_output", version: 3, kind: wlObjOutput},
+	{name: 5, iface: "xdg_wm_base", version: 2, kind: wlObjXdgWmBase},
+	{name: 6, iface: "wl_seat", version: 5, kind: wlObjSeat},
+}
+
+func (s *WaylandStub) serveClient(conn *net.UnixConn) {
+	defer s.wg.Done()
+	defer func() {
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+		_ = conn.Close()
+	}()
+
+	objs := map[uint32]*wlObject{
+		1: {id: 1, kind: wlObjDisplay},
+	}
+	var serial uint32 = 1
+	nextSerial := func() uint32 {
+		serial++
+		return serial
+	}
+
+	var rxBuf []byte
+	tmp := make([]byte, 8192)
+	oob := make([]byte, 2048)
+
+	for {
+		n, oobn, _, _, err := conn.ReadMsgUnix(tmp, oob)
+		if oobn > 0 {
+			closeReceivedControlFDs(oob[:oobn])
+		}
+		if n > 0 {
+			rxBuf = append(rxBuf, tmp[:n]...)
+			for len(rxBuf) >= 8 {
+				objID := binary.LittleEndian.Uint32(rxBuf[0:4])
+				word1 := binary.LittleEndian.Uint32(rxBuf[4:8])
+				opcode := uint16(word1 & 0xFFFF)
+				msgSize := int(word1 >> 16)
+				if msgSize < 8 {
+					return
+				}
+				if len(rxBuf) < msgSize {
+					break
+				}
+				payload := rxBuf[8:msgSize]
+				if handleErr := s.handleMessage(conn, objs, objID, opcode, payload, nextSerial); handleErr != nil {
+					if s.onErr != nil && !errors.Is(handleErr, io.EOF) && !errors.Is(handleErr, net.ErrClosed) {
+						s.onErr(handleErr)
+					}
+					return
+				}
+				rxBuf = rxBuf[msgSize:]
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			return
+		}
+	}
+}
+
+func closeReceivedControlFDs(oob []byte) {
+	scms, err := syscall.ParseSocketControlMessage(oob)
+	if err != nil {
+		return
+	}
+	for _, scm := range scms {
+		fds, parseErr := syscall.ParseUnixRights(&scm)
+		if parseErr != nil {
+			continue
+		}
+		for _, fd := range fds {
+			if fd >= 0 {
+				_ = syscall.Close(fd)
+			}
+		}
+	}
+}
+
+func (s *WaylandStub) handleMessage(
+	conn *net.UnixConn,
+	objs map[uint32]*wlObject,
+	objID uint32,
+	opcode uint16,
+	payload []byte,
+	nextSerial func() uint32,
+) error {
+	obj, exists := objs[objID]
+	if !exists {
+		return nil
+	}
+
+	switch obj.kind {
+	case wlObjDisplay:
+		switch opcode {
+		case 0: // wl_display.sync(callback: new_id)
+			if len(payload) < 4 {
+				return nil
+			}
+			cbID := binary.LittleEndian.Uint32(payload[0:4])
+			if err := writeWLMessage(conn, cbID, 0, encodeUint32(0)); err != nil {
+				return err
+			}
+			return writeWLMessage(conn, 1, 1, encodeUint32(cbID)) // wl_display.delete_id
+		case 1: // wl_display.get_registry(registry: new_id)
+			if len(payload) < 4 {
+				return nil
+			}
+			regID := binary.LittleEndian.Uint32(payload[0:4])
+			objs[regID] = &wlObject{id: regID, kind: wlObjRegistry}
+			for _, g := range defaultWaylandGlobals {
+				var p []byte
+				p = appendUint32(p, g.name)
+				p = appendWLString(p, g.iface)
+				p = appendUint32(p, g.version)
+				if err := writeWLMessage(conn, regID, 0, p); err != nil { // wl_registry.global
+					return err
+				}
+			}
+		}
+
+	case wlObjRegistry:
+		if opcode == 0 { // wl_registry.bind(name: u32, iface: string, version: u32, id: new_id)
+			name, iface, _, newID, ok := parseRegistryBind(payload)
+			if !ok || newID == 0 {
+				return nil
+			}
+			kind := resolveGlobalKind(name, iface)
+			objs[newID] = &wlObject{id: newID, kind: kind}
+			switch kind {
+			case wlObjShm:
+				// Broadcast ARGB8888 (0) and XRGB8888 (1)
+				if err := writeWLMessage(conn, newID, 0, encodeUint32(0)); err != nil {
+					return err
+				}
+				return writeWLMessage(conn, newID, 0, encodeUint32(1))
+			case wlObjOutput:
+				// wl_output.geometry(x, y, phys_w, phys_h, subpixel, make, model, transform)
+				var geom []byte
+				geom = appendUint32(geom, 0)
+				geom = appendUint32(geom, 0)
+				geom = appendUint32(geom, 140)
+				geom = appendUint32(geom, 80)
+				geom = appendUint32(geom, 0)
+				geom = appendWLString(geom, "AICL")
+				geom = appendWLString(geom, "DAC-Headless")
+				geom = appendUint32(geom, 0)
+				if err := writeWLMessage(conn, newID, 0, geom); err != nil {
+					return err
+				}
+				// wl_output.mode(flags=CURRENT|PREFERRED(3), width, height, refresh=60000 mHz)
+				var mode []byte
+				mode = appendUint32(mode, 3)
+				mode = appendUint32(mode, uint32(s.width))
+				mode = appendUint32(mode, uint32(s.height))
+				mode = appendUint32(mode, 60000)
+				if err := writeWLMessage(conn, newID, 1, mode); err != nil {
+					return err
+				}
+				// wl_output.scale(1) (opcode 3)
+				if err := writeWLMessage(conn, newID, 3, encodeUint32(1)); err != nil {
+					return err
+				}
+				// wl_output.done() (opcode 2)
+				return writeWLMessage(conn, newID, 2, nil)
+			case wlObjSeat:
+				// wl_seat.capabilities(POINTER|KEYBOARD = 3) (opcode 0)
+				if err := writeWLMessage(conn, newID, 0, encodeUint32(3)); err != nil {
+					return err
+				}
+				// wl_seat.name("seat0") (opcode 1)
+				return writeWLMessage(conn, newID, 1, appendWLString(nil, "seat0"))
+			}
+		}
+
+	case wlObjCompositor:
+		switch opcode {
+		case 0: // create_surface(id: new_id)
+			if len(payload) >= 4 {
+				id := binary.LittleEndian.Uint32(payload[0:4])
+				objs[id] = &wlObject{id: id, kind: wlObjSurface}
+			}
+		case 1: // create_region(id: new_id)
+			if len(payload) >= 4 {
+				id := binary.LittleEndian.Uint32(payload[0:4])
+				objs[id] = &wlObject{id: id, kind: wlObjRegion}
+			}
+		}
+
+	case wlObjSubcompositor:
+		switch opcode {
+		case 0: // destroy
+			delete(objs, objID)
+			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+		case 1: // get_subsurface(id: new_id, surface, parent)
+			if len(payload) >= 4 {
+				id := binary.LittleEndian.Uint32(payload[0:4])
+				objs[id] = &wlObject{id: id, kind: wlObjSubsurface}
+			}
+		}
+
+	case wlObjShm:
+		if opcode == 0 && len(payload) >= 4 { // create_pool(id: new_id, size: int32; fd via SCM_RIGHTS)
+			id := binary.LittleEndian.Uint32(payload[0:4])
+			objs[id] = &wlObject{id: id, kind: wlObjShmPool}
+		}
+
+	case wlObjShmPool:
+		switch opcode {
+		case 0: // create_buffer(id: new_id, ...)
+			if len(payload) >= 4 {
+				id := binary.LittleEndian.Uint32(payload[0:4])
+				objs[id] = &wlObject{id: id, kind: wlObjBuffer}
+			}
+		case 1: // destroy
+			delete(objs, objID)
+			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+		}
+
+	case wlObjBuffer:
+		if opcode == 0 { // destroy
+			delete(objs, objID)
+			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+		}
+
+	case wlObjXdgWmBase:
+		switch opcode {
+		case 0: // destroy
+			delete(objs, objID)
+			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+		case 1: // create_positioner(id: new_id)
+			if len(payload) >= 4 {
+				id := binary.LittleEndian.Uint32(payload[0:4])
+				objs[id] = &wlObject{id: id, kind: wlObjXdgPositioner}
+			}
+		case 2: // get_xdg_surface(id: new_id, surface: object)
+			if len(payload) >= 4 {
+				id := binary.LittleEndian.Uint32(payload[0:4])
+				objs[id] = &wlObject{id: id, kind: wlObjXdgSurface}
+			}
+		case 3: // pong(serial)
+			return nil
+		}
+
+	case wlObjXdgSurface:
+		switch opcode {
+		case 0: // destroy
+			delete(objs, objID)
+			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+		case 1: // get_toplevel(id: new_id)
+			if len(payload) < 4 {
+				return nil
+			}
+			topID := binary.LittleEndian.Uint32(payload[0:4])
+			objs[topID] = &wlObject{id: topID, kind: wlObjXdgToplevel}
+
+			// xdg_toplevel.configure(width, height, states=[ACTIVATED(4)]) (opcode 0)
+			var topCfg []byte
+			topCfg = appendUint32(topCfg, uint32(s.width))
+			topCfg = appendUint32(topCfg, uint32(s.height))
+			topCfg = appendUint32(topCfg, 4) // array byte length = 4 (1 x uint32)
+			topCfg = appendUint32(topCfg, 4) // XDG_TOPLEVEL_STATE_ACTIVATED = 4
+			if err := writeWLMessage(conn, topID, 0, topCfg); err != nil {
+				return err
+			}
+			// xdg_surface.configure(serial) (opcode 0)
+			return writeWLMessage(conn, objID, 0, encodeUint32(nextSerial()))
+		case 2: // get_popup(id: new_id, ...)
+			if len(payload) >= 4 {
+				id := binary.LittleEndian.Uint32(payload[0:4])
+				objs[id] = &wlObject{id: id, kind: wlObjXdgPopup}
+			}
+		case 4: // ack_configure(serial)
+			return nil
+		}
+
+	case wlObjXdgToplevel, wlObjXdgPopup, wlObjXdgPositioner, wlObjSubsurface, wlObjRegion:
+		if opcode == 0 { // destroy
+			delete(objs, objID)
+			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+		}
+
+	case wlObjSeat:
+		switch opcode {
+		case 0: // get_pointer(id)
+			if len(payload) >= 4 {
+				id := binary.LittleEndian.Uint32(payload[0:4])
+				objs[id] = &wlObject{id: id, kind: wlObjPointer}
+			}
+		case 1: // get_keyboard(id)
+			if len(payload) >= 4 {
+				id := binary.LittleEndian.Uint32(payload[0:4])
+				objs[id] = &wlObject{id: id, kind: wlObjKeyboard}
+			}
+		case 2: // get_touch(id)
+			if len(payload) >= 4 {
+				id := binary.LittleEndian.Uint32(payload[0:4])
+				objs[id] = &wlObject{id: id, kind: wlObjTouch}
+			}
+		}
+
+	case wlObjSurface:
+		switch opcode {
+		case 0: // destroy
+			delete(objs, objID)
+			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+		case 1: // attach(buffer: object, x: int32, y: int32)
+			if len(payload) >= 4 {
+				obj.pendingBuffer = binary.LittleEndian.Uint32(payload[0:4])
+			}
+		case 3: // frame(callback: new_id)
+			if len(payload) >= 4 {
+				cbID := binary.LittleEndian.Uint32(payload[0:4])
+				obj.pendingCallbacks = append(obj.pendingCallbacks, cbID)
+			}
+		case 6: // commit()
+			if obj.pendingBuffer != 0 {
+				bufID := obj.pendingBuffer
+				obj.pendingBuffer = 0
+				if _, ok := objs[bufID]; ok {
+					if err := writeWLMessage(conn, bufID, 0, nil); err != nil { // wl_buffer.release
+						return err
+					}
+				}
+			}
+			if len(obj.pendingCallbacks) > 0 {
+				nowMs := uint32(time.Now().UnixMilli())
+				cbs := obj.pendingCallbacks
+				obj.pendingCallbacks = nil
+				for _, cbID := range cbs {
+					if err := writeWLMessage(conn, cbID, 0, encodeUint32(nowMs)); err != nil { // wl_callback.done
+						return err
+					}
+					if err := writeWLMessage(conn, 1, 1, encodeUint32(cbID)); err != nil { // wl_display.delete_id
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func resolveGlobalKind(name uint32, iface string) wlObjKind {
+	for _, g := range defaultWaylandGlobals {
+		if g.iface == iface || (iface == "" && g.name == name) {
+			return g.kind
+		}
+	}
+	return wlObjUnknown
+}
+
+func parseRegistryBind(payload []byte) (name uint32, iface string, version uint32, newID uint32, ok bool) {
+	if len(payload) < 16 {
+		return 0, "", 0, 0, false
+	}
+	name = binary.LittleEndian.Uint32(payload[0:4])
+	strLen := int(binary.LittleEndian.Uint32(payload[4:8]))
+	if strLen <= 0 || strLen > 256 {
+		return 0, "", 0, 0, false
+	}
+	padded := (strLen + 3) &^ 3
+	off := 8 + padded
+	if len(payload) < off+8 {
+		return 0, "", 0, 0, false
+	}
+	rawStr := payload[8 : 8+strLen]
+	if len(rawStr) > 0 && rawStr[len(rawStr)-1] == 0 {
+		rawStr = rawStr[:len(rawStr)-1]
+	}
+	iface = string(rawStr)
+	version = binary.LittleEndian.Uint32(payload[off : off+4])
+	newID = binary.LittleEndian.Uint32(payload[off+4 : off+8])
+	return name, iface, version, newID, true
+}
+
+func writeWLMessage(conn *net.UnixConn, objID uint32, opcode uint16, payload []byte) error {
+	totalSize := 8 + len(payload)
+	if totalSize > 0xFFFF {
+		return fmt.Errorf("wayland message too large: %d", totalSize)
+	}
+	frame := make([]byte, totalSize)
+	binary.LittleEndian.PutUint32(frame[0:4], objID)
+	binary.LittleEndian.PutUint32(frame[4:8], (uint32(totalSize)<<16)|uint32(opcode))
+	copy(frame[8:], payload)
+	_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	_, err := conn.Write(frame)
+	return err
+}
+
+func encodeUint32(v uint32) []byte {
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], v)
+	return b[:]
+}
+
+func appendUint32(dst []byte, v uint32) []byte {
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], v)
+	return append(dst, b[:]...)
+}
+
+func appendWLString(dst []byte, s string) []byte {
+	strLen := len(s) + 1 // NUL-terminated
+	dst = appendUint32(dst, uint32(strLen))
+	dst = append(dst, s...)
+	dst = append(dst, 0)
+	for len(dst)%4 != 0 {
+		dst = append(dst, 0)
+	}
+	return dst
+}

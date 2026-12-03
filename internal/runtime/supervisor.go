@@ -692,7 +692,22 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	gpu := ProbeGPU(s.Probe, gpuOpts)
 	s.logf("[GPU] driver=%s hasKgsl=%v icd=%s reason=%s", gpu.DriverKind, gpu.HasKGSL, gpu.ICDPath, gpu.Reason)
 
+	ipcCtx, ipcCancel := context.WithCancel(ctx)
+	defer ipcCancel()
+
+	logicalW := cfg.Width
+	logicalH := cfg.Height
+	if logicalW <= 0 {
+		logicalW = 1280
+	}
+	if logicalH <= 0 {
+		logicalH = 720
+	}
+
 	var vulkanShimDir string
+	var xdgRuntimeDir string
+	var waylandDisplay string
+	var waylandStub *WaylandStub
 	if strings.TrimSpace(cfg.WinePrefixDir) != "" {
 		if err := EnsureWinePrefixLayout(cfg.WinePrefixDir); err != nil {
 			return nil, fmt.Errorf("ensure wineprefix layout: %w", err)
@@ -703,13 +718,38 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		} else {
 			vulkanShimDir = candidateShimDir
 		}
+		candidateXdg := filepath.Join(cfg.WinePrefixDir, ".xdg_runtime")
+		wlStub, wlErr := StartWaylandStub(ipcCtx, candidateXdg, DefaultWaylandDisplayName, logicalW, logicalH, func(e error) {
+			s.logf("[WAYLAND_STUB][WARN] %v", e)
+		})
+		if wlErr != nil {
+			s.logf("[WAYLAND_STUB][WARN] failed starting headless wayland stub: %v", wlErr)
+		} else {
+			waylandStub = wlStub
+			xdgRuntimeDir = candidateXdg
+			waylandDisplay = DefaultWaylandDisplayName
+			s.logf("[WAYLAND_STUB] listening on %s (%dx%d)", wlStub.SocketPath(), logicalW, logicalH)
+			defer func() {
+				if closeErr := waylandStub.Close(); closeErr != nil {
+					s.logf("[WAYLAND_STUB][WARN] close error: %v", closeErr)
+				}
+			}()
+		}
+	}
+
+	var selfLibDir string
+	if exePath, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exePath) != "" {
+		selfLibDir = filepath.Dir(exePath)
 	}
 
 	builtEnv, err := BuildBionicEnv(BionicEnvOptions{
-		Session:       cfg,
-		GPU:           gpu,
-		BaseEnv:       baseEnv,
-		VulkanShimDir: vulkanShimDir,
+		Session:        cfg,
+		GPU:            gpu,
+		BaseEnv:        baseEnv,
+		VulkanShimDir:  vulkanShimDir,
+		XDGRuntimeDir:  xdgRuntimeDir,
+		WaylandDisplay: waylandDisplay,
+		SelfLibDir:     selfLibDir,
 	})
 	if err != nil {
 		return nil, err
@@ -717,9 +757,6 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	for _, w := range builtEnv.Warnings {
 		s.logf("[WARN] %s", w)
 	}
-
-	ipcCtx, ipcCancel := context.WithCancel(ctx)
-	defer ipcCancel()
 
 	var displayBridge *DACDisplayServer
 	if cfg.DisplaySocketPath != "" {

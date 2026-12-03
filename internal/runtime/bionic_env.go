@@ -11,12 +11,15 @@ import (
 
 // BionicEnvOptions configures environment construction for Bionic Wine + FEX + DAC.
 type BionicEnvOptions struct {
-	Session       SessionConfig
-	GPU           GpuProbeResult
-	BaseEnv       map[string]string
-	WineDebug     string
-	DXVKHUD       string
-	VulkanShimDir string
+	Session        SessionConfig
+	GPU            GpuProbeResult
+	BaseEnv        map[string]string
+	WineDebug      string
+	DXVKHUD        string
+	VulkanShimDir  string
+	XDGRuntimeDir  string
+	WaylandDisplay string
+	SelfLibDir     string
 }
 
 // DefaultAndroidVulkanLoaderPath is the Android Bionic system Vulkan loader library path.
@@ -104,11 +107,14 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 	wineDllAarch64 := filepath.Join(wineLibDir, "wine", "aarch64-windows")
 	wineDllBase := filepath.Join(wineLibDir, "wine")
 
-	ldPrefixes := make([]string, 0, 3)
+	ldPrefixes := make([]string, 0, 4)
 	if shimDir := strings.TrimSpace(opts.VulkanShimDir); shimDir != "" {
 		ldPrefixes = append(ldPrefixes, filepath.Clean(shimDir))
 	}
 	ldPrefixes = append(ldPrefixes, wineLibDir, wineUnixLibDir)
+	if selfDir := strings.TrimSpace(opts.SelfLibDir); selfDir != "" {
+		ldPrefixes = append(ldPrefixes, filepath.Clean(selfDir))
+	}
 
 	env["WINEPREFIX"] = prefixDir
 	env["WINELOADER"] = filepath.Join(wineBinDir, "wine")
@@ -137,6 +143,12 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 	}
 	if strings.TrimSpace(env["LC_ALL"]) == "" {
 		env["LC_ALL"] = "C.UTF-8"
+	}
+	if xdgDir := strings.TrimSpace(opts.XDGRuntimeDir); xdgDir != "" {
+		env["XDG_RUNTIME_DIR"] = filepath.Clean(xdgDir)
+	}
+	if wlDisp := strings.TrimSpace(opts.WaylandDisplay); wlDisp != "" {
+		env["WAYLAND_DISPLAY"] = wlDisp
 	}
 
 	env["FEX_TSOENABLED"] = "1"
