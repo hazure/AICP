@@ -180,19 +180,19 @@
     {
       "id": "bionic_wine",
       "name": "AICP Bionic ARM64 Wine + FEX + DAC Runtime Bundle (via build-wine-bionic-arm64.yml)",
-      "version": "proton-11.0-3-20261201",
+      "version": "the412-v19-proton-11.0-3",
       "kind": "runtime_bundle",
       "required": false,
       "tolerant": true,
       "targetDir": "deps/bionic_wine",
       "archiveName": "wine-bionic-arm64.tar.gz",
-      "url": "https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-proton-11.0-3-r14/wine-bionic-arm64.tar.gz",
+      "url": "https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/wine-bionic-arm64.tar.gz",
       "mirrors": [
-        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-proton-11.0-3-r14/wine-bionic-arm64.tar.gz",
-        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-proton-11.0-3-r14/wine-bionic-arm64.tar.gz"
+        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/wine-bionic-arm64.tar.gz",
+        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/wine-bionic-arm64.tar.gz"
       ],
-      "sha256": "db9d130823ef90a9764d8feac7916ad5f12a496839dc637ff463e274f5868f2a",
-      "sizeBytes": 158349057,
+      "sha256": "09aa17c8af4198be486d1a8fa70cd99d98245c7b095947cd8c9ebf1733dbeba1",
+      "sizeBytes": 184451793,
       "expectedSha256Status": "verified_published_prerelease",
       "expectedOutputs": [
         "bin/wine",
@@ -202,17 +202,17 @@
       ],
       "metadataOnly": {
         "ciWorkflow": ".github/workflows/build-wine-bionic-arm64.yml",
-        "ciRunUrl": "https://github.com/hazure/AICP/actions/runs/46928242421",
+        "ciRunUrl": "https://github.com/hazure/AICP/actions/runs/47043381881",
         "ciArtifactName": "aicp-bionic-arm64-bundle",
-        "releaseTag": "wine-bionic-arm64-proton-11.0-3-r14",
-        "releaseUrl": "https://github.com/hazure/AICP/releases/tag/wine-bionic-arm64-proton-11.0-3-r14",
-        "upstreamUrl": "https://github.com/GameNative/proton-wine/releases/download/proton-11.0-3-20261201/proton-wine-11.0-3-arm64ec.wcp.xz",
-        "upstreamSha256": "8d7eb158257208c8d43eca999581916f472ce5117299958bc1dbfb6ea17806aa",
-        "upstreamSizeBytes": 89032580,
+        "releaseTag": "wine-bionic-arm64-the412-v19-r14",
+        "releaseUrl": "https://github.com/hazure/AICP/releases/tag/wine-bionic-arm64-the412-v19-r14",
+        "upstreamUrl": "https://github.com/The412Banner/winlator-contents/releases/download/bionic-layers-20261129-v19/proton-11.0-3-arm64ec.wcp",
+        "upstreamSha256": "bebf3122330d0df9ab98da3b9c79a9a5ac6af186e3e34f2fbc6e9f68eb4b0e04",
+        "upstreamSizeBytes": 117664240,
         "elfInterpreterVerified": "/system/bin/linker64",
         "ndkVersion": "r27c"
       },
-      "notes": "Verified pure Android Bionic ARM64EC Wine runtime repacked to root layout from GameNative/proton-wine (proton-11.0-3-20261201) via CI run 46928242421 and published as Pre-Release wine-bionic-arm64-proton-11.0-3-r14."
+      "notes": "Verified pure Android Bionic ARM64EC Wine runtime (The412Banner v19 with 39-bit Android kernel ARM64EC fix) repacked to root layout via CI run 47043381881 and published as Pre-Release wine-bionic-arm64-the412-v19-r14."
     },
     {
       "id": "dac_layer",
@@ -223,13 +223,13 @@
       "tolerant": true,
       "targetDir": "deps/dac_layer",
       "archiveName": "aicl-dac-arm64.tar.gz",
-      "url": "https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-proton-11.0-3-r14/aicl-dac-arm64.tar.gz",
+      "url": "https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/aicl-dac-arm64.tar.gz",
       "mirrors": [
-        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-proton-11.0-3-r14/aicl-dac-arm64.tar.gz",
-        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-proton-11.0-3-r14/aicl-dac-arm64.tar.gz"
+        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/aicl-dac-arm64.tar.gz",
+        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/aicl-dac-arm64.tar.gz"
       ],
-      "sha256": "b3b7e3483fbbc29849bf7182d314fb2da1c1bbc50f5fda15ef7c9405b056ee46",
-      "sizeBytes": 9775,
+      "sha256": "5903b64e2d3e49c963100f1f03b3a6b790f0508b9ba3b97118879a9a1b1f13e5",
+      "sizeBytes": 9773,
       "expectedSha256Status": "verified_published_prerelease",
       "expectedOutputs": [
         "libaicl_dac.so",
@@ -238,14 +238,14 @@
       ],
       "metadataOnly": {
         "ciWorkflow": ".github/workflows/build-wine-bionic-arm64.yml",
-        "ciRunUrl": "https://github.com/hazure/AICP/actions/runs/46928242421",
+        "ciRunUrl": "https://github.com/hazure/AICP/actions/runs/47043381881",
         "ciArtifactName": "aicp-bionic-arm64-bundle",
-        "releaseTag": "wine-bionic-arm64-proton-11.0-3-r14",
-        "releaseUrl": "https://github.com/hazure/AICP/releases/tag/wine-bionic-arm64-proton-11.0-3-r14",
+        "releaseTag": "wine-bionic-arm64-the412-v19-r14",
+        "releaseUrl": "https://github.com/hazure/AICP/releases/tag/wine-bionic-arm64-the412-v19-r14",
         "ndkVersion": "r27c",
         "apiLevel": 28
       },
-      "notes": "Verified Android NDK r27c API 28 Vulkan Implicit Layer archive built via CI run 46928242421 and published as Pre-Release wine-bionic-arm64-proton-11.0-3-r14."
+      "notes": "Verified Android NDK r27c API 28 Vulkan Implicit Layer archive built via CI run 47043381881 and published as Pre-Release wine-bionic-arm64-the412-v19-r14."
     }
   ]
 }
