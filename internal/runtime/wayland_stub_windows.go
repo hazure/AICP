@@ -21,5 +21,8 @@ func StartWaylandStub(_ context.Context, _, _ string, _, _ int, _ func(error)) (
 // SocketPath returns an empty string on Windows hosts.
 func (s *WaylandStub) SocketPath() string { return "" }
 
+// SetLogger is a no-op on Windows hosts.
+func (s *WaylandStub) SetLogger(_ func(string)) {}
+
 // Close is a no-op on Windows hosts.
 func (s *WaylandStub) Close() error { return nil }

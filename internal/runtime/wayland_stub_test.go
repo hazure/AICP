@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -269,4 +270,45 @@ func TestBuildBionicEnvIncludesWaylandAndSelfLibDir(t *testing.T) {
 	if !strings.Contains(built.EnvMap["LD_LIBRARY_PATH"], selfDir) {
 		t.Fatalf("expected LD_LIBRARY_PATH %q to contain selfLibDir %q", built.EnvMap["LD_LIBRARY_PATH"], selfDir)
 	}
+}
+
+func TestWaylandStubLogsClientConnectAndDisconnect(t *testing.T) {
+	runtimeDir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stub, err := StartWaylandStub(ctx, runtimeDir, DefaultWaylandDisplayName, 1280, 720, nil)
+	if err != nil {
+		t.Fatalf("StartWaylandStub failed: %v", err)
+	}
+	defer func() { _ = stub.Close() }()
+
+	var mu sync.Mutex
+	var logs []string
+	stub.SetLogger(func(msg string) {
+		mu.Lock()
+		logs = append(logs, msg)
+		mu.Unlock()
+	})
+
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: stub.SocketPath(), Net: "unix"})
+	if err != nil {
+		t.Fatalf("DialUnix failed: %v", err)
+	}
+	_ = conn.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		joined := strings.Join(logs, "\n")
+		mu.Unlock()
+		if strings.Contains(joined, "[WAYLAND_STUB] client connected") &&
+			strings.Contains(joined, "[WAYLAND_STUB] client disconnected") {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	t.Fatalf("expected client connected & disconnected logs, got: %v", logs)
 }

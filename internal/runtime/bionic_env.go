@@ -20,6 +20,7 @@ type BionicEnvOptions struct {
 	XDGRuntimeDir  string
 	WaylandDisplay string
 	SelfLibDir     string
+	ExtraLibsDir   string
 }
 
 // DefaultAndroidVulkanLoaderPath is the Android Bionic system Vulkan loader library path.
@@ -60,9 +61,10 @@ func EnsureVulkanShimDir(shimDir, targetLib string) (string, error) {
 
 // BuiltBionicEnv holds the sanitized, proot-free environment map and slice for exec.
 type BuiltBionicEnv struct {
-	EnvMap   map[string]string `json:"envMap"`
-	EnvSlice []string          `json:"-"`
-	Warnings []string          `json:"warnings,omitempty"`
+	EnvMap         map[string]string `json:"envMap"`
+	EnvSlice       []string          `json:"-"`
+	Warnings       []string          `json:"warnings,omitempty"`
+	DisplayCleared bool              `json:"displayCleared"`
 }
 
 // BuildBionicEnv builds a pure Bionic Wine + FEX + DAC environment, completely stripping
@@ -107,13 +109,20 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 	wineDllAarch64 := filepath.Join(wineLibDir, "wine", "aarch64-windows")
 	wineDllBase := filepath.Join(wineLibDir, "wine")
 
-	ldPrefixes := make([]string, 0, 4)
+	ldPrefixes := make([]string, 0, 5)
 	if shimDir := strings.TrimSpace(opts.VulkanShimDir); shimDir != "" {
 		ldPrefixes = append(ldPrefixes, filepath.Clean(shimDir))
 	}
 	ldPrefixes = append(ldPrefixes, wineLibDir, wineUnixLibDir)
 	if selfDir := strings.TrimSpace(opts.SelfLibDir); selfDir != "" {
 		ldPrefixes = append(ldPrefixes, filepath.Clean(selfDir))
+	}
+	extraLibsDir := strings.TrimSpace(opts.ExtraLibsDir)
+	if extraLibsDir == "" && opts.Session.ExtraEnv != nil {
+		extraLibsDir = strings.TrimSpace(opts.Session.ExtraEnv["AICL_EXTRA_LIBS_DIR"])
+	}
+	if extraLibsDir != "" {
+		ldPrefixes = append(ldPrefixes, filepath.Clean(extraLibsDir))
 	}
 
 	env["WINEPREFIX"] = prefixDir
@@ -225,15 +234,20 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 		env[trimmedKey] = v
 	}
 
+	// Explicitly ensure X11 DISPLAY is absent so Wine selects winewayland.drv.
+	delete(env, "DISPLAY")
+	_, stillHasDisplay := env["DISPLAY"]
+
 	slice := make([]string, 0, len(env))
 	for k, v := range env {
 		slice = append(slice, k+"="+v)
 	}
 
 	return &BuiltBionicEnv{
-		EnvMap:   env,
-		EnvSlice: slice,
-		Warnings: warnings,
+		EnvMap:         env,
+		EnvSlice:       slice,
+		Warnings:       warnings,
+		DisplayCleared: !stillHasDisplay,
 	}, nil
 }
 
@@ -243,7 +257,7 @@ func isStrippedLegacyEnvKey(key string) bool {
 		return true
 	}
 	switch upper {
-	case "LD_PRELOAD", "GLIBC_TUNABLES", "GCONV_PATH", "FEX_ROOTFS":
+	case "DISPLAY", "LD_PRELOAD", "GLIBC_TUNABLES", "GCONV_PATH", "FEX_ROOTFS":
 		return true
 	default:
 		return false

@@ -726,6 +726,9 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 			s.logf("[WAYLAND_STUB][WARN] failed starting headless wayland stub: %v", wlErr)
 		} else {
 			waylandStub = wlStub
+			wlStub.SetLogger(func(msg string) {
+				s.logf("%s", msg)
+			})
 			xdgRuntimeDir = candidateXdg
 			waylandDisplay = DefaultWaylandDisplayName
 			s.logf("[WAYLAND_STUB] listening on %s (%dx%d)", wlStub.SocketPath(), logicalW, logicalH)
@@ -741,6 +744,18 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	if exePath, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exePath) != "" {
 		selfLibDir = filepath.Dir(exePath)
 	}
+	var extraLibsDir string
+	if cfg.ExtraEnv != nil {
+		if candidate := strings.TrimSpace(cfg.ExtraEnv["AICL_EXTRA_LIBS_DIR"]); candidate != "" {
+			extraLibsDir = candidate
+		}
+	}
+	if extraLibsDir == "" && strings.TrimSpace(cfg.WinePrefixDir) != "" {
+		candidate := filepath.Join(filepath.Dir(filepath.Clean(cfg.WinePrefixDir)), "extra_libs")
+		if info, statErr := os.Stat(candidate); statErr == nil && info.IsDir() {
+			extraLibsDir = candidate
+		}
+	}
 
 	builtEnv, err := BuildBionicEnv(BionicEnvOptions{
 		Session:        cfg,
@@ -750,6 +765,7 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		XDGRuntimeDir:  xdgRuntimeDir,
 		WaylandDisplay: waylandDisplay,
 		SelfLibDir:     selfLibDir,
+		ExtraLibsDir:   extraLibsDir,
 	})
 	if err != nil {
 		return nil, err
@@ -757,6 +773,7 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	for _, w := range builtEnv.Warnings {
 		s.logf("[WARN] %s", w)
 	}
+	s.logf("[WAYLAND][ENV] displayCleared=%v ldLibraryPath=%s", builtEnv.DisplayCleared, builtEnv.EnvMap["LD_LIBRARY_PATH"])
 
 	var displayBridge *DACDisplayServer
 	if cfg.DisplaySocketPath != "" {
@@ -904,6 +921,12 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		s.logf("[FEX][REG][WARN] ensure FEX registry failed: %v", regErr)
 	} else {
 		s.logf("[FEX][REG] ensured Wow64 amd64/x86 FEX registry entries (changed=%v)", regChanged)
+	}
+
+	if wlRegChanged, wlRegErr := EnsureWaylandDriverRegistry(cfg.WinePrefixDir); wlRegErr != nil {
+		s.logf("[WAYLAND][REG][WARN] ensure Wayland graphics driver registry failed: %v", wlRegErr)
+	} else {
+		s.logf("[WAYLAND][REG] ensured [Software\\\\Wine\\\\Drivers] Graphics=wayland in user.reg (changed=%v)", wlRegChanged)
 	}
 
 	dxvkReport, err := MountDXVK(cfg.DXVKDir, cfg.WinePrefixDir, cfg.DXVKDLLs)

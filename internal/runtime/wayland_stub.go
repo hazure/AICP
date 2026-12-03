@@ -31,11 +31,13 @@ type WaylandStub struct {
 	listener   *net.UnixListener
 	onErr      func(error)
 
-	mu        sync.Mutex
-	conns     map[*net.UnixConn]struct{}
-	closed    bool
-	closeOnce sync.Once
-	wg        sync.WaitGroup
+	mu           sync.Mutex
+	onLog        func(string)
+	nextClientID uint64
+	conns        map[*net.UnixConn]struct{}
+	closed       bool
+	closeOnce    sync.Once
+	wg           sync.WaitGroup
 }
 
 // StartWaylandStub creates runtimeDir (0700), binds a Unix SOCK_STREAM socket at
@@ -94,6 +96,22 @@ func StartWaylandStub(ctx context.Context, runtimeDir, displayName string, width
 // SocketPath returns the bound Unix socket path.
 func (s *WaylandStub) SocketPath() string { return s.socketPath }
 
+// SetLogger configures an optional diagnostic logger for client connection lifecycle events.
+func (s *WaylandStub) SetLogger(fn func(string)) {
+	s.mu.Lock()
+	s.onLog = fn
+	s.mu.Unlock()
+}
+
+func (s *WaylandStub) logf(format string, args ...any) {
+	s.mu.Lock()
+	fn := s.onLog
+	s.mu.Unlock()
+	if fn != nil {
+		fn(fmt.Sprintf(format, args...))
+	}
+}
+
 // Close stops accepting new clients, closes all active client connections, and removes the socket.
 func (s *WaylandStub) Close() error {
 	var closeErr error
@@ -144,11 +162,15 @@ func (s *WaylandStub) acceptLoop() {
 			_ = conn.Close()
 			return
 		}
+		s.nextClientID++
+		clientID := s.nextClientID
 		s.conns[conn] = struct{}{}
+		active := len(s.conns)
 		s.mu.Unlock()
 
+		s.logf("[WAYLAND_STUB] client connected (id=%d active=%d)", clientID, active)
 		s.wg.Add(1)
-		go s.serveClient(conn)
+		go s.serveClient(conn, clientID)
 	}
 }
 
@@ -202,13 +224,15 @@ var defaultWaylandGlobals = []wlGlobalDef{
 	{name: 6, iface: "wl_seat", version: 5, kind: wlObjSeat},
 }
 
-func (s *WaylandStub) serveClient(conn *net.UnixConn) {
+func (s *WaylandStub) serveClient(conn *net.UnixConn, clientID uint64) {
 	defer s.wg.Done()
 	defer func() {
 		s.mu.Lock()
 		delete(s.conns, conn)
+		active := len(s.conns)
 		s.mu.Unlock()
 		_ = conn.Close()
+		s.logf("[WAYLAND_STUB] client disconnected (id=%d active=%d)", clientID, active)
 	}()
 
 	objs := map[uint32]*wlObject{
