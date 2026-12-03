@@ -367,6 +367,49 @@ func TestMountFEXDLLsRecursiveAndIdempotent(t *testing.T) {
 		t.Fatalf("expected idempotent second pass (copied=0 skipped=4), got copied=%d skipped=%d",
 			report2.CopiedCount, report2.SkippedCount)
 	}
+
+	// Third pass: replace source with new FEXCore payload (different size & hash) + add unixlib .so -> MUST force overwrite & chmod 0755
+	if err := os.WriteFile(filepath.Join(arm64SrcDir, "libarm64ecfex.dll"), []byte("MZ-NEW-FEXCORE-2611.1-ARM64EC"), 0o644); err != nil {
+		t.Fatalf("overwrite arm64ec src: %v", err)
+	}
+	unixSrcDir := filepath.Join(fexDir, "aarch64-unix")
+	if err := os.MkdirAll(unixSrcDir, 0o755); err != nil {
+		t.Fatalf("mkdir unix src: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(unixSrcDir, "libarm64ecfex.so"), []byte("\x7fELF-ARM64EC-SO"), 0o644); err != nil {
+		t.Fatalf("write libarm64ecfex.so: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(unixSrcDir, "libwow64fex.so"), []byte("\x7fELF-WOW64-SO"), 0o644); err != nil {
+		t.Fatalf("write libwow64fex.so: %v", err)
+	}
+
+	report3, err := MountFEXDLLs(fexDir, prefixDir, wineDir)
+	if err != nil {
+		t.Fatalf("MountFEXDLLs third pass failed: %v", err)
+	}
+	if report3.CopiedCount != 4 {
+		t.Fatalf("expected 4 copies (2 overwritten arm64ec dlls + 2 unixlib .so), got copied=%d skipped=%d",
+			report3.CopiedCount, report3.SkippedCount)
+	}
+	if len(report3.MountedUnixLibs) != 2 {
+		t.Fatalf("expected 2 mounted unixlibs, got %v", report3.MountedUnixLibs)
+	}
+	updatedSys32, err := os.ReadFile(filepath.Join(prefixDir, "drive_c", "windows", "system32", "libarm64ecfex.dll"))
+	if err != nil || string(updatedSys32) != "MZ-NEW-FEXCORE-2611.1-ARM64EC" {
+		t.Fatalf("expected stale system32 DLL to be overwritten, got %q err=%v", string(updatedSys32), err)
+	}
+	if runtime.GOOS != "windows" {
+		for _, so := range []string{"libarm64ecfex.so", "libwow64fex.so"} {
+			soPath := filepath.Join(wineDir, "lib", "wine", "aarch64-unix", so)
+			info, statErr := os.Stat(soPath)
+			if statErr != nil {
+				t.Fatalf("expected mounted unixlib at %s, err=%v", soPath, statErr)
+			}
+			if info.Mode().Perm()&0o111 == 0 {
+				t.Fatalf("expected unixlib %s to be executable (0755), got %o", soPath, info.Mode().Perm())
+			}
+		}
+	}
 }
 
 type fakeSeqRunner struct {

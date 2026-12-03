@@ -109,18 +109,23 @@ type DXVKMountReport struct {
 	SysWOW64Dir  string `json:"syswow64Dir,omitempty"`
 }
 
-// FEXMountReport summarizes idempotent ARM64EC/WoW64 FEX DLL mounting into system32
-// and optional `<wineDir>/lib/wine/aarch64-windows`.
+// FEXMountReport summarizes idempotent ARM64EC/WoW64 FEX DLL and optional unixlib mounting
+// into system32, `<wineDir>/lib/wine/aarch64-windows`, and `<wineDir>/lib/wine/aarch64-unix`.
 type FEXMountReport struct {
-	CopiedCount    int      `json:"copiedCount"`
-	SkippedCount   int      `json:"skippedCount"`
-	MountedDLLs    []string `json:"mountedDlls,omitempty"`
-	System32Dir    string   `json:"system32Dir"`
-	WineAarch64Dir string   `json:"wineAarch64Dir,omitempty"`
+	CopiedCount     int      `json:"copiedCount"`
+	SkippedCount    int      `json:"skippedCount"`
+	MountedDLLs     []string `json:"mountedDlls,omitempty"`
+	MountedUnixLibs []string `json:"mountedUnixLibs,omitempty"`
+	System32Dir     string   `json:"system32Dir"`
+	WineAarch64Dir  string   `json:"wineAarch64Dir,omitempty"`
+	WineUnixDir     string   `json:"wineUnixDir,omitempty"`
 }
 
 // DefaultFEXDLLNames lists the ARM64EC and WoW64 FEX emulator PE DLLs required by Bionic Wine.
 var DefaultFEXDLLNames = []string{"libarm64ecfex.dll", "libwow64fex.dll"}
+
+// DefaultFEXUnixLibNames lists optional Bionic unixlib shared objects paired with FEXCore.
+var DefaultFEXUnixLibNames = []string{"libarm64ecfex.so", "libwow64fex.so"}
 
 // LaunchResult summarizes a completed or stopped Bionic Wine runtime session.
 type LaunchResult struct {
@@ -374,9 +379,9 @@ func HasConvergedPrefix(prefixDir string) bool {
 }
 
 // MountFEXDLLs recursively scans fexDir (root and common subdirs such as
-// `lib/wine/aarch64-windows`, `system32`, etc.) for `libarm64ecfex.dll` and
-// `libwow64fex.dll`, idempotently copying found DLLs via streaming SHA-256 + atomic write
-// into `<prefix>/drive_c/windows/system32/` and writable `<wineDir>/lib/wine/aarch64-windows/`.
+// `lib/wine/aarch64-windows`, `system32`, `aarch64-unix`, etc.) for `libarm64ecfex.dll`
+// and `libwow64fex.dll` (plus optional `libarm64ecfex.so` / `libwow64fex.so`), comparing
+// both file size and streaming SHA-256 and forcing atomic overwrite whenever mismatched.
 func MountFEXDLLs(fexDir, winePrefixDir, wineRuntimeDir string) (FEXMountReport, error) {
 	system32Dir := filepath.Join(winePrefixDir, "drive_c", "windows", "system32")
 	report := FEXMountReport{System32Dir: system32Dir}
@@ -395,10 +400,15 @@ func MountFEXDLLs(fexDir, winePrefixDir, wineRuntimeDir string) (FEXMountReport,
 		return report, nil
 	}
 
-	sources := make(map[string]string, len(DefaultFEXDLLNames))
-	wantLower := make(map[string]string, len(DefaultFEXDLLNames))
+	dllSources := make(map[string]string, len(DefaultFEXDLLNames))
+	wantDllLower := make(map[string]string, len(DefaultFEXDLLNames))
 	for _, dll := range DefaultFEXDLLNames {
-		wantLower[strings.ToLower(dll)] = dll
+		wantDllLower[strings.ToLower(dll)] = dll
+	}
+	unixSources := make(map[string]string, len(DefaultFEXUnixLibNames))
+	wantUnixLower := make(map[string]string, len(DefaultFEXUnixLibNames))
+	for _, so := range DefaultFEXUnixLibNames {
+		wantUnixLower[strings.ToLower(so)] = so
 	}
 
 	walkErr := filepath.WalkDir(cleanedFex, func(path string, d fs.DirEntry, walkErr error) error {
@@ -408,9 +418,14 @@ func MountFEXDLLs(fexDir, winePrefixDir, wineRuntimeDir string) (FEXMountReport,
 		if d.IsDir() {
 			return nil
 		}
-		if canonical, ok := wantLower[strings.ToLower(d.Name())]; ok {
-			if _, exists := sources[canonical]; !exists {
-				sources[canonical] = path
+		lowerName := strings.ToLower(d.Name())
+		if canonical, ok := wantDllLower[lowerName]; ok {
+			if _, exists := dllSources[canonical]; !exists {
+				dllSources[canonical] = path
+			}
+		} else if canonical, ok := wantUnixLower[lowerName]; ok {
+			if _, exists := unixSources[canonical]; !exists {
+				unixSources[canonical] = path
 			}
 		}
 		return nil
@@ -418,7 +433,7 @@ func MountFEXDLLs(fexDir, winePrefixDir, wineRuntimeDir string) (FEXMountReport,
 	if walkErr != nil {
 		return report, fmt.Errorf("scan fex dir %s: %w", cleanedFex, walkErr)
 	}
-	if len(sources) == 0 {
+	if len(dllSources) == 0 && len(unixSources) == 0 {
 		return report, nil
 	}
 
@@ -427,37 +442,54 @@ func MountFEXDLLs(fexDir, winePrefixDir, wineRuntimeDir string) (FEXMountReport,
 	}
 
 	var wineAarch64Dir string
+	var wineUnixDir string
 	if strings.TrimSpace(wineRuntimeDir) != "" {
-		candidate := filepath.Join(wineRuntimeDir, "lib", "wine", "aarch64-windows")
-		if mkErr := os.MkdirAll(candidate, 0o755); mkErr == nil {
-			wineAarch64Dir = candidate
+		candidateWin := filepath.Join(wineRuntimeDir, "lib", "wine", "aarch64-windows")
+		if mkErr := os.MkdirAll(candidateWin, 0o755); mkErr == nil {
+			wineAarch64Dir = candidateWin
+		}
+		candidateUnix := filepath.Join(wineRuntimeDir, "lib", "wine", "aarch64-unix")
+		if mkErr := os.MkdirAll(candidateUnix, 0o755); mkErr == nil {
+			wineUnixDir = candidateUnix
 		}
 	}
 
-	copyIfChanged := func(srcPath, dstDir, name string) (bool, error) {
+	copyIfChanged := func(srcPath, dstDir, name string, mode os.FileMode) (bool, error) {
 		dstPath := filepath.Join(dstDir, name)
+		srcInfo, statSrcErr := os.Stat(srcPath)
+		if statSrcErr != nil {
+			return false, fmt.Errorf("stat fex source %s: %w", srcPath, statSrcErr)
+		}
 		srcHash, hashErr := streamFileSHA256(srcPath)
 		if hashErr != nil {
 			return false, fmt.Errorf("hash fex source %s: %w", srcPath, hashErr)
 		}
-		if _, statErr := os.Stat(dstPath); statErr == nil {
+		if dstInfo, statErr := os.Stat(dstPath); statErr == nil && !dstInfo.IsDir() && dstInfo.Size() == srcInfo.Size() {
 			dstHash, dstHashErr := streamFileSHA256(dstPath)
 			if dstHashErr == nil && dstHash == srcHash {
+				if mode != 0 {
+					_ = os.Chmod(dstPath, mode)
+				}
 				return false, nil
 			}
 		}
 		if copyErr := atomicCopyFile(srcPath, dstPath); copyErr != nil {
 			return false, fmt.Errorf("atomic mount fex %s into %s: %w", name, dstDir, copyErr)
 		}
+		if mode != 0 {
+			if chmodErr := os.Chmod(dstPath, mode); chmodErr != nil {
+				return false, fmt.Errorf("chmod %o on %s: %w", mode, dstPath, chmodErr)
+			}
+		}
 		return true, nil
 	}
 
 	for _, dllName := range DefaultFEXDLLNames {
-		srcPath, ok := sources[dllName]
+		srcPath, ok := dllSources[dllName]
 		if !ok {
 			continue
 		}
-		copied, copyErr := copyIfChanged(srcPath, system32Dir, dllName)
+		copied, copyErr := copyIfChanged(srcPath, system32Dir, dllName, 0)
 		if copyErr != nil {
 			return report, copyErr
 		}
@@ -469,7 +501,7 @@ func MountFEXDLLs(fexDir, winePrefixDir, wineRuntimeDir string) (FEXMountReport,
 		report.MountedDLLs = append(report.MountedDLLs, dllName)
 
 		if wineAarch64Dir != "" {
-			copiedWine, wineCopyErr := copyIfChanged(srcPath, wineAarch64Dir, dllName)
+			copiedWine, wineCopyErr := copyIfChanged(srcPath, wineAarch64Dir, dllName, 0)
 			if wineCopyErr == nil {
 				report.WineAarch64Dir = wineAarch64Dir
 				if copiedWine {
@@ -477,6 +509,26 @@ func MountFEXDLLs(fexDir, winePrefixDir, wineRuntimeDir string) (FEXMountReport,
 				} else {
 					report.SkippedCount++
 				}
+			}
+		}
+	}
+
+	if wineUnixDir != "" {
+		for _, soName := range DefaultFEXUnixLibNames {
+			srcPath, ok := unixSources[soName]
+			if !ok {
+				continue
+			}
+			copiedUnix, unixCopyErr := copyIfChanged(srcPath, wineUnixDir, soName, 0o755)
+			if unixCopyErr != nil {
+				return report, unixCopyErr
+			}
+			report.WineUnixDir = wineUnixDir
+			report.MountedUnixLibs = append(report.MountedUnixLibs, soName)
+			if copiedUnix {
+				report.CopiedCount++
+			} else {
+				report.SkippedCount++
 			}
 		}
 	}
@@ -746,13 +798,15 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	if err != nil {
 		return nil, err
 	}
-	if len(fexReport.MountedDLLs) > 0 {
-		s.logf("[FEX] mounted=%s copied=%d skipped=%d system32=%s wineAarch64=%s",
+	if len(fexReport.MountedDLLs) > 0 || len(fexReport.MountedUnixLibs) > 0 {
+		s.logf("[FEX] mountedDlls=%s mountedUnixLibs=%s copied=%d skipped=%d system32=%s wineAarch64=%s wineUnix=%s",
 			strings.Join(fexReport.MountedDLLs, ","),
+			strings.Join(fexReport.MountedUnixLibs, ","),
 			fexReport.CopiedCount,
 			fexReport.SkippedCount,
 			fexReport.System32Dir,
-			fexReport.WineAarch64Dir)
+			fexReport.WineAarch64Dir,
+			fexReport.WineUnixDir)
 	}
 
 	prefixInit, err := s.InitPrefix(ctx, cfg, builtEnv.EnvSlice)

@@ -77,20 +77,20 @@
     },
     {
       "id": "wine-fex-dlls",
-      "name": "Hangover Upstream FEX ARM64EC / WoW64 PE DLL Fallback",
-      "version": "hangover-11.16",
+      "name": "The412Banner FEXCore ARM64EC / WoW64 PE DLL Bundle (FEXCore-2611.1-PPA)",
+      "version": "FEXCore-2611.1-PPA",
       "kind": "archive_extract",
       "required": false,
       "tolerant": true,
-      "targetDir": "deps/wine",
-      "archiveName": "hangover_11.16_dlls.tar",
-      "url": "https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_dlls.tar",
+      "targetDir": "deps/fex",
+      "archiveName": "fexcore-bionic-arm64.tar.gz",
+      "url": "https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/fexcore-bionic-arm64.tar.gz",
       "mirrors": [
-        "https://ghfast.top/https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_dlls.tar",
-        "https://gh-proxy.com/https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_dlls.tar"
+        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/fexcore-bionic-arm64.tar.gz",
+        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/fexcore-bionic-arm64.tar.gz"
       ],
-      "sha256": "645bcdf861db157b9057854c98797cedb477a00723429a1b996450dfb28fc6d2",
-      "sizeBytes": 30126080,
+      "sha256": "07acea4c7ea914fbefe54be0858fa4a4f9d8e6ca93766bd02168af1c36656ffb",
+      "sizeBytes": 2779940,
       "extractBasenames": [
         "libarm64ecfex.dll",
         "libwow64fex.dll"
@@ -101,22 +101,10 @@
         "libwow64fex.dll"
       ],
       "metadataOnly": {
-        "officialSourceRepo": "https://github.com/AndreRH/hangover/releases/tag/hangover-11.16",
-        "fullLinuxArm64Packages": [
-          {
-            "distro": "ubuntu24.04_noble_arm64",
-            "url": "https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_ubuntu2404_noble_arm64.tar",
-            "sha256": "94611dad2b23978d35825a018c81b3947caaec174aa04c052849d37bc6a39e72",
-            "sizeBytes": 307138560
-          },
-          {
-            "distro": "debian12_bookworm_arm64",
-            "url": "https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_debian12_bookworm_arm64.tar",
-            "sha256": "dd7373202a168b7200cc36627a25b588511f3783756c2661bf4c022be8380aa8",
-            "sizeBytes": 293027840
-          }
-        ],
-        "notes": "Immediate standalone FEX ARM64EC/WoW64 PE DLL bundle (~28.7 MiB) verified independently while awaiting custom CI release or alongside system container Wine."
+        "officialSourceRepo": "https://github.com/The412Banner/Nightlies/releases/tag/FEXCore-2611.1",
+        "upstreamUrl": "https://github.com/The412Banner/Nightlies/releases/download/FEXCore-2611.1/FEXCore-2611.1-PPA.wcp",
+        "releaseTag": "wine-bionic-arm64-the412-v19-r14",
+        "notes": "Repacked pure PE DLL FEXCore-2611.1-PPA (Launchpad fex-emu-wine 2611.1~3-2~j) paired with The412Banner v19 Bionic ARM64EC Proton 11.0-3. Selected pure PE edition because unixlib .so in PPA-unix requires libc++_shared.so which is absent on stock Android /system/lib64."
       }
     },
     {
