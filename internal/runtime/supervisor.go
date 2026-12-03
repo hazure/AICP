@@ -857,6 +857,14 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 			autoBridge = bridge
 			defer s.Registry.UnregisterInputSink(autoBridge.ID())
 		}
+		if waylandStub != nil {
+			wlInputSink := NewWaylandInputSink("wayland-input-"+cfg.SessionID, waylandStub)
+			if regErr := s.Registry.RegisterInputSink(wlInputSink); regErr != nil {
+				s.logf("[WAYLAND_INPUT][WARN] register wayland input sink failed: %v", regErr)
+			} else {
+				defer s.Registry.UnregisterInputSink(wlInputSink.ID())
+			}
+		}
 		inputServer, err = StartDACInputServer(ipcCtx, cfg.InputSocketPath, s.Registry, func(e error) {
 			s.logf("[DAC_INPUT][WARN] %v", e)
 		})
@@ -880,6 +888,7 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	}
 
 	wineserverBin := filepath.Join(cfg.WineRuntimeDir, "bin", "wineserver")
+	s.cleanupStaleWineserver(ctx, wineserverBin, cfg.WinePrefixDir, builtEnv.EnvSlice)
 	wsOutR, wsOutW := io.Pipe()
 	wsErrR, wsErrW := io.Pipe()
 	var wsStreamWG sync.WaitGroup
@@ -1143,6 +1152,42 @@ func (s *Supervisor) streamLines(tag string, r io.Reader, wg *sync.WaitGroup) {
 func (s *Supervisor) logf(format string, args ...any) {
 	if s.Emitter != nil {
 		s.Emitter.Logf(format, args...)
+	}
+}
+
+// cleanupStaleWineserver attempts to kill any orphaned wineserver for the same WINEPREFIX
+// with a bounded 2-second timeout. Failures are logged and never block session startup.
+func (s *Supervisor) cleanupStaleWineserver(ctx context.Context, wineserverBin, winePrefixDir string, env []string) {
+	cleanCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	proc, err := s.Runner.Start(cleanCtx, CommandSpec{
+		Path:   wineserverBin,
+		Args:   []string{"-k"},
+		Dir:    winePrefixDir,
+		Env:    env,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	})
+	if err != nil {
+		s.logf("[WINESERVER] cleanup wineserver -k skipped (start err=%v)", err)
+		return
+	}
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- proc.Wait()
+	}()
+	select {
+	case waitErr := <-waitCh:
+		if waitErr != nil {
+			s.logf("[WINESERVER] cleanup wineserver -k finished (err=%v; non-blocking)", waitErr)
+			return
+		}
+		s.logf("[WINESERVER] cleanup terminated stale wineserver for prefix=%s", winePrefixDir)
+	case <-cleanCtx.Done():
+		_ = proc.Kill()
+		<-waitCh
+		s.logf("[WINESERVER] cleanup wineserver -k timed out after 2s (non-blocking)")
 	}
 }
 

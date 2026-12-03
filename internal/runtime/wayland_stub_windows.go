@@ -46,8 +46,23 @@ func (s *WaylandStub) SocketPath() string { return "" }
 // SetLogger is a no-op on Windows hosts.
 func (s *WaylandStub) SetLogger(_ func(string)) {}
 
+// WaylandButtonLeft is the Linux input event code for the primary mouse button (BTN_LEFT).
+const WaylandButtonLeft uint32 = 0x110
+
 // SetShmFrameHandler is a no-op on Windows hosts.
 func (s *WaylandStub) SetShmFrameHandler(_ func(WaylandShmFrame) error) {}
+
+// LogicalSize returns the default logical dimensions on Windows hosts.
+func (s *WaylandStub) LogicalSize() (int, int) { return 1280, 720 }
+
+// InjectPointerMove is a no-op on Windows hosts.
+func (s *WaylandStub) InjectPointerMove(_, _ float64) error { return nil }
+
+// InjectPointerButton is a no-op on Windows hosts.
+func (s *WaylandStub) InjectPointerButton(_ uint32, _ bool, _, _ float64) error { return nil }
+
+// InjectKey is a no-op on Windows hosts.
+func (s *WaylandStub) InjectKey(_ uint32, _ bool) error { return nil }
 
 // Close is a no-op on Windows hosts.
 func (s *WaylandStub) Close() error { return nil }

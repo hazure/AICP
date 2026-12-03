@@ -36,7 +36,7 @@ func TestSupervisorRealSubprocessCancelAndFreshPrefixNoDeadlock(t *testing.T) {
 		t.Fatalf("write exe: %v", err)
 	}
 
-	wsScript := "#!/bin/sh\nwhile true; do sleep 1; done\n"
+	wsScript := "#!/bin/sh\nif [ \"$1\" = \"-k\" ]; then exit 0; fi\nwhile true; do sleep 1; done\n"
 	wineScript := "#!/bin/sh\nif [ \"$1\" = \"wineboot\" ]; then\n  touch \"$WINEPREFIX/.update-timestamp\" \"$WINEPREFIX/system.reg\"\n  exit 0\nfi\nsleep 10\n"
 	if err := os.WriteFile(filepath.Join(binDir, "wineserver"), []byte(wsScript), 0o755); err != nil {
 		t.Fatalf("write wineserver: %v", err)
@@ -102,7 +102,7 @@ func TestSupervisorNormalExitClosesOpenProducerAndInputConnsAndEmitsDisplayEvent
 	dispSock := filepath.Join(root, "d.sock")
 	inSock := filepath.Join(root, "i.sock")
 
-	wsScript := "#!/bin/sh\nwhile true; do sleep 1; done\n"
+	wsScript := "#!/bin/sh\nif [ \"$1\" = \"-k\" ]; then exit 0; fi\nwhile true; do sleep 1; done\n"
 	wineScript := "#!/bin/sh\nif [ \"$1\" = \"wineboot\" ]; then\n  touch \"$WINEPREFIX/.update-timestamp\" \"$WINEPREFIX/system.reg\"\n  exit 0\nfi\nsleep 0.4\nexit 0\n"
 	if err := os.WriteFile(filepath.Join(binDir, "wineserver"), []byte(wsScript), 0o755); err != nil {
 		t.Fatalf("write wineserver: %v", err)

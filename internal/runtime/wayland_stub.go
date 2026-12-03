@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -19,6 +20,9 @@ import (
 
 // DefaultWaylandDisplayName is the default Wayland socket name exposed to Bionic Wine.
 const DefaultWaylandDisplayName = "wayland-0"
+
+// WaylandButtonLeft is the Linux input event code for the primary mouse button (BTN_LEFT).
+const WaylandButtonLeft uint32 = 0x110
 
 // WaylandShmFrame describes a committed Wayland wl_shm buffer attached to a toplevel surface.
 // FD is valid for the duration of the callback; callers must not close FD directly.
@@ -55,15 +59,58 @@ type WaylandStub struct {
 	listener   *net.UnixListener
 	onErr      func(error)
 
-	mu           sync.Mutex
-	onLog        func(string)
-	onShmFrame   func(WaylandShmFrame) error
-	firstShmSent bool
-	nextClientID uint64
-	conns        map[*net.UnixConn]struct{}
-	closed       bool
-	closeOnce    sync.Once
-	wg           sync.WaitGroup
+	mu             sync.Mutex
+	onLog          func(string)
+	onShmFrame     func(WaylandShmFrame) error
+	firstShmSent   bool
+	firstInputSent bool
+	nextClientID   uint64
+	conns          map[*net.UnixConn]struct{}
+	clients        map[*wlClientState]struct{}
+	closed         bool
+	closeOnce      sync.Once
+	wg             sync.WaitGroup
+}
+
+type wlClientState struct {
+	conn            *net.UnixConn
+	writeMu         sync.Mutex
+	serial          uint32
+	pointerID       uint32
+	keyboardID      uint32
+	activeToplevel  uint32
+	logicalW        int32
+	logicalH        int32
+	pointerEntered  bool
+	keyboardEntered bool
+}
+
+func (c *wlClientState) nextSerialLocked() uint32 {
+	c.serial++
+	return c.serial
+}
+
+func (c *wlClientState) writeMsg(objID uint32, opcode uint16, payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return writeWLMessage(c.conn, objID, opcode, payload)
+}
+
+func (c *wlClientState) writeMsgWithFD(objID uint32, opcode uint16, payload []byte, fd int) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	totalSize := 8 + len(payload)
+	if totalSize > 0xFFFF {
+		return fmt.Errorf("wayland message too large: %d", totalSize)
+	}
+	frame := make([]byte, totalSize)
+	binary.LittleEndian.PutUint32(frame[0:4], objID)
+	binary.LittleEndian.PutUint32(frame[4:8], (uint32(totalSize)<<16)|uint32(opcode))
+	copy(frame[8:], payload)
+	oob := syscall.UnixRights(fd)
+	_ = c.conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	_, _, err := c.conn.WriteMsgUnix(frame, oob, nil)
+	return err
 }
 
 // StartWaylandStub creates runtimeDir (0700), binds a Unix SOCK_STREAM socket at
@@ -105,6 +152,7 @@ func StartWaylandStub(ctx context.Context, runtimeDir, displayName string, width
 		listener:   ln,
 		onErr:      onErr,
 		conns:      make(map[*net.UnixConn]struct{}),
+		clients:    make(map[*wlClientState]struct{}),
 	}
 
 	stub.wg.Add(1)
@@ -299,9 +347,20 @@ var defaultWaylandGlobals = []wlGlobalDef{
 
 func (s *WaylandStub) serveClient(conn *net.UnixConn, clientID uint64) {
 	defer s.wg.Done()
+	client := &wlClientState{
+		conn:     conn,
+		serial:   1,
+		logicalW: s.width,
+		logicalH: s.height,
+	}
+	s.mu.Lock()
+	s.clients[client] = struct{}{}
+	s.mu.Unlock()
+
 	defer func() {
 		s.mu.Lock()
 		delete(s.conns, conn)
+		delete(s.clients, client)
 		active := len(s.conns)
 		s.mu.Unlock()
 		_ = conn.Close()
@@ -324,10 +383,10 @@ func (s *WaylandStub) serveClient(conn *net.UnixConn, clientID uint64) {
 		}
 	}()
 
-	var serial uint32 = 1
 	nextSerial := func() uint32 {
-		serial++
-		return serial
+		client.writeMu.Lock()
+		defer client.writeMu.Unlock()
+		return client.nextSerialLocked()
 	}
 
 	var rxBuf []byte
@@ -353,7 +412,7 @@ func (s *WaylandStub) serveClient(conn *net.UnixConn, clientID uint64) {
 					break
 				}
 				payload := rxBuf[8:msgSize]
-				if handleErr := s.handleMessage(conn, objs, openPools, &pendingFDs, objID, opcode, payload, nextSerial); handleErr != nil {
+				if handleErr := s.handleMessage(client, objs, openPools, &pendingFDs, objID, opcode, payload, nextSerial); handleErr != nil {
 					if s.onErr != nil && !errors.Is(handleErr, io.EOF) && !errors.Is(handleErr, net.ErrClosed) {
 						s.onErr(handleErr)
 					}
@@ -409,7 +468,7 @@ func parseReceivedControlFDs(oob []byte) []int {
 }
 
 func (s *WaylandStub) handleMessage(
-	conn *net.UnixConn,
+	client *wlClientState,
 	objs map[uint32]*wlObject,
 	openPools map[*wlShmPoolState]struct{},
 	pendingFDs *[]int,
@@ -418,6 +477,8 @@ func (s *WaylandStub) handleMessage(
 	payload []byte,
 	nextSerial func() uint32,
 ) error {
+	conn := client.conn
+	_ = conn
 	obj, exists := objs[objID]
 	if !exists {
 		return nil
@@ -431,10 +492,10 @@ func (s *WaylandStub) handleMessage(
 				return nil
 			}
 			cbID := binary.LittleEndian.Uint32(payload[0:4])
-			if err := writeWLMessage(conn, cbID, 0, encodeUint32(0)); err != nil {
+			if err := client.writeMsg(cbID, 0, encodeUint32(0)); err != nil {
 				return err
 			}
-			return writeWLMessage(conn, 1, 1, encodeUint32(cbID)) // wl_display.delete_id
+			return client.writeMsg(1, 1, encodeUint32(cbID)) // wl_display.delete_id
 		case 1: // wl_display.get_registry(registry: new_id)
 			if len(payload) < 4 {
 				return nil
@@ -446,7 +507,7 @@ func (s *WaylandStub) handleMessage(
 				p = appendUint32(p, g.name)
 				p = appendWLString(p, g.iface)
 				p = appendUint32(p, g.version)
-				if err := writeWLMessage(conn, regID, 0, p); err != nil { // wl_registry.global
+				if err := client.writeMsg(regID, 0, p); err != nil { // wl_registry.global
 					return err
 				}
 			}
@@ -463,10 +524,10 @@ func (s *WaylandStub) handleMessage(
 			switch kind {
 			case wlObjShm:
 				// Broadcast ARGB8888 (0) and XRGB8888 (1)
-				if err := writeWLMessage(conn, newID, 0, encodeUint32(0)); err != nil {
+				if err := client.writeMsg(newID, 0, encodeUint32(0)); err != nil {
 					return err
 				}
-				return writeWLMessage(conn, newID, 0, encodeUint32(1))
+				return client.writeMsg(newID, 0, encodeUint32(1))
 			case wlObjOutput:
 				// wl_output.geometry(x, y, phys_w, phys_h, subpixel, make, model, transform)
 				var geom []byte
@@ -478,7 +539,7 @@ func (s *WaylandStub) handleMessage(
 				geom = appendWLString(geom, "AICL")
 				geom = appendWLString(geom, "DAC-Headless")
 				geom = appendUint32(geom, 0)
-				if err := writeWLMessage(conn, newID, 0, geom); err != nil {
+				if err := client.writeMsg(newID, 0, geom); err != nil {
 					return err
 				}
 				// wl_output.mode(flags=CURRENT|PREFERRED(3), width, height, refresh=60000 mHz)
@@ -487,22 +548,22 @@ func (s *WaylandStub) handleMessage(
 				mode = appendUint32(mode, uint32(s.width))
 				mode = appendUint32(mode, uint32(s.height))
 				mode = appendUint32(mode, 60000)
-				if err := writeWLMessage(conn, newID, 1, mode); err != nil {
+				if err := client.writeMsg(newID, 1, mode); err != nil {
 					return err
 				}
 				// wl_output.scale(1) (opcode 3)
-				if err := writeWLMessage(conn, newID, 3, encodeUint32(1)); err != nil {
+				if err := client.writeMsg(newID, 3, encodeUint32(1)); err != nil {
 					return err
 				}
 				// wl_output.done() (opcode 2)
-				return writeWLMessage(conn, newID, 2, nil)
+				return client.writeMsg(newID, 2, nil)
 			case wlObjSeat:
 				// wl_seat.capabilities(POINTER|KEYBOARD = 3) (opcode 0)
-				if err := writeWLMessage(conn, newID, 0, encodeUint32(3)); err != nil {
+				if err := client.writeMsg(newID, 0, encodeUint32(3)); err != nil {
 					return err
 				}
 				// wl_seat.name("seat0") (opcode 1)
-				return writeWLMessage(conn, newID, 1, appendWLString(nil, "seat0"))
+				return client.writeMsg(newID, 1, appendWLString(nil, "seat0"))
 			}
 		}
 
@@ -524,7 +585,7 @@ func (s *WaylandStub) handleMessage(
 		switch opcode {
 		case 0: // destroy
 			delete(objs, objID)
-			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+			return client.writeMsg(1, 1, encodeUint32(objID))
 		case 1: // get_subsurface(id: new_id, surface, parent)
 			if len(payload) >= 4 {
 				id := binary.LittleEndian.Uint32(payload[0:4])
@@ -582,7 +643,7 @@ func (s *WaylandStub) handleMessage(
 				}
 			}
 			delete(objs, objID)
-			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+			return client.writeMsg(1, 1, encodeUint32(objID))
 		case 2: // resize(size: int32)
 			if len(payload) >= 4 && obj.shmPool != nil {
 				obj.shmPool.size = int32(binary.LittleEndian.Uint32(payload[0:4]))
@@ -598,14 +659,14 @@ func (s *WaylandStub) handleMessage(
 				}
 			}
 			delete(objs, objID)
-			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+			return client.writeMsg(1, 1, encodeUint32(objID))
 		}
 
 	case wlObjXdgWmBase:
 		switch opcode {
 		case 0: // destroy
 			delete(objs, objID)
-			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+			return client.writeMsg(1, 1, encodeUint32(objID))
 		case 1: // create_positioner(id: new_id)
 			if len(payload) >= 4 {
 				id := binary.LittleEndian.Uint32(payload[0:4])
@@ -625,7 +686,7 @@ func (s *WaylandStub) handleMessage(
 		switch opcode {
 		case 0: // destroy
 			delete(objs, objID)
-			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+			return client.writeMsg(1, 1, encodeUint32(objID))
 		case 1: // get_toplevel(id: new_id)
 			if len(payload) < 4 {
 				return nil
@@ -635,6 +696,13 @@ func (s *WaylandStub) handleMessage(
 			if surfObj, ok := objs[obj.targetSurface]; ok && surfObj.kind == wlObjSurface {
 				surfObj.isToplevel = true
 			}
+			client.writeMu.Lock()
+			if client.activeToplevel != obj.targetSurface {
+				client.activeToplevel = obj.targetSurface
+				client.pointerEntered = false
+				client.keyboardEntered = false
+			}
+			client.writeMu.Unlock()
 
 			// xdg_toplevel.configure(width, height, states=[ACTIVATED(4)]) (opcode 0)
 			var topCfg []byte
@@ -642,11 +710,11 @@ func (s *WaylandStub) handleMessage(
 			topCfg = appendUint32(topCfg, uint32(s.height))
 			topCfg = appendUint32(topCfg, 4) // array byte length = 4 (1 x uint32)
 			topCfg = appendUint32(topCfg, 4) // XDG_TOPLEVEL_STATE_ACTIVATED = 4
-			if err := writeWLMessage(conn, topID, 0, topCfg); err != nil {
+			if err := client.writeMsg(topID, 0, topCfg); err != nil {
 				return err
 			}
 			// xdg_surface.configure(serial) (opcode 0)
-			return writeWLMessage(conn, objID, 0, encodeUint32(nextSerial()))
+			return client.writeMsg(objID, 0, encodeUint32(nextSerial()))
 		case 2: // get_popup(id: new_id, ...)
 			if len(payload) >= 4 {
 				id := binary.LittleEndian.Uint32(payload[0:4])
@@ -659,14 +727,14 @@ func (s *WaylandStub) handleMessage(
 	case wlObjXdgToplevel, wlObjXdgPopup, wlObjXdgPositioner, wlObjSubsurface, wlObjRegion:
 		if opcode == 0 { // destroy
 			delete(objs, objID)
-			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+			return client.writeMsg(1, 1, encodeUint32(objID))
 		}
 
 	case wlObjViewporter:
 		switch opcode {
 		case 0: // destroy
 			delete(objs, objID)
-			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+			return client.writeMsg(1, 1, encodeUint32(objID))
 		case 1: // get_viewport(id: new_id, surface: object)
 			if len(payload) >= 4 {
 				id := binary.LittleEndian.Uint32(payload[0:4])
@@ -678,7 +746,7 @@ func (s *WaylandStub) handleMessage(
 		switch opcode {
 		case 0: // destroy
 			delete(objs, objID)
-			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+			return client.writeMsg(1, 1, encodeUint32(objID))
 		case 1, 2: // set_source(x, y, width, height) / set_destination(width, height)
 			return nil
 		}
@@ -689,24 +757,76 @@ func (s *WaylandStub) handleMessage(
 			if len(payload) >= 4 {
 				id := binary.LittleEndian.Uint32(payload[0:4])
 				objs[id] = &wlObject{id: id, kind: wlObjPointer}
+				client.writeMu.Lock()
+				client.pointerID = id
+				client.pointerEntered = false
+				client.writeMu.Unlock()
 			}
 		case 1: // get_keyboard(id)
 			if len(payload) >= 4 {
 				id := binary.LittleEndian.Uint32(payload[0:4])
 				objs[id] = &wlObject{id: id, kind: wlObjKeyboard}
+				client.writeMu.Lock()
+				client.keyboardID = id
+				client.keyboardEntered = false
+				client.writeMu.Unlock()
+				if err := sendEmptyKeyboardKeymap(client, id); err != nil {
+					return err
+				}
+				// wl_keyboard.repeat_info(rate=25, delay=600) (opcode 5)
+				var rep []byte
+				rep = appendUint32(rep, 25)
+				rep = appendUint32(rep, 600)
+				if err := client.writeMsg(id, 5, rep); err != nil {
+					return err
+				}
 			}
 		case 2: // get_touch(id)
 			if len(payload) >= 4 {
 				id := binary.LittleEndian.Uint32(payload[0:4])
 				objs[id] = &wlObject{id: id, kind: wlObjTouch}
 			}
+		case 3: // release
+			delete(objs, objID)
+			return client.writeMsg(1, 1, encodeUint32(objID))
+		}
+
+	case wlObjPointer:
+		if opcode == 1 { // release
+			client.writeMu.Lock()
+			if client.pointerID == objID {
+				client.pointerID = 0
+				client.pointerEntered = false
+			}
+			client.writeMu.Unlock()
+			delete(objs, objID)
+			return client.writeMsg(1, 1, encodeUint32(objID))
+		}
+
+	case wlObjKeyboard:
+		if opcode == 0 { // release
+			client.writeMu.Lock()
+			if client.keyboardID == objID {
+				client.keyboardID = 0
+				client.keyboardEntered = false
+			}
+			client.writeMu.Unlock()
+			delete(objs, objID)
+			return client.writeMsg(1, 1, encodeUint32(objID))
 		}
 
 	case wlObjSurface:
 		switch opcode {
 		case 0: // destroy
+			client.writeMu.Lock()
+			if client.activeToplevel == objID {
+				client.activeToplevel = 0
+				client.pointerEntered = false
+				client.keyboardEntered = false
+			}
+			client.writeMu.Unlock()
 			delete(objs, objID)
-			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+			return client.writeMsg(1, 1, encodeUint32(objID))
 		case 1: // attach(buffer: object, x: int32, y: int32)
 			if len(payload) >= 4 {
 				obj.pendingBuffer = binary.LittleEndian.Uint32(payload[0:4])
@@ -725,6 +845,10 @@ func (s *WaylandStub) handleMessage(
 						bufObj.bufWidth > 0 && bufObj.bufHeight > 0 &&
 						bufObj.bufStride >= bufObj.bufWidth*4 &&
 						(bufObj.bufFormat == 0 || bufObj.bufFormat == 1) {
+						client.writeMu.Lock()
+						client.logicalW = bufObj.bufWidth
+						client.logicalH = bufObj.bufHeight
+						client.writeMu.Unlock()
 						s.dispatchShmFrame(WaylandShmFrame{
 							FD:     bufObj.shmPool.fd,
 							Offset: bufObj.bufOffset,
@@ -734,7 +858,7 @@ func (s *WaylandStub) handleMessage(
 							Format: bufObj.bufFormat,
 						})
 					}
-					if err := writeWLMessage(conn, bufID, 0, nil); err != nil { // wl_buffer.release
+					if err := client.writeMsg(bufID, 0, nil); err != nil { // wl_buffer.release
 						return err
 					}
 				}
@@ -744,10 +868,10 @@ func (s *WaylandStub) handleMessage(
 				cbs := obj.pendingCallbacks
 				obj.pendingCallbacks = nil
 				for _, cbID := range cbs {
-					if err := writeWLMessage(conn, cbID, 0, encodeUint32(nowMs)); err != nil { // wl_callback.done
+					if err := client.writeMsg(cbID, 0, encodeUint32(nowMs)); err != nil { // wl_callback.done
 						return err
 					}
-					if err := writeWLMessage(conn, 1, 1, encodeUint32(cbID)); err != nil { // wl_display.delete_id
+					if err := client.writeMsg(1, 1, encodeUint32(cbID)); err != nil { // wl_display.delete_id
 						return err
 					}
 				}
@@ -776,6 +900,259 @@ func (s *WaylandStub) dispatchShmFrame(frame WaylandShmFrame) {
 			s.logf("[WAYLAND_SHM][WARN] frame forward failed: %v", err)
 		}
 	}
+}
+
+func sendEmptyKeyboardKeymap(client *wlClientState, keyboardID uint32) error {
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		return fmt.Errorf("open /dev/null for wl_keyboard.keymap: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	// wl_keyboard.keymap(format=0 [NO_KEYMAP], fd=SCM_RIGHTS, size=0) (opcode 0)
+	var p []byte
+	p = appendUint32(p, 0) // WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP
+	p = appendUint32(p, 0) // size = 0
+	return client.writeMsgWithFD(keyboardID, 0, p, int(f.Fd()))
+}
+
+// LogicalSize returns the active toplevel's logical width and height (defaulting to the stub's configured size).
+func (s *WaylandStub) LogicalSize() (int, int) {
+	s.mu.Lock()
+	clients := make([]*wlClientState, 0, len(s.clients))
+	for c := range s.clients {
+		clients = append(clients, c)
+	}
+	defaultW := int(s.width)
+	defaultH := int(s.height)
+	s.mu.Unlock()
+
+	for _, c := range clients {
+		c.writeMu.Lock()
+		hasTop := c.activeToplevel != 0
+		w, h := int(c.logicalW), int(c.logicalH)
+		c.writeMu.Unlock()
+		if hasTop && w > 0 && h > 0 {
+			return w, h
+		}
+	}
+	return defaultW, defaultH
+}
+
+func (s *WaylandStub) snapshotClients() []*wlClientState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*wlClientState, 0, len(s.clients))
+	for c := range s.clients {
+		out = append(out, c)
+	}
+	return out
+}
+
+func (s *WaylandStub) noteFirstInput(desc string) {
+	s.mu.Lock()
+	first := !s.firstInputSent
+	if first {
+		s.firstInputSent = true
+	}
+	s.mu.Unlock()
+	if first {
+		s.logf("[WAYLAND_INPUT] first input event injected: %s", desc)
+	}
+}
+
+func encodeWLFixed(v float64) uint32 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return uint32(int32(math.Round(v * 256.0)))
+}
+
+// InjectPointerMove sends wl_pointer.enter (if not yet entered), wl_pointer.motion, and wl_pointer.frame
+// to every client with an active toplevel surface and bound wl_pointer.
+func (s *WaylandStub) InjectPointerMove(x, y float64) error {
+	fx := encodeWLFixed(x)
+	fy := encodeWLFixed(y)
+	nowMs := uint32(time.Now().UnixMilli())
+	var firstErr error
+	delivered := false
+
+	for _, c := range s.snapshotClients() {
+		c.writeMu.Lock()
+		ptrID := c.pointerID
+		surfID := c.activeToplevel
+		if ptrID == 0 || surfID == 0 {
+			c.writeMu.Unlock()
+			continue
+		}
+		var err error
+		if !c.pointerEntered {
+			var enterP []byte
+			enterP = appendUint32(enterP, c.nextSerialLocked())
+			enterP = appendUint32(enterP, surfID)
+			enterP = appendUint32(enterP, fx)
+			enterP = appendUint32(enterP, fy)
+			if err = writeWLMessage(c.conn, ptrID, 0, enterP); err == nil {
+				c.pointerEntered = true
+			}
+		}
+		if err == nil {
+			var motP []byte
+			motP = appendUint32(motP, nowMs)
+			motP = appendUint32(motP, fx)
+			motP = appendUint32(motP, fy)
+			err = writeWLMessage(c.conn, ptrID, 2, motP)
+		}
+		if err == nil {
+			err = writeWLMessage(c.conn, ptrID, 5, nil) // wl_pointer.frame
+		}
+		c.writeMu.Unlock()
+		if err != nil {
+			s.logf("[WAYLAND_INPUT][WARN] pointer move failed: %v", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			delivered = true
+		}
+	}
+	if delivered {
+		s.noteFirstInput(fmt.Sprintf("pointer_move(%.1f,%.1f)", x, y))
+	}
+	return firstErr
+}
+
+// InjectPointerButton sends wl_pointer.enter (if needed), wl_pointer.motion, wl_pointer.button,
+// and wl_pointer.frame to every client with an active toplevel surface and bound wl_pointer.
+func (s *WaylandStub) InjectPointerButton(button uint32, pressed bool, x, y float64) error {
+	if button == 0 {
+		button = WaylandButtonLeft
+	}
+	fx := encodeWLFixed(x)
+	fy := encodeWLFixed(y)
+	nowMs := uint32(time.Now().UnixMilli())
+	var state uint32
+	if pressed {
+		state = 1
+	}
+	var firstErr error
+	delivered := false
+
+	for _, c := range s.snapshotClients() {
+		c.writeMu.Lock()
+		ptrID := c.pointerID
+		surfID := c.activeToplevel
+		if ptrID == 0 || surfID == 0 {
+			c.writeMu.Unlock()
+			continue
+		}
+		var err error
+		if !c.pointerEntered {
+			var enterP []byte
+			enterP = appendUint32(enterP, c.nextSerialLocked())
+			enterP = appendUint32(enterP, surfID)
+			enterP = appendUint32(enterP, fx)
+			enterP = appendUint32(enterP, fy)
+			if err = writeWLMessage(c.conn, ptrID, 0, enterP); err == nil {
+				c.pointerEntered = true
+			}
+		}
+		if err == nil {
+			var motP []byte
+			motP = appendUint32(motP, nowMs)
+			motP = appendUint32(motP, fx)
+			motP = appendUint32(motP, fy)
+			err = writeWLMessage(c.conn, ptrID, 2, motP)
+		}
+		if err == nil {
+			var btnP []byte
+			btnP = appendUint32(btnP, c.nextSerialLocked())
+			btnP = appendUint32(btnP, nowMs)
+			btnP = appendUint32(btnP, button)
+			btnP = appendUint32(btnP, state)
+			err = writeWLMessage(c.conn, ptrID, 3, btnP)
+		}
+		if err == nil {
+			err = writeWLMessage(c.conn, ptrID, 5, nil) // wl_pointer.frame
+		}
+		c.writeMu.Unlock()
+		if err != nil {
+			s.logf("[WAYLAND_INPUT][WARN] pointer button failed: %v", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			delivered = true
+		}
+	}
+	if delivered {
+		s.noteFirstInput(fmt.Sprintf("pointer_button(0x%x pressed=%v %.1f,%.1f)", button, pressed, x, y))
+	}
+	return firstErr
+}
+
+// InjectKey sends wl_keyboard.enter (if needed), wl_keyboard.key, and wl_keyboard.modifiers
+// to every client with an active toplevel surface and bound wl_keyboard.
+func (s *WaylandStub) InjectKey(evdevKey uint32, pressed bool) error {
+	if evdevKey == 0 {
+		return nil
+	}
+	nowMs := uint32(time.Now().UnixMilli())
+	var state uint32
+	if pressed {
+		state = 1
+	}
+	var firstErr error
+	delivered := false
+
+	for _, c := range s.snapshotClients() {
+		c.writeMu.Lock()
+		kbID := c.keyboardID
+		surfID := c.activeToplevel
+		if kbID == 0 || surfID == 0 {
+			c.writeMu.Unlock()
+			continue
+		}
+		var err error
+		if !c.keyboardEntered {
+			var enterP []byte
+			enterP = appendUint32(enterP, c.nextSerialLocked())
+			enterP = appendUint32(enterP, surfID)
+			enterP = appendUint32(enterP, 0) // empty keys array length = 0
+			if err = writeWLMessage(c.conn, kbID, 1, enterP); err == nil {
+				c.keyboardEntered = true
+			}
+		}
+		if err == nil {
+			var keyP []byte
+			keyP = appendUint32(keyP, c.nextSerialLocked())
+			keyP = appendUint32(keyP, nowMs)
+			keyP = appendUint32(keyP, evdevKey)
+			keyP = appendUint32(keyP, state)
+			err = writeWLMessage(c.conn, kbID, 3, keyP)
+		}
+		if err == nil {
+			var modP []byte
+			modP = appendUint32(modP, c.nextSerialLocked())
+			modP = appendUint32(modP, 0)
+			modP = appendUint32(modP, 0)
+			modP = appendUint32(modP, 0)
+			modP = appendUint32(modP, 0)
+			err = writeWLMessage(c.conn, kbID, 4, modP)
+		}
+		c.writeMu.Unlock()
+		if err != nil {
+			s.logf("[WAYLAND_INPUT][WARN] keyboard inject failed: %v", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			delivered = true
+		}
+	}
+	if delivered {
+		s.noteFirstInput(fmt.Sprintf("key(evdev=%d pressed=%v)", evdevKey, pressed))
+	}
+	return firstErr
 }
 
 func resolveGlobalKind(name uint32, iface string) wlObjKind {

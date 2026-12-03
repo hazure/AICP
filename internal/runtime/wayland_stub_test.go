@@ -615,3 +615,193 @@ func TestWaylandStubShmFrameRelayAndFDLifecycle(t *testing.T) {
 		t.Fatalf("expected [WAYLAND_SHM] first frame log, got:\n%s", joinedLogs)
 	}
 }
+
+func TestWaylandStubPointerAndKeyboardInputInjection(t *testing.T) {
+	runtimeDir, err := os.MkdirTemp("", "wlinp")
+	if err != nil {
+		t.Fatalf("MkdirTemp failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(runtimeDir) })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stub, err := StartWaylandStub(ctx, runtimeDir, DefaultWaylandDisplayName, 1280, 720, func(e error) {
+		t.Logf("wayland stub warn: %v", e)
+	})
+	if err != nil {
+		t.Fatalf("StartWaylandStub failed: %v", err)
+	}
+	defer func() { _ = stub.Close() }()
+
+	var logMu sync.Mutex
+	var logs []string
+	stub.SetLogger(func(msg string) {
+		logMu.Lock()
+		logs = append(logs, msg)
+		logMu.Unlock()
+	})
+
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: stub.SocketPath(), Net: "unix"})
+	if err != nil {
+		t.Fatalf("DialUnix wayland stub: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// 1. Discover & bind wl_compositor(10), xdg_wm_base(13), wl_seat(14)
+	sendWLReq(t, conn, 1, 1, encodeUint32(2))
+	sendWLReq(t, conn, 1, 0, encodeUint32(3))
+	ev1 := readWLEvents(t, conn, 250*time.Millisecond)
+	globals := make(map[string]uint32)
+	for _, ev := range ev1 {
+		if ev.objID == 2 && ev.opcode == 0 && len(ev.payload) >= 12 {
+			name := binary.LittleEndian.Uint32(ev.payload[0:4])
+			sLen := int(binary.LittleEndian.Uint32(ev.payload[4:8]))
+			if sLen > 1 && 8+sLen <= len(ev.payload) {
+				globals[string(ev.payload[8:8+sLen-1])] = name
+			}
+		}
+	}
+	bindGlobal := func(iface string, newID uint32) {
+		var p []byte
+		p = appendUint32(p, globals[iface])
+		p = appendWLString(p, iface)
+		p = appendUint32(p, 1)
+		p = appendUint32(p, newID)
+		sendWLReq(t, conn, 2, 0, p)
+	}
+	bindGlobal("wl_compositor", 10)
+	bindGlobal("xdg_wm_base", 13)
+	bindGlobal("wl_seat", 14)
+	_ = readWLEvents(t, conn, 150*time.Millisecond)
+
+	// 2. Create toplevel surface(20) -> xdg_surface(21) -> xdg_toplevel(22)
+	sendWLReq(t, conn, 10, 0, encodeUint32(20))
+	var xdgSurfP []byte
+	xdgSurfP = appendUint32(xdgSurfP, 21)
+	xdgSurfP = appendUint32(xdgSurfP, 20)
+	sendWLReq(t, conn, 13, 2, xdgSurfP)
+	sendWLReq(t, conn, 21, 1, encodeUint32(22))
+	_ = readWLEvents(t, conn, 150*time.Millisecond)
+
+	// 3. wl_seat(14).get_pointer(30) + wl_seat(14).get_keyboard(31)
+	sendWLReq(t, conn, 14, 0, encodeUint32(30))
+	sendWLReq(t, conn, 14, 1, encodeUint32(31))
+
+	// Read keymap (with SCM_RIGHTS fd) + repeat_info
+	buf := make([]byte, 4096)
+	oob := make([]byte, 512)
+	_ = conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+	n, oobn, _, _, err := conn.ReadMsgUnix(buf, oob)
+	if err != nil || n < 16 {
+		t.Fatalf("expected wl_keyboard.keymap + repeat_info, got n=%d err=%v", n, err)
+	}
+	keymapFDs := parseReceivedControlFDs(oob[:oobn])
+	if len(keymapFDs) != 1 {
+		t.Fatalf("expected 1 keymap FD via SCM_RIGHTS, got %d", len(keymapFDs))
+	}
+	for _, fd := range keymapFDs {
+		_ = syscall.Close(fd)
+	}
+
+	// 4. Inject pointer down via WaylandInputSink at normalized (0.5, 0.25) on 1280x720 -> (640.0, 180.0)
+	sink := NewWaylandInputSink("test-wl-sink", stub)
+	if err := sink.HandleInput(ctx, InputEvent{
+		Type:      InputEventTouchDown,
+		PointerID: 0,
+		NormX:     0.5,
+		NormY:     0.25,
+	}); err != nil {
+		t.Fatalf("HandleInput touch_down failed: %v", err)
+	}
+	if err := sink.HandleInput(ctx, InputEvent{
+		Type:      InputEventTouchMove,
+		PointerID: 0,
+		NormX:     0.75,
+		NormY:     0.5,
+	}); err != nil {
+		t.Fatalf("HandleInput touch_move failed: %v", err)
+	}
+	if err := sink.HandleInput(ctx, InputEvent{
+		Type:    InputEventKeyDown,
+		KeyCode: 28, // KEY_ENTER
+	}); err != nil {
+		t.Fatalf("HandleInput key_down failed: %v", err)
+	}
+
+	ev2 := readWLEvents(t, conn, 250*time.Millisecond)
+	var gotEnter, gotMotion, gotButton, gotFrame, gotKbEnter, gotKbKey, gotKbMods bool
+	wantEnterFX := uint32(int32(640 * 256))
+	wantEnterFY := uint32(int32(180 * 256))
+	wantMoveFX := uint32(int32(960 * 256))
+	wantMoveFY := uint32(int32(360 * 256))
+
+	for _, ev := range ev2 {
+		switch {
+		case ev.objID == 30 && ev.opcode == 0 && len(ev.payload) >= 16: // wl_pointer.enter
+			surf := binary.LittleEndian.Uint32(ev.payload[4:8])
+			fx := binary.LittleEndian.Uint32(ev.payload[8:12])
+			fy := binary.LittleEndian.Uint32(ev.payload[12:16])
+			if surf == 20 && fx == wantEnterFX && fy == wantEnterFY {
+				gotEnter = true
+			}
+		case ev.objID == 30 && ev.opcode == 2 && len(ev.payload) >= 12: // wl_pointer.motion
+			fx := binary.LittleEndian.Uint32(ev.payload[4:8])
+			fy := binary.LittleEndian.Uint32(ev.payload[8:12])
+			if fx == wantMoveFX && fy == wantMoveFY {
+				gotMotion = true
+			}
+		case ev.objID == 30 && ev.opcode == 3 && len(ev.payload) >= 16: // wl_pointer.button
+			btn := binary.LittleEndian.Uint32(ev.payload[8:12])
+			state := binary.LittleEndian.Uint32(ev.payload[12:16])
+			if btn == WaylandButtonLeft && state == 1 {
+				gotButton = true
+			}
+		case ev.objID == 30 && ev.opcode == 5: // wl_pointer.frame
+			gotFrame = true
+		case ev.objID == 31 && ev.opcode == 1 && len(ev.payload) >= 12: // wl_keyboard.enter
+			if binary.LittleEndian.Uint32(ev.payload[4:8]) == 20 {
+				gotKbEnter = true
+			}
+		case ev.objID == 31 && ev.opcode == 3 && len(ev.payload) >= 16: // wl_keyboard.key
+			key := binary.LittleEndian.Uint32(ev.payload[8:12])
+			state := binary.LittleEndian.Uint32(ev.payload[12:16])
+			if key == 28 && state == 1 {
+				gotKbKey = true
+			}
+		case ev.objID == 31 && ev.opcode == 4 && len(ev.payload) >= 20: // wl_keyboard.modifiers
+			gotKbMods = true
+		}
+	}
+	if !gotEnter || !gotMotion || !gotButton || !gotFrame {
+		t.Fatalf("missing pointer events: enter=%v motion=%v button=%v frame=%v", gotEnter, gotMotion, gotButton, gotFrame)
+	}
+	if !gotKbEnter || !gotKbKey || !gotKbMods {
+		t.Fatalf("missing keyboard events: enter=%v key=%v mods=%v", gotKbEnter, gotKbKey, gotKbMods)
+	}
+
+	// 5. Release pointer(30) and keyboard(31) -> expect delete_id(30) & delete_id(31)
+	sendWLReq(t, conn, 30, 1, nil)
+	sendWLReq(t, conn, 31, 0, nil)
+	ev3 := readWLEvents(t, conn, 250*time.Millisecond)
+	var delPtr, delKb bool
+	for _, ev := range ev3 {
+		if ev.objID == 1 && ev.opcode == 1 && len(ev.payload) >= 4 {
+			switch binary.LittleEndian.Uint32(ev.payload[0:4]) {
+			case 30:
+				delPtr = true
+			case 31:
+				delKb = true
+			}
+		}
+	}
+	if !delPtr || !delKb {
+		t.Fatalf("expected delete_id for released pointer(30) & keyboard(31), got ptr=%v kb=%v", delPtr, delKb)
+	}
+
+	logMu.Lock()
+	joinedLogs := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joinedLogs, "[WAYLAND_INPUT] first input event injected") {
+		t.Fatalf("expected [WAYLAND_INPUT] first input log, got:\n%s", joinedLogs)
+	}
+}
