@@ -136,11 +136,18 @@ func isSignalCrashExit(waitErr error, exitCode int) bool {
 		strings.Contains(lower, "sigsys")
 }
 
-// CaptureCrashLogcatLines runs `logcat -d -t 120` with a 2-second timeout and returns
+// defaultLogcatBinaryPath uses an explicit absolute path so Go's os/exec never calls
+// exec.LookPath (which invokes faccessat2(0x1b7) and triggers Android seccomp SIGSYS).
+const defaultLogcatBinaryPath = "/system/bin/logcat"
+
+// CaptureCrashLogcatLines runs `/system/bin/logcat -d -t 120` with a 2-second timeout and returns
 // up to maxLines native crash/backtrace lines. Errors are silently ignored so caller exit codes are unaffected.
 func CaptureCrashLogcatLines(parentCtx context.Context, maxLines int) []string {
 	if maxLines <= 0 {
 		maxLines = 40
+	}
+	if _, statErr := os.Stat(defaultLogcatBinaryPath); statErr != nil {
+		return nil
 	}
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -148,7 +155,7 @@ func CaptureCrashLogcatLines(parentCtx context.Context, maxLines int) []string {
 	ctx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "logcat", "-d", "-t", "120")
+	cmd := exec.CommandContext(ctx, defaultLogcatBinaryPath, "-d", "-t", "120")
 	out, err := cmd.CombinedOutput()
 	if err != nil && len(out) == 0 {
 		return nil

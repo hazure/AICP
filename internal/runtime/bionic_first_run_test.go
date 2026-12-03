@@ -548,6 +548,12 @@ func TestFilterCrashLogcatLinesCapsAndMatches(t *testing.T) {
 	}
 }
 
+func TestLogcatBinaryPathIsAbsoluteToAvoidSeccompLookPath(t *testing.T) {
+	if !strings.HasPrefix(defaultLogcatBinaryPath, "/") || defaultLogcatBinaryPath != "/system/bin/logcat" {
+		t.Fatalf("expected absolute /system/bin/logcat to bypass exec.LookPath faccessat2 SIGSYS, got %q", defaultLogcatBinaryPath)
+	}
+}
+
 type fakeSeqRunner struct {
 	procs []ManagedProcess
 	idx   int
