@@ -9,10 +9,17 @@ __pycache__/
 # Go build & test artifacts
 /aicp
 /aicp.exe
+/aicp-*
+/aicr
+/aicr.exe
+/aicr-*
+/libaicp.so
+/libaicr.so
 /dist/
 /out/
 *.test
 *.out
+*.tmp
 coverage.out
 
 # Local caches & editor temp files
