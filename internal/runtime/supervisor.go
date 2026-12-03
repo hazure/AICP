@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/hazure/aicp/internal/version"
 )
 
 // CommandSpec describes a process launch request for CommandRunner.
@@ -700,6 +702,9 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	if strings.TrimSpace(cfg.ExecutablePath) == "" {
 		return nil, errors.New("executablePath is required")
 	}
+
+	buildInfo := version.Current()
+	s.logf("[BIONIC][BUILD] version=%s buildNumber=%s commit=%s", buildInfo.Version, buildInfo.BuildNumber, buildInfo.Commit)
 
 	gpuOpts := DefaultGpuProbeOptions(cfg.WineRuntimeDir)
 	gpu := ProbeGPU(s.Probe, gpuOpts)
