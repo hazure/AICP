@@ -19,38 +19,45 @@ const (
 	// QueueTraceDumpFileName is the atomic snapshot log written inside TMPDIR.
 	QueueTraceDumpFileName = "aicl_queue_trace.log"
 
-	defaultBucketWinstationCap = 60
-	defaultBucketErrorsCap     = 60
+	defaultBucketWinstationCap = 100
+	defaultBucketErrorsCap     = 80
 	defaultBucketFontHeadCap   = 25
 	defaultBucketFontTailCap   = 25
 	defaultQueueTraceRingCap   = 80
 	defaultQueueTraceAfterCap  = 40
+	defaultMaxTrackedThreads   = 64
+	defaultPerThreadRingCap    = 80
 
 	defaultRepeatedLineMaxForward = 20
 )
 
 var bucketWinstationKeywords = []string{
-	"init_first_thread",
-	"init_process_done",
 	"winstation",
 	"desktop",
 	"msg_queue",
-	"shared",
+	"queue_handle",
 	"set_keyboard_repeat",
+	":trace:msg:",
+	":trace:winstation:",
+	"__wine_session",
+	"session_shared",
 }
 
 var bucketErrorsLoaddllKeywords = []string{
 	":loaddll:",
+	":warn:",
 	"invalid_handle",
 	"access_denied",
 	"no_memory",
+	"invalid_parameter",
+	"unsuccessful",
+	"privilege_not_held",
+	"sharing_violation",
+	"not_implemented",
 	"status_",
-	":warn:",
 	"seh",
 	"invalid frame",
 	"exception",
-	"virtual",
-	"mapping",
 }
 
 var bucketFontKeywords = []string{
@@ -102,6 +109,21 @@ func extractEnvValue(env []string, key string) string {
 	return val
 }
 
+// ExtractWineThreadID extracts a leading >=4-hex-digit Wine thread ID followed by ':'
+// (covering both `+server` lines like "002c: ..." and client lines like "002c:err:...").
+// Returns lowercase hex thread ID or "" if not present.
+func ExtractWineThreadID(line string) string {
+	i := 0
+	n := len(line)
+	for i < n && isASCIIHexDigit(line[i]) {
+		i++
+	}
+	if i < 4 || i >= n || line[i] != ':' {
+		return ""
+	}
+	return strings.ToLower(line[:i])
+}
+
 // IsHighFreqWineDebugLine reports whether line is a high-frequency Wine diagnostic line
 // that should be intercepted in memory instead of forwarded to regular stderr/UI logs:
 //   - contains ":trace:" or ":warn:"
@@ -138,6 +160,18 @@ func matchesAnyKeyword(lowerLine string, keywords []string) bool {
 		}
 	}
 	return false
+}
+
+func isWinstationBucketNoise(lowerLine string) bool {
+	return strings.Contains(lowerLine, "get_mapping_info") ||
+		strings.Contains(lowerLine, "shared_file=")
+}
+
+func isSuccessfulMappingLine(lowerLine string) bool {
+	if !strings.Contains(lowerLine, "get_mapping_info") && !strings.Contains(lowerLine, "create_mapping") {
+		return false
+	}
+	return strings.Contains(lowerLine, ") = 0") || strings.HasSuffix(strings.TrimSpace(lowerLine), "= 0")
 }
 
 // RepeatedLineSuppressor caps forwarded repetitions of noisy stderr lines per category
@@ -207,43 +241,80 @@ func (r *RepeatedLineSuppressor) Summary(tag string) string {
 		tag, r.maxForward, r.totalHidden, strings.Join(parts, ", "))
 }
 
+type boundedStringRing struct {
+	items []string
+	head  int
+	count int
+}
+
+func newBoundedStringRing(capacity int) *boundedStringRing {
+	return &boundedStringRing{
+		items: make([]string, capacity),
+	}
+}
+
+func (r *boundedStringRing) push(line string) {
+	if r == nil || len(r.items) == 0 {
+		return
+	}
+	r.items[r.head] = line
+	r.head = (r.head + 1) % len(r.items)
+	if r.count < len(r.items) {
+		r.count++
+	}
+}
+
+func (r *boundedStringRing) snapshot() []string {
+	if r == nil || r.count == 0 {
+		return nil
+	}
+	capLen := len(r.items)
+	out := make([]string, 0, r.count)
+	start := (r.head - r.count + capLen) % capLen
+	for i := 0; i < r.count; i++ {
+		out = append(out, r.items[(start+i)%capLen])
+	}
+	return out
+}
+
 type queueTraceSnapshot struct {
-	winstation []string
-	errors     []string
-	fontHead   []string
-	fontTail   []string
-	ringBefore []string
-	after      []string
-	fontTotal  int
+	winstation           []string
+	errors               []string
+	fontHead             []string
+	fontTail             []string
+	triggerThreadID      string
+	triggerThreadHistory []string
+	ringBefore           []string
+	after                []string
+	fontTotal            int
 }
 
 // QueueTraceCollector concurrently intercepts high-frequency diagnostic lines from both
-// wineserver:err ("srv") and wineboot:err ("cli") into isolated bounded buckets, and emits
-// a single snapshot (to stderr/emitter and atomically to TMPDIR/aicl_queue_trace.log)
-// once QueueTraceTriggerSubstring is observed. After flush, all subsequent high-frequency
-// lines continue to be silently intercepted so persistent wineserver logs cannot flood UI.
+// wineserver:err ("srv") and wineboot:err ("cli") into isolated bounded buckets plus
+// per-thread ring buffers, and emits a single snapshot (to stderr/emitter and atomically
+// to TMPDIR/aicl_queue_trace.log) once QueueTraceTriggerSubstring is observed. After flush,
+// all subsequent high-frequency lines continue to be silently intercepted so persistent
+// wineserver logs cannot flood UI.
 type QueueTraceCollector struct {
-	mu            sync.Mutex
-	winstationCap int
-	errorsCap     int
-	fontHeadCap   int
-	fontTailCap   int
-	ringCap       int
-	afterCap      int
-	dumpDir       string
-	emit          func(string)
+	mu                sync.Mutex
+	winstationCap     int
+	errorsCap         int
+	fontHeadCap       int
+	fontTailCap       int
+	ringCap           int
+	afterCap          int
+	maxTrackedThreads int
+	perThreadRingCap  int
+	dumpDir           string
+	emit              func(string)
 
-	winstation []string
-	errors     []string
-	fontHead   []string
-	fontTail   []string
-	fontTailHd int
-	fontTailCt int
-	fontTotal  int
-
-	ring      []string
-	ringHead  int
-	ringCount int
+	winstation  []string
+	errors      []string
+	fontHead    []string
+	fontTail    *boundedStringRing
+	fontTotal   int
+	ring        *boundedStringRing
+	threadRings map[string]*boundedStringRing
 
 	triggered bool
 	flushed   bool
@@ -255,24 +326,28 @@ type QueueTraceCollector struct {
 }
 
 // NewQueueTraceCollector creates a concurrent collector with standard bounded capacities:
-// Bucket A winstation_queue (60), Bucket B errors_loaddll (60),
-// Bucket C font_head (25) + font_tail (25), ring_before (80), after (40).
+// Bucket A winstation_queue (100), Bucket B errors_loaddll (80),
+// Bucket C font_head (25) + font_tail (25), per-thread ring (64 threads x 80 lines),
+// global ring_before (80), after (40).
 func NewQueueTraceCollector(dumpDir string, emit func(string)) *QueueTraceCollector {
 	return &QueueTraceCollector{
-		winstationCap: defaultBucketWinstationCap,
-		errorsCap:     defaultBucketErrorsCap,
-		fontHeadCap:   defaultBucketFontHeadCap,
-		fontTailCap:   defaultBucketFontTailCap,
-		ringCap:       defaultQueueTraceRingCap,
-		afterCap:      defaultQueueTraceAfterCap,
-		dumpDir:       strings.TrimSpace(dumpDir),
-		emit:          emit,
-		winstation:    make([]string, 0, defaultBucketWinstationCap),
-		errors:        make([]string, 0, defaultBucketErrorsCap),
-		fontHead:      make([]string, 0, defaultBucketFontHeadCap),
-		fontTail:      make([]string, defaultBucketFontTailCap),
-		ring:          make([]string, defaultQueueTraceRingCap),
-		after:         make([]string, 0, defaultQueueTraceAfterCap),
+		winstationCap:     defaultBucketWinstationCap,
+		errorsCap:         defaultBucketErrorsCap,
+		fontHeadCap:       defaultBucketFontHeadCap,
+		fontTailCap:       defaultBucketFontTailCap,
+		ringCap:           defaultQueueTraceRingCap,
+		afterCap:          defaultQueueTraceAfterCap,
+		maxTrackedThreads: defaultMaxTrackedThreads,
+		perThreadRingCap:  defaultPerThreadRingCap,
+		dumpDir:           strings.TrimSpace(dumpDir),
+		emit:              emit,
+		winstation:        make([]string, 0, defaultBucketWinstationCap),
+		errors:            make([]string, 0, defaultBucketErrorsCap),
+		fontHead:          make([]string, 0, defaultBucketFontHeadCap),
+		fontTail:          newBoundedStringRing(defaultBucketFontTailCap),
+		ring:              newBoundedStringRing(defaultQueueTraceRingCap),
+		threadRings:       make(map[string]*boundedStringRing, 16),
+		after:             make([]string, 0, defaultQueueTraceAfterCap),
 	}
 }
 
@@ -299,19 +374,31 @@ func (c *QueueTraceCollector) Observe(source, line string) bool {
 
 	if !c.triggered {
 		c.recordBucketsLocked(line, tagged)
-		c.pushRingLocked(tagged)
+		c.recordThreadRingLocked(line, tagged)
+		c.ring.push(tagged)
 
 		if strings.Contains(line, QueueTraceTriggerSubstring) {
 			c.triggerOnce.Do(func() {
 				c.triggered = true
-				c.frozen = queueTraceSnapshot{
-					winstation: append([]string(nil), c.winstation...),
-					errors:     append([]string(nil), c.errors...),
-					fontHead:   append([]string(nil), c.fontHead...),
-					fontTail:   c.snapshotFontTailLocked(),
-					ringBefore: c.snapshotRingLocked(),
-					fontTotal:  c.fontTotal,
+				triggerTID := ExtractWineThreadID(line)
+				var tidHistory []string
+				if triggerTID != "" {
+					if tr, ok := c.threadRings[triggerTID]; ok {
+						tidHistory = tr.snapshot()
+					}
 				}
+				c.frozen = queueTraceSnapshot{
+					winstation:           append([]string(nil), c.winstation...),
+					errors:               append([]string(nil), c.errors...),
+					fontHead:             append([]string(nil), c.fontHead...),
+					fontTail:             c.fontTail.snapshot(),
+					triggerThreadID:      triggerTID,
+					triggerThreadHistory: tidHistory,
+					ringBefore:           c.ring.snapshot(),
+					fontTotal:            c.fontTotal,
+				}
+				// Freeze and immediately release per-thread rings once triggered to bound memory.
+				c.threadRings = nil
 			})
 		}
 	} else {
@@ -364,12 +451,35 @@ func formatTaggedTraceLine(source, line string) string {
 	return "[" + s + "] " + line
 }
 
+func (c *QueueTraceCollector) recordThreadRingLocked(rawLine, taggedLine string) {
+	if c.threadRings == nil {
+		return
+	}
+	tid := ExtractWineThreadID(rawLine)
+	if tid == "" {
+		return
+	}
+	tr, ok := c.threadRings[tid]
+	if !ok {
+		if len(c.threadRings) >= c.maxTrackedThreads {
+			return
+		}
+		tr = newBoundedStringRing(c.perThreadRingCap)
+		c.threadRings[tid] = tr
+	}
+	tr.push(taggedLine)
+}
+
 func (c *QueueTraceCollector) recordBucketsLocked(rawLine, taggedLine string) {
 	lower := strings.ToLower(rawLine)
-	if len(c.winstation) < c.winstationCap && matchesAnyKeyword(lower, bucketWinstationKeywords) {
+	if len(c.winstation) < c.winstationCap &&
+		!isWinstationBucketNoise(lower) &&
+		matchesAnyKeyword(lower, bucketWinstationKeywords) {
 		c.winstation = append(c.winstation, taggedLine)
 	}
-	if len(c.errors) < c.errorsCap && matchesAnyKeyword(lower, bucketErrorsLoaddllKeywords) {
+	if len(c.errors) < c.errorsCap &&
+		!isSuccessfulMappingLine(lower) &&
+		matchesAnyKeyword(lower, bucketErrorsLoaddllKeywords) {
 		c.errors = append(c.errors, taggedLine)
 	}
 	if matchesAnyKeyword(lower, bucketFontKeywords) {
@@ -377,45 +487,9 @@ func (c *QueueTraceCollector) recordBucketsLocked(rawLine, taggedLine string) {
 		if len(c.fontHead) < c.fontHeadCap {
 			c.fontHead = append(c.fontHead, taggedLine)
 		} else {
-			c.fontTail[c.fontTailHd] = taggedLine
-			c.fontTailHd = (c.fontTailHd + 1) % c.fontTailCap
-			if c.fontTailCt < c.fontTailCap {
-				c.fontTailCt++
-			}
+			c.fontTail.push(taggedLine)
 		}
 	}
-}
-
-func (c *QueueTraceCollector) pushRingLocked(line string) {
-	c.ring[c.ringHead] = line
-	c.ringHead = (c.ringHead + 1) % c.ringCap
-	if c.ringCount < c.ringCap {
-		c.ringCount++
-	}
-}
-
-func (c *QueueTraceCollector) snapshotFontTailLocked() []string {
-	out := make([]string, 0, c.fontTailCt)
-	if c.fontTailCt == 0 {
-		return out
-	}
-	start := (c.fontTailHd - c.fontTailCt + c.fontTailCap) % c.fontTailCap
-	for i := 0; i < c.fontTailCt; i++ {
-		out = append(out, c.fontTail[(start+i)%c.fontTailCap])
-	}
-	return out
-}
-
-func (c *QueueTraceCollector) snapshotRingLocked() []string {
-	out := make([]string, 0, c.ringCount)
-	if c.ringCount == 0 {
-		return out
-	}
-	start := (c.ringHead - c.ringCount + c.ringCap) % c.ringCap
-	for i := 0; i < c.ringCount; i++ {
-		out = append(out, c.ring[(start+i)%c.ringCap])
-	}
-	return out
 }
 
 func (c *QueueTraceCollector) releaseBuffersLocked() {
@@ -424,6 +498,7 @@ func (c *QueueTraceCollector) releaseBuffersLocked() {
 	c.fontHead = nil
 	c.fontTail = nil
 	c.ring = nil
+	c.threadRings = nil
 	c.after = nil
 	c.frozen = queueTraceSnapshot{}
 }
@@ -451,17 +526,24 @@ func (c *QueueTraceCollector) emitAndDumpSnapshot(snap queueTraceSnapshot, reaso
 }
 
 func buildQueueTraceSnapshotLines(snap queueTraceSnapshot, reason string) []string {
-	totalCap := 10 + len(snap.winstation) + len(snap.errors) + len(snap.fontHead) + len(snap.fontTail) + len(snap.ringBefore) + len(snap.after)
+	totalCap := 12 + len(snap.winstation) + len(snap.errors) + len(snap.fontHead) + len(snap.fontTail) +
+		len(snap.triggerThreadHistory) + len(snap.ringBefore) + len(snap.after)
 	lines := make([]string, 0, totalCap)
 
+	tidLabel := snap.triggerThreadID
+	if tidLabel == "" {
+		tidLabel = "unknown"
+	}
+
 	lines = append(lines, fmt.Sprintf(
-		"[BIONIC][QUEUE_TRACE] === BEGIN snapshot reason=%s winstation_queue=%d errors_loaddll=%d font_head=%d font_tail=%d font_total=%d ring_before=%d after=%d ===",
-		reason, len(snap.winstation), len(snap.errors), len(snap.fontHead), len(snap.fontTail), snap.fontTotal, len(snap.ringBefore), len(snap.after),
+		"[BIONIC][QUEUE_TRACE] === BEGIN snapshot reason=%s trigger_tid=%s winstation_queue=%d errors_loaddll=%d font_head=%d font_tail=%d font_total=%d trigger_thread_history=%d ring_before=%d after=%d ===",
+		reason, tidLabel, len(snap.winstation), len(snap.errors), len(snap.fontHead), len(snap.fontTail),
+		snap.fontTotal, len(snap.triggerThreadHistory), len(snap.ringBefore), len(snap.after),
 	))
 
 	lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][winstation_queue] count=%d", len(snap.winstation)))
 	for i, l := range snap.winstation {
-		lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][winstation_queue][%02d] %s", i+1, l))
+		lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][winstation_queue][%03d] %s", i+1, l))
 	}
 
 	lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][errors_loaddll] count=%d", len(snap.errors)))
@@ -477,6 +559,11 @@ func buildQueueTraceSnapshotLines(snap queueTraceSnapshot, reason string) []stri
 	lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][font_tail] count=%d", len(snap.fontTail)))
 	for i, l := range snap.fontTail {
 		lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][font_tail][%02d] %s", i+1, l))
+	}
+
+	lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][trigger_thread_history] tid=%s count=%d", tidLabel, len(snap.triggerThreadHistory)))
+	for i, l := range snap.triggerThreadHistory {
+		lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][trigger_thread_history][%02d] %s", i+1, l))
 	}
 
 	lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][ring_before] count=%d", len(snap.ringBefore)))
