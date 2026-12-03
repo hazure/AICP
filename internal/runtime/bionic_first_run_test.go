@@ -285,8 +285,8 @@ func TestBuildBionicEnvDefaultHODLLAndExtraEnvOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildBionicEnv default failed: %v", err)
 	}
-	if builtDefault.EnvMap["HODLL"] != "libarm64ecfex.dll" {
-		t.Fatalf("expected default HODLL=libarm64ecfex.dll, got %q", builtDefault.EnvMap["HODLL"])
+	if builtDefault.EnvMap["HODLL"] != "libwow64fex.dll" {
+		t.Fatalf("expected default HODLL=libwow64fex.dll, got %q", builtDefault.EnvMap["HODLL"])
 	}
 	if builtDefault.EnvMap["HODLL64"] != "libarm64ecfex.dll" {
 		t.Fatalf("expected default HODLL64=libarm64ecfex.dll, got %q", builtDefault.EnvMap["HODLL64"])
@@ -298,7 +298,7 @@ func TestBuildBionicEnvDefaultHODLLAndExtraEnvOverride(t *testing.T) {
 			WineRuntimeDir: wineDir,
 			WinePrefixDir:  prefixDir,
 			ExtraEnv: map[string]string{
-				"HODLL":   "libwow64fex.dll",
+				"HODLL":   "custom_fex32.dll",
 				"HODLL64": "custom_fex64.dll",
 			},
 		},
@@ -307,8 +307,8 @@ func TestBuildBionicEnvDefaultHODLLAndExtraEnvOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildBionicEnv override failed: %v", err)
 	}
-	if builtOverride.EnvMap["HODLL"] != "libwow64fex.dll" {
-		t.Fatalf("expected overridden HODLL=libwow64fex.dll, got %q", builtOverride.EnvMap["HODLL"])
+	if builtOverride.EnvMap["HODLL"] != "custom_fex32.dll" {
+		t.Fatalf("expected overridden HODLL=custom_fex32.dll, got %q", builtOverride.EnvMap["HODLL"])
 	}
 	if builtOverride.EnvMap["HODLL64"] != "custom_fex64.dll" {
 		t.Fatalf("expected overridden HODLL64=custom_fex64.dll, got %q", builtOverride.EnvMap["HODLL64"])
@@ -366,5 +366,82 @@ func TestMountFEXDLLsRecursiveAndIdempotent(t *testing.T) {
 	if report2.CopiedCount != 0 || report2.SkippedCount != 4 {
 		t.Fatalf("expected idempotent second pass (copied=0 skipped=4), got copied=%d skipped=%d",
 			report2.CopiedCount, report2.SkippedCount)
+	}
+}
+
+type fakeSeqRunner struct {
+	procs []ManagedProcess
+	idx   int
+}
+
+func (r *fakeSeqRunner) Start(_ context.Context, _ CommandSpec) (ManagedProcess, error) {
+	p := r.procs[r.idx]
+	if r.idx < len(r.procs)-1 {
+		r.idx++
+	}
+	return p, nil
+}
+
+func TestLaunchTreatsBenignGameProcWaitDelayExitZeroAsSuccess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test targets Unix/Android Bionic host")
+	}
+
+	root := t.TempDir()
+	wineDir := filepath.Join(root, "bionic_wine")
+	prefixDir := filepath.Join(root, "wineprefix_bionic")
+	gameDir := filepath.Join(root, "game")
+	if err := os.MkdirAll(prefixDir, 0o755); err != nil {
+		t.Fatalf("mkdir prefix: %v", err)
+	}
+	if err := os.MkdirAll(gameDir, 0o755); err != nil {
+		t.Fatalf("mkdir game: %v", err)
+	}
+	// Mark prefix converged so Launch skips wineboot
+	if err := os.WriteFile(filepath.Join(prefixDir, ".update-timestamp"), []byte("1"), 0o644); err != nil {
+		t.Fatalf("write .update-timestamp: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(prefixDir, "system.reg"), []byte("WINE REGISTRY"), 0o644); err != nil {
+		t.Fatalf("write system.reg: %v", err)
+	}
+
+	// Process 0 = wineserver, Process 1 = gameProc (exit 0 + exec.ErrWaitDelay)
+	runner := &fakeSeqRunner{
+		procs: []ManagedProcess{
+			&fakeWaitDelayProcess{exitCode: 0, hasState: true, waitErr: nil},
+			&fakeWaitDelayProcess{exitCode: 0, hasState: true, waitErr: exec.ErrWaitDelay},
+		},
+	}
+	sup := NewSupervisor(runner, nil, nil, nil)
+	res, err := sup.Launch(context.Background(), SessionConfig{
+		SessionID:      "game-waitdelay-ok",
+		WineRuntimeDir: wineDir,
+		WinePrefixDir:  prefixDir,
+		GameRootDir:    gameDir,
+		ExecutablePath: "winecfg",
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected benign gameProc exec.ErrWaitDelay with exit 0 to succeed, got: %v", err)
+	}
+	if res == nil || res.ExitCode != 0 {
+		t.Fatalf("expected ExitCode=0, got res=%+v", res)
+	}
+
+	// Non-zero exit code + exec.ErrWaitDelay MUST still fail
+	runnerFail := &fakeSeqRunner{
+		procs: []ManagedProcess{
+			&fakeWaitDelayProcess{exitCode: 0, hasState: true, waitErr: nil},
+			&fakeWaitDelayProcess{exitCode: 1, hasState: true, waitErr: exec.ErrWaitDelay},
+		},
+	}
+	supFail := NewSupervisor(runnerFail, nil, nil, nil)
+	if _, err := supFail.Launch(context.Background(), SessionConfig{
+		SessionID:      "game-waitdelay-fail",
+		WineRuntimeDir: wineDir,
+		WinePrefixDir:  prefixDir,
+		GameRootDir:    gameDir,
+		ExecutablePath: "winecfg",
+	}, nil); err == nil {
+		t.Fatalf("expected non-zero gameProc exit with exec.ErrWaitDelay to fail")
 	}
 }

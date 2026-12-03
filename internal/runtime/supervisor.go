@@ -330,11 +330,10 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 	return true, nil
 }
 
-// isBenignWinebootWaitDelay returns true when wineboot exited cleanly (exit code 0),
-// generated at least one prefix marker (system.reg or .update-timestamp), and Go's
-// exec.Cmd.Wait only returned exec.ErrWaitDelay because background Wine daemons
-// (e.g. services.exe) legitimately inherited stdout/stderr pipes.
-func isBenignWinebootWaitDelay(proc ManagedProcess, err error, prefixDir string) bool {
+// isBenignWaitDelayExitZero returns true when a process exited cleanly (exit code 0)
+// and Go's exec.Cmd.Wait only returned exec.ErrWaitDelay because background child
+// processes (e.g. Wine services.exe/winedevice.exe) inherited stdout/stderr pipes.
+func isBenignWaitDelayExitZero(proc ManagedProcess, err error) bool {
 	if !errors.Is(err, exec.ErrWaitDelay) {
 		return false
 	}
@@ -343,7 +342,15 @@ func isBenignWinebootWaitDelay(proc ManagedProcess, err error, prefixDir string)
 		return false
 	}
 	code, hasState := provider.ExitCode()
-	if !hasState || code != 0 {
+	return hasState && code == 0
+}
+
+// isBenignWinebootWaitDelay returns true when wineboot exited cleanly (exit code 0),
+// generated at least one prefix marker (system.reg or .update-timestamp), and Go's
+// exec.Cmd.Wait only returned exec.ErrWaitDelay because background Wine daemons
+// (e.g. services.exe) legitimately inherited stdout/stderr pipes.
+func isBenignWinebootWaitDelay(proc ManagedProcess, err error, prefixDir string) bool {
+	if !isBenignWaitDelayExitZero(proc, err) {
 		return false
 	}
 	return hasAnyPrefixMarker(prefixDir)
@@ -811,6 +818,11 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		}
 	}
 	gameStreamWG.Wait()
+
+	if isBenignWaitDelayExitZero(gameProc, waitErr) {
+		s.logf("[GAME] game process exited 0 with exec.ErrWaitDelay (background Wine child processes inherited stdio pipes); treating as normal exit")
+		waitErr = nil
+	}
 
 	exitCode := extractExitCode(waitErr)
 	res := &LaunchResult{
