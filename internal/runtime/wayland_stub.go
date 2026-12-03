@@ -20,10 +20,34 @@ import (
 // DefaultWaylandDisplayName is the default Wayland socket name exposed to Bionic Wine.
 const DefaultWaylandDisplayName = "wayland-0"
 
+// WaylandShmFrame describes a committed Wayland wl_shm buffer attached to a toplevel surface.
+// FD is valid for the duration of the callback; callers must not close FD directly.
+type WaylandShmFrame struct {
+	FD     int
+	Offset int32
+	Width  int32
+	Height int32
+	Stride int32
+	Format uint32
+}
+
+// FormatName returns the canonical pixel format name for Wayland wl_shm format codes.
+func (f WaylandShmFrame) FormatName() string {
+	switch f.Format {
+	case 0:
+		return "ARGB8888"
+	case 1:
+		return "XRGB8888"
+	default:
+		return fmt.Sprintf("UNKNOWN_%d", f.Format)
+	}
+}
+
 // WaylandStub is a lightweight pure-Go headless Wayland compositor stub that satisfies
 // winewayland.drv initialization (wl_display, wl_registry, wl_compositor, wl_subcompositor,
-// wl_shm, wl_output, xdg_wm_base, xdg_surface, xdg_toplevel, wl_seat, wl_surface) while
-// immediately closing any SCM_RIGHTS FDs received over the socket to prevent FD leaks.
+// wl_shm, wl_output, xdg_wm_base, xdg_surface, xdg_toplevel, wl_seat, wl_surface, wp_viewporter),
+// preserves wl_shm_pool FDs for toplevel commit frame forwarding, and closes all FDs cleanly
+// on pool/buffer destroy or client disconnect to prevent FD leaks.
 type WaylandStub struct {
 	socketPath string
 	width      int32
@@ -33,6 +57,8 @@ type WaylandStub struct {
 
 	mu           sync.Mutex
 	onLog        func(string)
+	onShmFrame   func(WaylandShmFrame) error
+	firstShmSent bool
 	nextClientID uint64
 	conns        map[*net.UnixConn]struct{}
 	closed       bool
@@ -100,6 +126,14 @@ func (s *WaylandStub) SocketPath() string { return s.socketPath }
 func (s *WaylandStub) SetLogger(fn func(string)) {
 	s.mu.Lock()
 	s.onLog = fn
+	s.mu.Unlock()
+}
+
+// SetShmFrameHandler configures an optional callback invoked whenever a toplevel wl_surface
+// commits a valid wl_shm buffer.
+func (s *WaylandStub) SetShmFrameHandler(fn func(WaylandShmFrame) error) {
+	s.mu.Lock()
+	s.onShmFrame = fn
 	s.mu.Unlock()
 }
 
@@ -203,11 +237,47 @@ const (
 	wlObjUnknown
 )
 
+type wlShmPoolState struct {
+	fd   int
+	size int32
+	refs int
+}
+
+func (p *wlShmPoolState) release() {
+	if p == nil {
+		return
+	}
+	p.refs--
+	if p.refs <= 0 && p.fd >= 0 {
+		_ = syscall.Close(p.fd)
+		p.fd = -1
+	}
+}
+
+func (p *wlShmPoolState) forceClose() {
+	if p == nil {
+		return
+	}
+	if p.fd >= 0 {
+		_ = syscall.Close(p.fd)
+		p.fd = -1
+	}
+	p.refs = 0
+}
+
 type wlObject struct {
 	id               uint32
 	kind             wlObjKind
 	pendingBuffer    uint32
 	pendingCallbacks []uint32
+	targetSurface    uint32
+	isToplevel       bool
+	shmPool          *wlShmPoolState
+	bufOffset        int32
+	bufWidth         int32
+	bufHeight        int32
+	bufStride        int32
+	bufFormat        uint32
 }
 
 type wlGlobalDef struct {
@@ -241,6 +311,19 @@ func (s *WaylandStub) serveClient(conn *net.UnixConn, clientID uint64) {
 	objs := map[uint32]*wlObject{
 		1: {id: 1, kind: wlObjDisplay},
 	}
+	openPools := make(map[*wlShmPoolState]struct{})
+	var pendingFDs []int
+	defer func() {
+		for _, fd := range pendingFDs {
+			if fd >= 0 {
+				_ = syscall.Close(fd)
+			}
+		}
+		for p := range openPools {
+			p.forceClose()
+		}
+	}()
+
 	var serial uint32 = 1
 	nextSerial := func() uint32 {
 		serial++
@@ -254,7 +337,7 @@ func (s *WaylandStub) serveClient(conn *net.UnixConn, clientID uint64) {
 	for {
 		n, oobn, _, _, err := conn.ReadMsgUnix(tmp, oob)
 		if oobn > 0 {
-			closeReceivedControlFDs(oob[:oobn])
+			pendingFDs = append(pendingFDs, parseReceivedControlFDs(oob[:oobn])...)
 		}
 		if n > 0 {
 			rxBuf = append(rxBuf, tmp[:n]...)
@@ -270,7 +353,7 @@ func (s *WaylandStub) serveClient(conn *net.UnixConn, clientID uint64) {
 					break
 				}
 				payload := rxBuf[8:msgSize]
-				if handleErr := s.handleMessage(conn, objs, objID, opcode, payload, nextSerial); handleErr != nil {
+				if handleErr := s.handleMessage(conn, objs, openPools, &pendingFDs, objID, opcode, payload, nextSerial); handleErr != nil {
 					if s.onErr != nil && !errors.Is(handleErr, io.EOF) && !errors.Is(handleErr, net.ErrClosed) {
 						s.onErr(handleErr)
 					}
@@ -278,6 +361,23 @@ func (s *WaylandStub) serveClient(conn *net.UnixConn, clientID uint64) {
 				}
 				rxBuf = rxBuf[msgSize:]
 			}
+			// Any FDs not consumed by wl_shm.create_pool once all complete messages are drained
+			// are closed immediately to guarantee zero FD leaks.
+			if len(rxBuf) == 0 && len(pendingFDs) > 0 {
+				for _, fd := range pendingFDs {
+					if fd >= 0 {
+						_ = syscall.Close(fd)
+					}
+				}
+				pendingFDs = pendingFDs[:0]
+			}
+		} else if len(pendingFDs) > 0 {
+			for _, fd := range pendingFDs {
+				if fd >= 0 {
+					_ = syscall.Close(fd)
+				}
+			}
+			pendingFDs = pendingFDs[:0]
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
@@ -288,11 +388,12 @@ func (s *WaylandStub) serveClient(conn *net.UnixConn, clientID uint64) {
 	}
 }
 
-func closeReceivedControlFDs(oob []byte) {
+func parseReceivedControlFDs(oob []byte) []int {
 	scms, err := syscall.ParseSocketControlMessage(oob)
 	if err != nil {
-		return
+		return nil
 	}
+	var out []int
 	for _, scm := range scms {
 		fds, parseErr := syscall.ParseUnixRights(&scm)
 		if parseErr != nil {
@@ -300,15 +401,18 @@ func closeReceivedControlFDs(oob []byte) {
 		}
 		for _, fd := range fds {
 			if fd >= 0 {
-				_ = syscall.Close(fd)
+				out = append(out, fd)
 			}
 		}
 	}
+	return out
 }
 
 func (s *WaylandStub) handleMessage(
 	conn *net.UnixConn,
 	objs map[uint32]*wlObject,
+	openPools map[*wlShmPoolState]struct{},
+	pendingFDs *[]int,
 	objID uint32,
 	opcode uint16,
 	payload []byte,
@@ -429,25 +533,70 @@ func (s *WaylandStub) handleMessage(
 		}
 
 	case wlObjShm:
-		if opcode == 0 && len(payload) >= 4 { // create_pool(id: new_id, size: int32; fd via SCM_RIGHTS)
+		if opcode == 0 && len(payload) >= 8 { // create_pool(id: new_id, size: int32; fd via SCM_RIGHTS)
 			id := binary.LittleEndian.Uint32(payload[0:4])
-			objs[id] = &wlObject{id: id, kind: wlObjShmPool}
+			size := int32(binary.LittleEndian.Uint32(payload[4:8]))
+			fd := -1
+			if len(*pendingFDs) > 0 {
+				fd = (*pendingFDs)[0]
+				*pendingFDs = (*pendingFDs)[1:]
+			}
+			pool := &wlShmPoolState{fd: fd, size: size, refs: 1}
+			openPools[pool] = struct{}{}
+			objs[id] = &wlObject{id: id, kind: wlObjShmPool, shmPool: pool}
 		}
 
 	case wlObjShmPool:
 		switch opcode {
-		case 0: // create_buffer(id: new_id, ...)
+		case 0: // create_buffer(id: new_id, offset: i32, width: i32, height: i32, stride: i32, format: u32)
 			if len(payload) >= 4 {
 				id := binary.LittleEndian.Uint32(payload[0:4])
-				objs[id] = &wlObject{id: id, kind: wlObjBuffer}
+				var offset, width, height, stride int32
+				var format uint32
+				if len(payload) >= 24 {
+					offset = int32(binary.LittleEndian.Uint32(payload[4:8]))
+					width = int32(binary.LittleEndian.Uint32(payload[8:12]))
+					height = int32(binary.LittleEndian.Uint32(payload[12:16]))
+					stride = int32(binary.LittleEndian.Uint32(payload[16:20]))
+					format = binary.LittleEndian.Uint32(payload[20:24])
+				}
+				if obj.shmPool != nil {
+					obj.shmPool.refs++
+				}
+				objs[id] = &wlObject{
+					id:        id,
+					kind:      wlObjBuffer,
+					shmPool:   obj.shmPool,
+					bufOffset: offset,
+					bufWidth:  width,
+					bufHeight: height,
+					bufStride: stride,
+					bufFormat: format,
+				}
 			}
 		case 1: // destroy
+			if obj.shmPool != nil {
+				obj.shmPool.release()
+				if obj.shmPool.fd < 0 {
+					delete(openPools, obj.shmPool)
+				}
+			}
 			delete(objs, objID)
 			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+		case 2: // resize(size: int32)
+			if len(payload) >= 4 && obj.shmPool != nil {
+				obj.shmPool.size = int32(binary.LittleEndian.Uint32(payload[0:4]))
+			}
 		}
 
 	case wlObjBuffer:
 		if opcode == 0 { // destroy
+			if obj.shmPool != nil {
+				obj.shmPool.release()
+				if obj.shmPool.fd < 0 {
+					delete(openPools, obj.shmPool)
+				}
+			}
 			delete(objs, objID)
 			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
 		}
@@ -463,9 +612,10 @@ func (s *WaylandStub) handleMessage(
 				objs[id] = &wlObject{id: id, kind: wlObjXdgPositioner}
 			}
 		case 2: // get_xdg_surface(id: new_id, surface: object)
-			if len(payload) >= 4 {
+			if len(payload) >= 8 {
 				id := binary.LittleEndian.Uint32(payload[0:4])
-				objs[id] = &wlObject{id: id, kind: wlObjXdgSurface}
+				surfID := binary.LittleEndian.Uint32(payload[4:8])
+				objs[id] = &wlObject{id: id, kind: wlObjXdgSurface, targetSurface: surfID}
 			}
 		case 3: // pong(serial)
 			return nil
@@ -481,7 +631,10 @@ func (s *WaylandStub) handleMessage(
 				return nil
 			}
 			topID := binary.LittleEndian.Uint32(payload[0:4])
-			objs[topID] = &wlObject{id: topID, kind: wlObjXdgToplevel}
+			objs[topID] = &wlObject{id: topID, kind: wlObjXdgToplevel, targetSurface: obj.targetSurface}
+			if surfObj, ok := objs[obj.targetSurface]; ok && surfObj.kind == wlObjSurface {
+				surfObj.isToplevel = true
+			}
 
 			// xdg_toplevel.configure(width, height, states=[ACTIVATED(4)]) (opcode 0)
 			var topCfg []byte
@@ -567,7 +720,20 @@ func (s *WaylandStub) handleMessage(
 			if obj.pendingBuffer != 0 {
 				bufID := obj.pendingBuffer
 				obj.pendingBuffer = 0
-				if _, ok := objs[bufID]; ok {
+				if bufObj, ok := objs[bufID]; ok {
+					if obj.isToplevel && bufObj.shmPool != nil && bufObj.shmPool.fd >= 0 &&
+						bufObj.bufWidth > 0 && bufObj.bufHeight > 0 &&
+						bufObj.bufStride >= bufObj.bufWidth*4 &&
+						(bufObj.bufFormat == 0 || bufObj.bufFormat == 1) {
+						s.dispatchShmFrame(WaylandShmFrame{
+							FD:     bufObj.shmPool.fd,
+							Offset: bufObj.bufOffset,
+							Width:  bufObj.bufWidth,
+							Height: bufObj.bufHeight,
+							Stride: bufObj.bufStride,
+							Format: bufObj.bufFormat,
+						})
+					}
 					if err := writeWLMessage(conn, bufID, 0, nil); err != nil { // wl_buffer.release
 						return err
 					}
@@ -590,6 +756,26 @@ func (s *WaylandStub) handleMessage(
 	}
 
 	return nil
+}
+
+func (s *WaylandStub) dispatchShmFrame(frame WaylandShmFrame) {
+	s.mu.Lock()
+	handler := s.onShmFrame
+	first := !s.firstShmSent
+	if first {
+		s.firstShmSent = true
+	}
+	s.mu.Unlock()
+
+	if first {
+		s.logf("[WAYLAND_SHM] first toplevel frame committed: %dx%d stride=%d offset=%d format=%s",
+			frame.Width, frame.Height, frame.Stride, frame.Offset, frame.FormatName())
+	}
+	if handler != nil {
+		if err := handler(frame); err != nil {
+			s.logf("[WAYLAND_SHM][WARN] frame forward failed: %v", err)
+		}
+	}
 }
 
 func resolveGlobalKind(name uint32, iface string) wlObjKind {

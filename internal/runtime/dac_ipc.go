@@ -410,6 +410,40 @@ func (s *DACDisplayServer) sendToSingleConsumer(c *net.UnixConn, msg DisplayCont
 	return true
 }
 
+// BroadcastFrame sends a display frame message and optional SCM_RIGHTS FDs directly
+// to all subscribed consumers without taking ownership of fds (caller remains responsible
+// for closing fds). Returns the number of consumers that received the frame.
+func (s *DACDisplayServer) BroadcastFrame(msg DisplayControlMessage, fds []int) int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	if s.closed || len(s.consumers) == 0 {
+		s.mu.Unlock()
+		return 0
+	}
+	targets := make([]*net.UnixConn, 0, len(s.consumers))
+	for c := range s.consumers {
+		targets = append(targets, c)
+	}
+	s.mu.Unlock()
+
+	if len(fds) > 0 {
+		msg.HasFD = true
+	}
+	var oob []byte
+	if len(fds) > 0 {
+		oob = syscall.UnixRights(fds...)
+	}
+	relayed := 0
+	for _, c := range targets {
+		if s.sendToSingleConsumer(c, msg, oob) {
+			relayed++
+		}
+	}
+	return relayed
+}
+
 func (s *DACDisplayServer) relayToConsumers(msg DisplayControlMessage, fds []int) int {
 	s.mu.Lock()
 	targets := make([]*net.UnixConn, 0, len(s.consumers))

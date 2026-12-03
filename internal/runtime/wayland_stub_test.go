@@ -417,3 +417,201 @@ func TestWaylandStubWpViewporterProtocol(t *testing.T) {
 			delViewport, delViewporter, gotSyncDone)
 	}
 }
+
+func TestWaylandStubShmFrameRelayAndFDLifecycle(t *testing.T) {
+	runtimeDir, err := os.MkdirTemp("", "wlshm")
+	if err != nil {
+		t.Fatalf("MkdirTemp failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(runtimeDir) })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Start DACDisplayServer + consumer to verify end-to-end BroadcastFrame relay.
+	dacSock := filepath.Join(runtimeDir, "d.sock")
+	displaySrv, err := StartDACDisplayServer(ctx, "test-shm-relay", dacSock, nil, nil)
+	if err != nil {
+		t.Fatalf("StartDACDisplayServer failed: %v", err)
+	}
+	defer func() { _ = displaySrv.Close() }()
+
+	consumer, err := ConnectDACDisplayConsumer(dacSock, "sess-shm-1")
+	if err != nil {
+		t.Fatalf("ConnectDACDisplayConsumer failed: %v", err)
+	}
+	defer func() { _ = consumer.Close() }()
+
+	stub, err := StartWaylandStub(ctx, runtimeDir, DefaultWaylandDisplayName, 640, 480, func(e error) {
+		t.Logf("wayland stub warn: %v", e)
+	})
+	if err != nil {
+		t.Fatalf("StartWaylandStub failed: %v", err)
+	}
+	defer func() { _ = stub.Close() }()
+
+	var logMu sync.Mutex
+	var logs []string
+	stub.SetLogger(func(msg string) {
+		logMu.Lock()
+		logs = append(logs, msg)
+		logMu.Unlock()
+	})
+
+	capturedFDCh := make(chan int, 2)
+	stub.SetShmFrameHandler(func(frame WaylandShmFrame) error {
+		capturedFDCh <- frame.FD
+		displaySrv.BroadcastFrame(DisplayControlMessage{
+			Type:      DisplayMsgShmFrame,
+			SessionID: "sess-shm-1",
+			Width:     int(frame.Width),
+			Height:    int(frame.Height),
+			Stride:    int(frame.Stride),
+			Offset:    int(frame.Offset),
+			Format:    frame.FormatName(),
+			HasFD:     true,
+		}, []int{frame.FD})
+		return nil
+	})
+
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: stub.SocketPath(), Net: "unix"})
+	if err != nil {
+		t.Fatalf("DialUnix wayland stub: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Bind wl_compositor(10), wl_shm(11), xdg_wm_base(13)
+	sendWLReq(t, conn, 1, 1, encodeUint32(2))
+	sendWLReq(t, conn, 1, 0, encodeUint32(3))
+	ev1 := readWLEvents(t, conn, 250*time.Millisecond)
+	globals := make(map[string]uint32)
+	for _, ev := range ev1 {
+		if ev.objID == 2 && ev.opcode == 0 && len(ev.payload) >= 12 {
+			name := binary.LittleEndian.Uint32(ev.payload[0:4])
+			sLen := int(binary.LittleEndian.Uint32(ev.payload[4:8]))
+			if sLen > 1 && 8+sLen <= len(ev.payload) {
+				globals[string(ev.payload[8:8+sLen-1])] = name
+			}
+		}
+	}
+	bindGlobal := func(iface string, newID uint32) {
+		var p []byte
+		p = appendUint32(p, globals[iface])
+		p = appendWLString(p, iface)
+		p = appendUint32(p, 1)
+		p = appendUint32(p, newID)
+		sendWLReq(t, conn, 2, 0, p)
+	}
+	bindGlobal("wl_compositor", 10)
+	bindGlobal("wl_shm", 11)
+	bindGlobal("xdg_wm_base", 13)
+	_ = readWLEvents(t, conn, 150*time.Millisecond)
+
+	// Create surface(20) -> xdg_surface(21) -> xdg_toplevel(22)
+	sendWLReq(t, conn, 10, 0, encodeUint32(20))
+	var xdgSurfP []byte
+	xdgSurfP = appendUint32(xdgSurfP, 21)
+	xdgSurfP = appendUint32(xdgSurfP, 20)
+	sendWLReq(t, conn, 13, 2, xdgSurfP)
+	sendWLReq(t, conn, 21, 1, encodeUint32(22))
+	_ = readWLEvents(t, conn, 150*time.Millisecond)
+
+	// Prepare SHM backing file with 4-byte leading offset + 2x2 XRGB8888 pixels (16 bytes).
+	shmFile, err := os.CreateTemp(runtimeDir, "wl_shm_test_*.bin")
+	if err != nil {
+		t.Fatalf("CreateTemp shmFile: %v", err)
+	}
+	defer func() { _ = shmFile.Close() }()
+	// Offset 4 bytes + 2x2 pixels in little-endian [B, G, R, X]
+	payloadBytes := []byte{
+		0x00, 0x00, 0x00, 0x00, // 4-byte offset padding
+		0x11, 0x22, 0x33, 0xFF, // (0,0)
+		0x44, 0x55, 0x66, 0xFF, // (1,0)
+		0x77, 0x88, 0x99, 0xFF, // (0,1)
+		0xAA, 0xBB, 0xCC, 0xFF, // (1,1)
+	}
+	if _, err := shmFile.Write(payloadBytes); err != nil {
+		t.Fatalf("write shmFile: %v", err)
+	}
+
+	// Send wl_shm(11).create_pool(id=30, size=20) with SCM_RIGHTS fd
+	var poolP []byte
+	poolP = appendUint32(poolP, 30)
+	poolP = appendUint32(poolP, uint32(len(payloadBytes)))
+	poolFrame := make([]byte, 8+len(poolP))
+	binary.LittleEndian.PutUint32(poolFrame[0:4], 11)
+	binary.LittleEndian.PutUint32(poolFrame[4:8], (uint32(len(poolFrame))<<16)|0)
+	copy(poolFrame[8:], poolP)
+	rights := syscall.UnixRights(int(shmFile.Fd()))
+	if _, _, err := conn.WriteMsgUnix(poolFrame, rights, nil); err != nil {
+		t.Fatalf("WriteMsgUnix create_pool: %v", err)
+	}
+
+	// Test wl_shm_pool(30).resize(size=40)
+	sendWLReq(t, conn, 30, 2, encodeUint32(40))
+
+	// wl_shm_pool(30).create_buffer(id=31, offset=4, width=2, height=2, stride=8, format=1[XRGB8888])
+	var bufP []byte
+	bufP = appendUint32(bufP, 31)
+	bufP = appendUint32(bufP, 4)
+	bufP = appendUint32(bufP, 2)
+	bufP = appendUint32(bufP, 2)
+	bufP = appendUint32(bufP, 8)
+	bufP = appendUint32(bufP, 1)
+	sendWLReq(t, conn, 30, 0, bufP)
+
+	// Destroy pool(30) immediately (common Wayland client pattern); buffer(31) must retain FD!
+	sendWLReq(t, conn, 30, 1, nil)
+
+	// Attach buffer(31) and commit surface(20)
+	var attachP []byte
+	attachP = appendUint32(attachP, 31)
+	attachP = appendUint32(attachP, 0)
+	attachP = appendUint32(attachP, 0)
+	sendWLReq(t, conn, 20, 1, attachP)
+	sendWLReq(t, conn, 20, 6, nil)
+
+	// Consumer must receive relayed shm_frame with readable pixel bytes at offset 4.
+	msg, fds, err := consumer.ReceiveMessageWithFDs()
+	if err != nil {
+		t.Fatalf("consumer ReceiveMessageWithFDs failed: %v", err)
+	}
+	defer closeReceivedFDs(fds)
+	if msg.Type != DisplayMsgShmFrame || msg.Width != 2 || msg.Height != 2 || msg.Stride != 8 || msg.Offset != 4 || msg.Format != "XRGB8888" {
+		t.Fatalf("unexpected relayed shm_frame msg: %+v", msg)
+	}
+	if len(fds) != 1 {
+		t.Fatalf("expected 1 relayed FD, got %d", len(fds))
+	}
+	gotPixels := make([]byte, 16)
+	n, err := syscall.Pread(fds[0], gotPixels, int64(msg.Offset))
+	if err != nil || n != 16 {
+		t.Fatalf("Pread relayed shm FD failed: n=%d err=%v", n, err)
+	}
+	if string(gotPixels) != string(payloadBytes[4:]) {
+		t.Fatalf("pixel mismatch: got %x want %x", gotPixels, payloadBytes[4:])
+	}
+
+	var stubFD int
+	select {
+	case stubFD = <-capturedFDCh:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for captured stub FD")
+	}
+
+	// Destroy buffer(31) and sync -> pool FD inside stub must now be closed (zero leak).
+	sendWLReq(t, conn, 31, 0, nil)
+	sendWLReq(t, conn, 1, 0, encodeUint32(40))
+	_ = readWLEvents(t, conn, 250*time.Millisecond)
+
+	var st syscall.Stat_t
+	if fstatErr := syscall.Fstat(stubFD, &st); fstatErr == nil {
+		t.Fatalf("expected stub shm pool FD %d to be closed after pool+buffer destroy", stubFD)
+	}
+
+	logMu.Lock()
+	joinedLogs := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joinedLogs, "[WAYLAND_SHM] first toplevel frame committed") {
+		t.Fatalf("expected [WAYLAND_SHM] first frame log, got:\n%s", joinedLogs)
+	}
+}

@@ -794,6 +794,24 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 			}
 		}()
 
+		if waylandStub != nil {
+			sessionID := cfg.SessionID
+			bridge := displayBridge
+			waylandStub.SetShmFrameHandler(func(frame WaylandShmFrame) error {
+				bridge.BroadcastFrame(DisplayControlMessage{
+					Type:      DisplayMsgShmFrame,
+					SessionID: sessionID,
+					Width:     int(frame.Width),
+					Height:    int(frame.Height),
+					Stride:    int(frame.Stride),
+					Offset:    int(frame.Offset),
+					Format:    frame.FormatName(),
+					HasFD:     true,
+				}, []int{frame.FD})
+				return nil
+			})
+		}
+
 		if s.Emitter != nil {
 			transport := strings.TrimSpace(cfg.DisplayBackend)
 			if transport == "" {

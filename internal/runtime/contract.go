@@ -48,6 +48,7 @@ const (
 	DisplayMsgSurfaceDestroyed  = "surface_destroyed"
 	DisplayMsgFramePresent      = "frame_present"
 	DisplayMsgFramePresented    = "frame_presented"
+	DisplayMsgShmFrame          = "shm_frame"
 	DisplayMsgConsumerSubscribe = "consumer_subscribe"
 	DisplayMsgPing              = "ping"
 	DisplayMsgAck               = "ack"
@@ -121,6 +122,7 @@ type DisplayControlMessage struct {
 	Height    int    `json:"height,omitempty"`
 	Format    string `json:"format,omitempty"`
 	Stride    int    `json:"stride,omitempty"`
+	Offset    int    `json:"offset,omitempty"`
 	HasFD     bool   `json:"hasFd,omitempty"`
 	Message   string `json:"message,omitempty"`
 }

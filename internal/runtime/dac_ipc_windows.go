@@ -38,6 +38,9 @@ func (s *DACDisplayServer) SocketPath() string { return s.socketPath }
 // Close is a no-op on Windows.
 func (s *DACDisplayServer) Close() error { return nil }
 
+// BroadcastFrame is a no-op on Windows.
+func (s *DACDisplayServer) BroadcastFrame(_ DisplayControlMessage, _ []int) int { return 0 }
+
 // SendDisplayMessageWithFDs returns an unsupported error on Windows.
 func SendDisplayMessageWithFDs(_ string, _ DisplayControlMessage, _ []int) (*DisplayControlMessage, error) {
 	return nil, errDACIPCNotSupportedOnWindows
