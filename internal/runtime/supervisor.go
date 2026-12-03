@@ -252,15 +252,18 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 	}
 
 	wineBin := filepath.Join(cfg.WineRuntimeDir, "bin", "wine")
-	bootEnv := append([]string(nil), env...)
+	bootEnv := AppendWinebootDebugChannels(env)
 	bootEnv = append(bootEnv, "WINEDLLOVERRIDES=mscoree,mshtml=d")
 
 	outR, outW := io.Pipe()
 	errR, errW := io.Pipe()
 	var streamWG sync.WaitGroup
 	streamWG.Add(2)
+	queueTrace := NewQueueTraceCollector(func(msg string) {
+		s.logf("%s", msg)
+	})
 	go s.streamLines("wineboot:out", outR, &streamWG)
-	go s.streamLines("wineboot:err", errR, &streamWG)
+	go s.streamLinesWithTrace("wineboot:err", errR, &streamWG, queueTrace)
 
 	proc, err := s.Runner.Start(ctx, CommandSpec{
 		Path:   wineBin,
@@ -1164,14 +1167,27 @@ func isProtectedSystemProcess(cmdline string) bool {
 }
 
 func (s *Supervisor) streamLines(tag string, r io.Reader, wg *sync.WaitGroup) {
+	s.streamLinesWithTrace(tag, r, wg, nil)
+}
+
+func (s *Supervisor) streamLinesWithTrace(tag string, r io.Reader, wg *sync.WaitGroup, trace *QueueTraceCollector) {
 	defer wg.Done()
+	if trace != nil {
+		defer trace.FlushOnEOF()
+	}
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 4096), 256*1024)
 	isErrStream := strings.HasSuffix(tag, ":err")
 	for scanner.Scan() {
 		line := scanner.Text()
-		s.logf("[%s] %s", tag, line)
-		if isErrStream && strings.Contains(line, "Cannot get server thread queue") {
+		forward := true
+		if trace != nil {
+			forward = trace.Observe(line)
+		}
+		if forward {
+			s.logf("[%s] %s", tag, line)
+		}
+		if isErrStream && strings.Contains(line, QueueTraceTriggerSubstring) {
 			s.triggerServerQueueFDDiag(tag)
 		}
 	}
