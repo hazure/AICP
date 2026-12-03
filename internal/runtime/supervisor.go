@@ -144,6 +144,51 @@ func NewSupervisor(runner CommandRunner, probe SystemProbe, registry *Registry, 
 	}
 }
 
+// EnsureWinePrefixLayout ensures `<prefix>/drive_c/windows/system32` and `<prefix>/dosdevices/c:`
+// exist, repairing any PRoot `--link2symlink` fake regular file or broken symlink at `dosdevices/c:`
+// into a real relative symlink `../drive_c`.
+func EnsureWinePrefixLayout(prefixDir string) error {
+	cleaned := strings.TrimSpace(prefixDir)
+	if cleaned == "" {
+		return errors.New("winePrefixDir is required")
+	}
+	system32Dir := filepath.Join(cleaned, "drive_c", "windows", "system32")
+	if err := os.MkdirAll(system32Dir, 0o755); err != nil {
+		return fmt.Errorf("create drive_c/windows/system32: %w", err)
+	}
+	dosdevicesDir := filepath.Join(cleaned, "dosdevices")
+	if err := os.MkdirAll(dosdevicesDir, 0o755); err != nil {
+		return fmt.Errorf("create dosdevices dir: %w", err)
+	}
+
+	cLink := filepath.Join(dosdevicesDir, "c:")
+	const wantTarget = "../drive_c"
+	needsRecreate := true
+	if info, err := os.Lstat(cLink); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			if target, readErr := os.Readlink(cLink); readErr == nil && target == wantTarget {
+				if statInfo, statErr := os.Stat(cLink); statErr == nil && statInfo.IsDir() {
+					needsRecreate = false
+				}
+			}
+		}
+		if needsRecreate {
+			if rmErr := os.RemoveAll(cLink); rmErr != nil {
+				return fmt.Errorf("remove invalid dosdevices/c: entry: %w", rmErr)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("lstat dosdevices/c:: %w", err)
+	}
+
+	if needsRecreate {
+		if err := os.Symlink(wantTarget, cLink); err != nil {
+			return fmt.Errorf("create dosdevices/c: symlink -> %s: %w", wantTarget, err)
+		}
+	}
+	return nil
+}
+
 // InitPrefix ensures WinePrefixDir is initialized and converges on `.update-timestamp` + `system.reg`.
 func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []string) (bool, error) {
 	if strings.TrimSpace(cfg.WinePrefixDir) == "" {
@@ -151,6 +196,9 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 	}
 	if err := os.MkdirAll(cfg.WinePrefixDir, 0o755); err != nil {
 		return false, fmt.Errorf("create wineprefix: %w", err)
+	}
+	if err := EnsureWinePrefixLayout(cfg.WinePrefixDir); err != nil {
+		return false, fmt.Errorf("repair wineprefix layout: %w", err)
 	}
 	if HasConvergedPrefix(cfg.WinePrefixDir) {
 		return false, nil
@@ -367,10 +415,24 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	gpu := ProbeGPU(s.Probe, gpuOpts)
 	s.logf("[GPU] driver=%s hasKgsl=%v icd=%s reason=%s", gpu.DriverKind, gpu.HasKGSL, gpu.ICDPath, gpu.Reason)
 
+	var vulkanShimDir string
+	if strings.TrimSpace(cfg.WinePrefixDir) != "" {
+		if err := EnsureWinePrefixLayout(cfg.WinePrefixDir); err != nil {
+			return nil, fmt.Errorf("ensure wineprefix layout: %w", err)
+		}
+		candidateShimDir := filepath.Join(cfg.WinePrefixDir, ".aicl_vulkan_shim")
+		if _, shimErr := EnsureVulkanShimDir(candidateShimDir, DefaultAndroidVulkanLoaderPath); shimErr != nil {
+			s.logf("[WARN] failed preparing vulkan shim dir %s: %v", candidateShimDir, shimErr)
+		} else {
+			vulkanShimDir = candidateShimDir
+		}
+	}
+
 	builtEnv, err := BuildBionicEnv(BionicEnvOptions{
-		Session: cfg,
-		GPU:     gpu,
-		BaseEnv: baseEnv,
+		Session:       cfg,
+		GPU:           gpu,
+		BaseEnv:       baseEnv,
+		VulkanShimDir: vulkanShimDir,
 	})
 	if err != nil {
 		return nil, err

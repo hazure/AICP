@@ -11,11 +11,48 @@ import (
 
 // BionicEnvOptions configures environment construction for Bionic Wine + FEX + DAC.
 type BionicEnvOptions struct {
-	Session   SessionConfig
-	GPU       GpuProbeResult
-	BaseEnv   map[string]string
-	WineDebug string
-	DXVKHUD   string
+	Session       SessionConfig
+	GPU           GpuProbeResult
+	BaseEnv       map[string]string
+	WineDebug     string
+	DXVKHUD       string
+	VulkanShimDir string
+}
+
+// DefaultAndroidVulkanLoaderPath is the Android Bionic system Vulkan loader library path.
+const DefaultAndroidVulkanLoaderPath = "/system/lib64/libvulkan.so"
+
+// EnsureVulkanShimDir creates a private directory containing `libvulkan.so.1 -> targetLib`
+// so Wine's `winevulkan` can dlopen `libvulkan.so.1` on Android Bionic (which only ships `libvulkan.so`).
+func EnsureVulkanShimDir(shimDir, targetLib string) (string, error) {
+	cleanedDir := strings.TrimSpace(shimDir)
+	if cleanedDir == "" {
+		return "", errors.New("vulkan shim dir is required")
+	}
+	target := strings.TrimSpace(targetLib)
+	if target == "" {
+		target = DefaultAndroidVulkanLoaderPath
+	}
+	if err := os.MkdirAll(cleanedDir, 0o755); err != nil {
+		return "", fmt.Errorf("create vulkan shim dir: %w", err)
+	}
+	linkPath := filepath.Join(cleanedDir, "libvulkan.so.1")
+	if info, err := os.Lstat(linkPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			if existingTarget, readErr := os.Readlink(linkPath); readErr == nil && existingTarget == target {
+				return linkPath, nil
+			}
+		}
+		if rmErr := os.RemoveAll(linkPath); rmErr != nil {
+			return "", fmt.Errorf("remove stale libvulkan.so.1 entry: %w", rmErr)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("stat libvulkan.so.1: %w", err)
+	}
+	if err := os.Symlink(target, linkPath); err != nil {
+		return "", fmt.Errorf("symlink libvulkan.so.1 -> %s: %w", target, err)
+	}
+	return linkPath, nil
 }
 
 // BuiltBionicEnv holds the sanitized, proot-free environment map and slice for exec.
@@ -62,9 +99,16 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 
 	wineBinDir := filepath.Join(wineRoot, "bin")
 	wineLibDir := filepath.Join(wineRoot, "lib")
+	wineUnixLibDir := filepath.Join(wineLibDir, "wine", "aarch64-unix")
 	wineShareDir := filepath.Join(wineRoot, "share", "wine")
 	wineDllAarch64 := filepath.Join(wineLibDir, "wine", "aarch64-windows")
 	wineDllBase := filepath.Join(wineLibDir, "wine")
+
+	ldPrefixes := make([]string, 0, 3)
+	if shimDir := strings.TrimSpace(opts.VulkanShimDir); shimDir != "" {
+		ldPrefixes = append(ldPrefixes, filepath.Clean(shimDir))
+	}
+	ldPrefixes = append(ldPrefixes, wineLibDir, wineUnixLibDir)
 
 	env["WINEPREFIX"] = prefixDir
 	env["WINELOADER"] = filepath.Join(wineBinDir, "wine")
@@ -80,7 +124,7 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 	env["WINEDEBUG"] = wineDebug
 
 	env["PATH"] = prependUniquePaths([]string{wineBinDir}, env["PATH"])
-	env["LD_LIBRARY_PATH"] = prependUniquePaths([]string{wineLibDir}, env["LD_LIBRARY_PATH"])
+	env["LD_LIBRARY_PATH"] = prependUniquePaths(ldPrefixes, env["LD_LIBRARY_PATH"])
 
 	if strings.TrimSpace(env["HOME"]) == "" {
 		env["HOME"] = prefixDir
@@ -160,7 +204,7 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 		if trimmedKey == "LD_LIBRARY_PATH" {
 			cleaned := filterLegacyPathSegments(v)
 			if cleaned != "" {
-				env["LD_LIBRARY_PATH"] = prependUniquePaths([]string{wineLibDir}, env["LD_LIBRARY_PATH"]+string(os.PathListSeparator)+cleaned)
+				env["LD_LIBRARY_PATH"] = prependUniquePaths(ldPrefixes, env["LD_LIBRARY_PATH"]+string(os.PathListSeparator)+cleaned)
 			}
 			continue
 		}
