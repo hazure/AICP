@@ -178,9 +178,9 @@ func NewSupervisor(runner CommandRunner, probe SystemProbe, registry *Registry, 
 	}
 }
 
-// EnsureWinePrefixLayout ensures `<prefix>/drive_c/windows/system32` and `<prefix>/dosdevices/c:`
-// exist, repairing any PRoot `--link2symlink` fake regular file or broken symlink at `dosdevices/c:`
-// into a real relative symlink `../drive_c`.
+// EnsureWinePrefixLayout ensures `<prefix>/drive_c/windows/system32`, `<prefix>/dosdevices/c:`
+// (`../drive_c`), and `<prefix>/dosdevices/z:` (`/`) exist as real symlinks, repairing any
+// PRoot `--link2symlink` fake regular file or broken symlink.
 func EnsureWinePrefixLayout(prefixDir string) error {
 	cleaned := strings.TrimSpace(prefixDir)
 	if cleaned == "" {
@@ -195,29 +195,37 @@ func EnsureWinePrefixLayout(prefixDir string) error {
 		return fmt.Errorf("create dosdevices dir: %w", err)
 	}
 
-	cLink := filepath.Join(dosdevicesDir, "c:")
-	const wantTarget = "../drive_c"
+	if err := ensureDosdeviceSymlink(filepath.Join(dosdevicesDir, "c:"), "../drive_c"); err != nil {
+		return err
+	}
+	if err := ensureDosdeviceSymlink(filepath.Join(dosdevicesDir, "z:"), "/"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func ensureDosdeviceSymlink(linkPath, wantTarget string) error {
 	needsRecreate := true
-	if info, err := os.Lstat(cLink); err == nil {
+	if info, err := os.Lstat(linkPath); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			if target, readErr := os.Readlink(cLink); readErr == nil && target == wantTarget {
-				if statInfo, statErr := os.Stat(cLink); statErr == nil && statInfo.IsDir() {
+			if target, readErr := os.Readlink(linkPath); readErr == nil && target == wantTarget {
+				if statInfo, statErr := os.Stat(linkPath); statErr == nil && statInfo.IsDir() {
 					needsRecreate = false
 				}
 			}
 		}
 		if needsRecreate {
-			if rmErr := os.RemoveAll(cLink); rmErr != nil {
-				return fmt.Errorf("remove invalid dosdevices/c: entry: %w", rmErr)
+			if rmErr := os.RemoveAll(linkPath); rmErr != nil {
+				return fmt.Errorf("remove invalid %s entry: %w", filepath.Base(linkPath), rmErr)
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("lstat dosdevices/c:: %w", err)
+		return fmt.Errorf("lstat %s: %w", filepath.Base(linkPath), err)
 	}
 
 	if needsRecreate {
-		if err := os.Symlink(wantTarget, cLink); err != nil {
-			return fmt.Errorf("create dosdevices/c: symlink -> %s: %w", wantTarget, err)
+		if err := os.Symlink(wantTarget, linkPath); err != nil {
+			return fmt.Errorf("create %s symlink -> %s: %w", filepath.Base(linkPath), wantTarget, err)
 		}
 	}
 	return nil
@@ -866,6 +874,15 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		return nil, err
 	}
 
+	peReport := InspectTargetExecutable(cfg.ExecutablePath, cfg.GameRootDir)
+	s.logf("[BIONIC][PE] exe=%s machine=%s size=%d winhttp=%v doorstop=%v bepinex=%v",
+		peReport.ExePath,
+		peReport.Machine,
+		peReport.SizeBytes,
+		peReport.HasWinhttpDLL,
+		peReport.HasDoorstopIni,
+		peReport.HasBepInExDir)
+
 	wineBin := filepath.Join(cfg.WineRuntimeDir, "bin", "wine")
 	gameOutR, gameOutW := io.Pipe()
 	gameErrR, gameErrW := io.Pipe()
@@ -926,6 +943,11 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	}
 
 	exitCode := extractExitCode(waitErr)
+	if isSignalCrashExit(waitErr, exitCode) {
+		for _, crashLine := range CaptureCrashLogcatLines(context.Background(), 40) {
+			s.logf("[AICR][CRASH] %s", crashLine)
+		}
+	}
 	res := &LaunchResult{
 		SessionID:         cfg.SessionID,
 		ExitCode:          exitCode,

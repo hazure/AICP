@@ -49,6 +49,11 @@ func TestEnsureWinePrefixLayoutRepairsProotFakeFileAndBrokenSymlink(t *testing.T
 	if st, err := os.Stat(sys32); err != nil || !st.IsDir() {
 		t.Fatalf("expected drive_c/windows/system32 directory to exist, err=%v", err)
 	}
+	zLink := filepath.Join(dosdevices, "z:")
+	zTarget, err := os.Readlink(zLink)
+	if err != nil || zTarget != "/" {
+		t.Fatalf("expected dosdevices/z: -> /, got target=%q err=%v", zTarget, err)
+	}
 
 	// Case 2: Broken symlink at dosdevices/c:
 	if err := os.Remove(cLink); err != nil {
@@ -470,6 +475,76 @@ func TestEnsureFEXRegistryAppendUpdateAndIdempotent(t *testing.T) {
 	}
 	if changed2 {
 		t.Fatalf("expected second EnsureFEXRegistry call to be idempotent (changed=false)")
+	}
+}
+
+func TestInspectTargetExecutablePEMachineAndSiblingMods(t *testing.T) {
+	gameDir := t.TempDir()
+
+	writeSyntheticPE := func(path string, machine uint16) {
+		buf := make([]byte, 0x100)
+		buf[0] = 'M'
+		buf[1] = 'Z'
+		buf[0x3C] = 0x80 // e_lfanew = 0x80
+		buf[0x80] = 'P'
+		buf[0x81] = 'E'
+		buf[0x84] = byte(machine & 0xFF)
+		buf[0x85] = byte(machine >> 8)
+		if err := os.WriteFile(path, buf, 0o644); err != nil {
+			t.Fatalf("write synthetic PE %s: %v", path, err)
+		}
+	}
+
+	exe64 := filepath.Join(gameDir, "AliceInCradle.exe")
+	writeSyntheticPE(exe64, 0x8664)
+	if err := os.WriteFile(filepath.Join(gameDir, "winhttp.dll"), []byte("MZ"), 0o644); err != nil {
+		t.Fatalf("write winhttp.dll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(gameDir, "doorstop_config.ini"), []byte("[General]"), 0o644); err != nil {
+		t.Fatalf("write doorstop_config.ini: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(gameDir, "BepInEx"), 0o755); err != nil {
+		t.Fatalf("mkdir BepInEx: %v", err)
+	}
+
+	rep64 := InspectTargetExecutable(exe64, gameDir)
+	if rep64.Machine != "AMD64/0x8664" {
+		t.Fatalf("expected AMD64/0x8664, got %q", rep64.Machine)
+	}
+	if rep64.SizeBytes != 0x100 {
+		t.Fatalf("expected SizeBytes=256, got %d", rep64.SizeBytes)
+	}
+	if !rep64.HasWinhttpDLL || !rep64.HasDoorstopIni || !rep64.HasBepInExDir {
+		t.Fatalf("expected winhttp/doorstop/BepInEx all true, got %+v", rep64)
+	}
+
+	exe32 := filepath.Join(t.TempDir(), "game32.exe")
+	writeSyntheticPE(exe32, 0x014c)
+	rep32 := InspectTargetExecutable(exe32, "")
+	if rep32.Machine != "i386/0x014c" {
+		t.Fatalf("expected i386/0x014c, got %q", rep32.Machine)
+	}
+	if rep32.HasWinhttpDLL || rep32.HasDoorstopIni || rep32.HasBepInExDir {
+		t.Fatalf("expected no mod files in clean dir, got %+v", rep32)
+	}
+}
+
+func TestFilterCrashLogcatLinesCapsAndMatches(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("01-01 00:00:00.000 I/ActivityManager: unrelated info\n")
+	sb.WriteString("01-01 00:00:00.001 F/libc: Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR)\n")
+	sb.WriteString("01-01 00:00:00.002 F/DEBUG: backtrace:\n")
+	sb.WriteString("01-01 00:00:00.003 F/DEBUG:   #00 pc 0000000000123456 ntdll.so\n")
+	for i := 0; i < 60; i++ {
+		sb.WriteString("01-01 00:00:00.010 F/DEBUG:   #01 pc 0000000000222222 libarm64ecfex.dll\n")
+	}
+
+	got := filterCrashLogcatLines(sb.String(), 40)
+	if len(got) != 40 {
+		t.Fatalf("expected capped 40 lines, got %d", len(got))
+	}
+	if !strings.Contains(got[0], "Fatal signal 11") {
+		t.Fatalf("expected first matched line to be Fatal signal, got %q", got[0])
 	}
 }
 
