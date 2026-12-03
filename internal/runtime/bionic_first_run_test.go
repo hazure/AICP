@@ -347,6 +347,9 @@ func TestMountFEXDLLsRecursiveAndIdempotent(t *testing.T) {
 		t.Fatalf("expected 4 copies (2 into system32 + 2 into wineDir/lib/wine/aarch64-windows), got copied=%d skipped=%d",
 			report1.CopiedCount, report1.SkippedCount)
 	}
+	if len(report1.ECSha8) != 8 || len(report1.WowSha8) != 8 {
+		t.Fatalf("expected 8-char ecSha8 and wowSha8, got ecSha8=%q wowSha8=%q", report1.ECSha8, report1.WowSha8)
+	}
 	for _, dst := range []string{
 		filepath.Join(prefixDir, "drive_c", "windows", "system32", "libarm64ecfex.dll"),
 		filepath.Join(prefixDir, "drive_c", "windows", "system32", "libwow64fex.dll"),
@@ -358,17 +361,29 @@ func TestMountFEXDLLsRecursiveAndIdempotent(t *testing.T) {
 		}
 	}
 
-	// Second pass must be idempotent (0 copies, 4 skips)
+	// Seed a FEX JIT cache directory under drive_c/users/root/AppData/Local/fex-emu
+	fexCacheDir := filepath.Join(prefixDir, "drive_c", "users", "root", "AppData", "Local", "fex-emu")
+	if err := os.MkdirAll(fexCacheDir, 0o755); err != nil {
+		t.Fatalf("mkdir fex-emu cache: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(fexCacheDir, "jit.cache"), []byte("stale-cache"), 0o644); err != nil {
+		t.Fatalf("write jit.cache: %v", err)
+	}
+
+	// Second pass must be idempotent (0 copies, 4 skips) and MUST NOT wipe cache when nothing changed
 	report2, err := MountFEXDLLs(fexDir, prefixDir, wineDir)
 	if err != nil {
 		t.Fatalf("MountFEXDLLs second pass failed: %v", err)
 	}
-	if report2.CopiedCount != 0 || report2.SkippedCount != 4 {
-		t.Fatalf("expected idempotent second pass (copied=0 skipped=4), got copied=%d skipped=%d",
-			report2.CopiedCount, report2.SkippedCount)
+	if report2.CopiedCount != 0 || report2.SkippedCount != 4 || report2.CacheCleared {
+		t.Fatalf("expected idempotent second pass (copied=0 skipped=4 cacheCleared=false), got copied=%d skipped=%d cacheCleared=%v",
+			report2.CopiedCount, report2.SkippedCount, report2.CacheCleared)
+	}
+	if _, err := os.Stat(fexCacheDir); err != nil {
+		t.Fatalf("expected fex-emu cache to remain when no DLLs changed, err=%v", err)
 	}
 
-	// Third pass: replace source with new FEXCore payload (different size & hash) + add unixlib .so -> MUST force overwrite & chmod 0755
+	// Third pass: replace source with new FEXCore payload (different size & hash) + add unixlib .so -> MUST force overwrite, chmod 0755 & clear fex-emu cache
 	if err := os.WriteFile(filepath.Join(arm64SrcDir, "libarm64ecfex.dll"), []byte("MZ-NEW-FEXCORE-2611.1-ARM64EC"), 0o644); err != nil {
 		t.Fatalf("overwrite arm64ec src: %v", err)
 	}
@@ -387,9 +402,12 @@ func TestMountFEXDLLsRecursiveAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MountFEXDLLs third pass failed: %v", err)
 	}
-	if report3.CopiedCount != 4 {
-		t.Fatalf("expected 4 copies (2 overwritten arm64ec dlls + 2 unixlib .so), got copied=%d skipped=%d",
-			report3.CopiedCount, report3.SkippedCount)
+	if report3.CopiedCount != 4 || !report3.CacheCleared {
+		t.Fatalf("expected 4 copies and cacheCleared=true, got copied=%d skipped=%d cacheCleared=%v",
+			report3.CopiedCount, report3.SkippedCount, report3.CacheCleared)
+	}
+	if _, err := os.Stat(fexCacheDir); !os.IsNotExist(err) {
+		t.Fatalf("expected stale fex-emu cache dir to be cleared when FEX DLLs updated, err=%v", err)
 	}
 	if len(report3.MountedUnixLibs) != 2 {
 		t.Fatalf("expected 2 mounted unixlibs, got %v", report3.MountedUnixLibs)
@@ -409,6 +427,49 @@ func TestMountFEXDLLsRecursiveAndIdempotent(t *testing.T) {
 				t.Fatalf("expected unixlib %s to be executable (0755), got %o", soPath, info.Mode().Perm())
 			}
 		}
+	}
+}
+
+func TestEnsureFEXRegistryAppendUpdateAndIdempotent(t *testing.T) {
+	prefix := t.TempDir()
+	regPath := filepath.Join(prefix, "system.reg")
+
+	// 1. Seed minimal system.reg with existing amd64 section pointing to stale dll, missing x86 section
+	initial := "WINE REGISTRY Version 2\n;; All keys relative to \\\\Machine\n\n[Software\\\\Microsoft\\\\Wow64\\\\amd64] 1700000000\n#time=1db000000000000\n@=\"old_stale.dll\"\n"
+	if err := os.WriteFile(regPath, []byte(initial), 0o600); err != nil {
+		t.Fatalf("write system.reg: %v", err)
+	}
+
+	changed, err := EnsureFEXRegistry(prefix)
+	if err != nil {
+		t.Fatalf("EnsureFEXRegistry first call failed: %v", err)
+	}
+	if !changed {
+		t.Fatalf("expected EnsureFEXRegistry to modify system.reg")
+	}
+
+	contentBytes, err := os.ReadFile(regPath)
+	if err != nil {
+		t.Fatalf("read updated system.reg: %v", err)
+	}
+	content := string(contentBytes)
+	if strings.Contains(content, "old_stale.dll") {
+		t.Fatalf("expected stale amd64 value to be replaced, got:\n%s", content)
+	}
+	if !strings.Contains(content, `@="libarm64ecfex.dll"`) {
+		t.Fatalf("expected @=\"libarm64ecfex.dll\" in system.reg, got:\n%s", content)
+	}
+	if !strings.Contains(content, `[Software\\Microsoft\\Wow64\\x86]`) || !strings.Contains(content, `@="libwow64fex.dll"`) {
+		t.Fatalf("expected x86 section with @=\"libwow64fex.dll\" in system.reg, got:\n%s", content)
+	}
+
+	// 2. Second call must be idempotent (changed=false)
+	changed2, err := EnsureFEXRegistry(prefix)
+	if err != nil {
+		t.Fatalf("EnsureFEXRegistry second call failed: %v", err)
+	}
+	if changed2 {
+		t.Fatalf("expected second EnsureFEXRegistry call to be idempotent (changed=false)")
 	}
 }
 
