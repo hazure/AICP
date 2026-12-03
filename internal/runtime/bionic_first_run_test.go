@@ -268,3 +268,103 @@ func TestInitPrefixTreatsBenignWinebootWaitDelayAsSuccess(t *testing.T) {
 		t.Fatalf("expected exec.ErrWaitDelay without system.reg or .update-timestamp to fail")
 	}
 }
+
+func TestBuildBionicEnvDefaultHODLLAndExtraEnvOverride(t *testing.T) {
+	root := t.TempDir()
+	wineDir := filepath.Join(root, "bionic_wine")
+	prefixDir := filepath.Join(root, "wineprefix")
+
+	builtDefault, err := BuildBionicEnv(BionicEnvOptions{
+		Session: SessionConfig{
+			SessionID:      "hodll-default",
+			WineRuntimeDir: wineDir,
+			WinePrefixDir:  prefixDir,
+		},
+		GPU: GpuProbeResult{DriverKind: GpuDriverAndroidSystemVulkan},
+	})
+	if err != nil {
+		t.Fatalf("BuildBionicEnv default failed: %v", err)
+	}
+	if builtDefault.EnvMap["HODLL"] != "libarm64ecfex.dll" {
+		t.Fatalf("expected default HODLL=libarm64ecfex.dll, got %q", builtDefault.EnvMap["HODLL"])
+	}
+	if builtDefault.EnvMap["HODLL64"] != "libarm64ecfex.dll" {
+		t.Fatalf("expected default HODLL64=libarm64ecfex.dll, got %q", builtDefault.EnvMap["HODLL64"])
+	}
+
+	builtOverride, err := BuildBionicEnv(BionicEnvOptions{
+		Session: SessionConfig{
+			SessionID:      "hodll-override",
+			WineRuntimeDir: wineDir,
+			WinePrefixDir:  prefixDir,
+			ExtraEnv: map[string]string{
+				"HODLL":   "libwow64fex.dll",
+				"HODLL64": "custom_fex64.dll",
+			},
+		},
+		GPU: GpuProbeResult{DriverKind: GpuDriverAndroidSystemVulkan},
+	})
+	if err != nil {
+		t.Fatalf("BuildBionicEnv override failed: %v", err)
+	}
+	if builtOverride.EnvMap["HODLL"] != "libwow64fex.dll" {
+		t.Fatalf("expected overridden HODLL=libwow64fex.dll, got %q", builtOverride.EnvMap["HODLL"])
+	}
+	if builtOverride.EnvMap["HODLL64"] != "custom_fex64.dll" {
+		t.Fatalf("expected overridden HODLL64=custom_fex64.dll, got %q", builtOverride.EnvMap["HODLL64"])
+	}
+}
+
+func TestMountFEXDLLsRecursiveAndIdempotent(t *testing.T) {
+	root := t.TempDir()
+	fexDir := filepath.Join(root, "deps_fex")
+	prefixDir := filepath.Join(root, "wineprefix_bionic")
+	wineDir := filepath.Join(root, "bionic_wine")
+
+	arm64SrcDir := filepath.Join(fexDir, "lib", "wine", "aarch64-windows")
+	wow64SrcDir := filepath.Join(fexDir, "system32")
+	if err := os.MkdirAll(arm64SrcDir, 0o755); err != nil {
+		t.Fatalf("mkdir arm64 src: %v", err)
+	}
+	if err := os.MkdirAll(wow64SrcDir, 0o755); err != nil {
+		t.Fatalf("mkdir wow64 src: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(arm64SrcDir, "libarm64ecfex.dll"), []byte("MZ-ARM64EC-FEX"), 0o644); err != nil {
+		t.Fatalf("write libarm64ecfex.dll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wow64SrcDir, "libwow64fex.dll"), []byte("MZ-WOW64-FEX"), 0o644); err != nil {
+		t.Fatalf("write libwow64fex.dll: %v", err)
+	}
+
+	report1, err := MountFEXDLLs(fexDir, prefixDir, wineDir)
+	if err != nil {
+		t.Fatalf("MountFEXDLLs first pass failed: %v", err)
+	}
+	if len(report1.MountedDLLs) != 2 {
+		t.Fatalf("expected 2 mounted FEX DLLs, got %v", report1.MountedDLLs)
+	}
+	if report1.CopiedCount != 4 || report1.SkippedCount != 0 {
+		t.Fatalf("expected 4 copies (2 into system32 + 2 into wineDir/lib/wine/aarch64-windows), got copied=%d skipped=%d",
+			report1.CopiedCount, report1.SkippedCount)
+	}
+	for _, dst := range []string{
+		filepath.Join(prefixDir, "drive_c", "windows", "system32", "libarm64ecfex.dll"),
+		filepath.Join(prefixDir, "drive_c", "windows", "system32", "libwow64fex.dll"),
+		filepath.Join(wineDir, "lib", "wine", "aarch64-windows", "libarm64ecfex.dll"),
+		filepath.Join(wineDir, "lib", "wine", "aarch64-windows", "libwow64fex.dll"),
+	} {
+		if _, err := os.Stat(dst); err != nil {
+			t.Fatalf("expected mounted FEX DLL at %s, err=%v", dst, err)
+		}
+	}
+
+	// Second pass must be idempotent (0 copies, 4 skips)
+	report2, err := MountFEXDLLs(fexDir, prefixDir, wineDir)
+	if err != nil {
+		t.Fatalf("MountFEXDLLs second pass failed: %v", err)
+	}
+	if report2.CopiedCount != 0 || report2.SkippedCount != 4 {
+		t.Fatalf("expected idempotent second pass (copied=0 skipped=4), got copied=%d skipped=%d",
+			report2.CopiedCount, report2.SkippedCount)
+	}
+}

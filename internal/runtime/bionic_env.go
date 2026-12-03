@@ -141,6 +141,8 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 
 	env["FEX_TSOENABLED"] = "1"
 	env["FEX_X87REDUCEDPRECISION"] = "1"
+	env["HODLL"] = "libarm64ecfex.dll"
+	env["HODLL64"] = "libarm64ecfex.dll"
 	if strings.TrimSpace(opts.Session.FEXRootFS) != "" {
 		env["FEX_ROOTFS"] = filepath.Clean(opts.Session.FEXRootFS)
 	}
