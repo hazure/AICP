@@ -156,9 +156,10 @@ type Supervisor struct {
 	PrefixTimeout     time.Duration
 	PrefixPollPeriod  time.Duration
 
-	wineserverPID atomic.Int64
-	diagMu        sync.Mutex
-	queueDiagOnce *sync.Once
+	wineserverPID    atomic.Int64
+	diagMu           sync.Mutex
+	queueDiagOnce    *sync.Once
+	activeQueueTrace *QueueTraceCollector
 }
 
 // NewSupervisor creates a Supervisor with sensible defaults.
@@ -259,11 +260,15 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 	errR, errW := io.Pipe()
 	var streamWG sync.WaitGroup
 	streamWG.Add(2)
-	queueTrace := NewQueueTraceCollector(func(msg string) {
-		s.logf("%s", msg)
-	})
+	queueTrace := s.getActiveQueueTrace()
+	if queueTrace == nil {
+		queueTrace = NewQueueTraceCollector(extractEnvValue(bootEnv, "TMPDIR"), func(msg string) {
+			s.logf("%s", msg)
+		})
+	}
+	suppressor := NewRepeatedLineSuppressor(defaultRepeatedLineMaxForward)
 	go s.streamLines("wineboot:out", outR, &streamWG)
-	go s.streamLinesWithTrace("wineboot:err", errR, &streamWG, queueTrace)
+	go s.streamLinesWithTrace("wineboot:err", errR, &streamWG, queueTrace, "cli", suppressor)
 
 	proc, err := s.Runner.Start(ctx, CommandSpec{
 		Path:   wineBin,
@@ -910,6 +915,12 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 			rlimReport.AfterCur, rlimReport.AfterMax)
 	}
 
+	queueTrace := NewQueueTraceCollector(builtEnv.EnvMap["TMPDIR"], func(msg string) {
+		s.logf("%s", msg)
+	})
+	s.setActiveQueueTrace(queueTrace)
+	defer s.setActiveQueueTrace(nil)
+
 	wineserverBin := filepath.Join(cfg.WineRuntimeDir, "bin", "wineserver")
 	s.cleanupStaleWineserver(ctx, wineserverBin, cfg.WinePrefixDir, builtEnv.EnvSlice)
 	s.cleanupStaleWineTmpDirs(builtEnv.EnvMap["TMPDIR"])
@@ -918,7 +929,7 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	var wsStreamWG sync.WaitGroup
 	wsStreamWG.Add(2)
 	go s.streamLines("wineserver:out", wsOutR, &wsStreamWG)
-	go s.streamLines("wineserver:err", wsErrR, &wsStreamWG)
+	go s.streamLinesWithTrace("wineserver:err", wsErrR, &wsStreamWG, queueTrace, "srv", nil)
 
 	wsProc, err := s.Runner.Start(ctx, CommandSpec{
 		Path:   wineserverBin,
@@ -1167,11 +1178,25 @@ func isProtectedSystemProcess(cmdline string) bool {
 }
 
 func (s *Supervisor) streamLines(tag string, r io.Reader, wg *sync.WaitGroup) {
-	s.streamLinesWithTrace(tag, r, wg, nil)
+	s.streamLinesWithTrace(tag, r, wg, nil, "", nil)
 }
 
-func (s *Supervisor) streamLinesWithTrace(tag string, r io.Reader, wg *sync.WaitGroup, trace *QueueTraceCollector) {
+func (s *Supervisor) streamLinesWithTrace(
+	tag string,
+	r io.Reader,
+	wg *sync.WaitGroup,
+	trace *QueueTraceCollector,
+	traceSource string,
+	suppressor *RepeatedLineSuppressor,
+) {
 	defer wg.Done()
+	if suppressor != nil {
+		defer func() {
+			if summary := suppressor.Summary(tag); summary != "" {
+				s.logf("%s", summary)
+			}
+		}()
+	}
 	if trace != nil {
 		defer trace.FlushOnEOF()
 	}
@@ -1182,7 +1207,10 @@ func (s *Supervisor) streamLinesWithTrace(tag string, r io.Reader, wg *sync.Wait
 		line := scanner.Text()
 		forward := true
 		if trace != nil {
-			forward = trace.Observe(line)
+			forward = trace.Observe(traceSource, line)
+		}
+		if forward && suppressor != nil {
+			forward = suppressor.Allow(line)
 		}
 		if forward {
 			s.logf("[%s] %s", tag, line)
@@ -1194,6 +1222,18 @@ func (s *Supervisor) streamLinesWithTrace(tag string, r io.Reader, wg *sync.Wait
 	if err := scanner.Err(); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 		s.logf("[%s][WARN] stream error: %v", tag, err)
 	}
+}
+
+func (s *Supervisor) setActiveQueueTrace(trace *QueueTraceCollector) {
+	s.diagMu.Lock()
+	s.activeQueueTrace = trace
+	s.diagMu.Unlock()
+}
+
+func (s *Supervisor) getActiveQueueTrace() *QueueTraceCollector {
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
+	return s.activeQueueTrace
 }
 
 func (s *Supervisor) resetQueueDiagOnce() {
