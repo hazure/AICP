@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -154,6 +155,10 @@ type Supervisor struct {
 	GracePeriod       time.Duration
 	PrefixTimeout     time.Duration
 	PrefixPollPeriod  time.Duration
+
+	wineserverPID atomic.Int64
+	diagMu        sync.Mutex
+	queueDiagOnce *sync.Once
 }
 
 // NewSupervisor creates a Supervisor with sensible defaults.
@@ -887,6 +892,21 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		}
 	}
 
+	s.wineserverPID.Store(0)
+	s.resetQueueDiagOnce()
+	defer s.wineserverPID.Store(0)
+
+	const defaultNofileCap uint64 = 65536
+	if rlimReport, rlimErr := RaiseOpenFilesLimit(defaultNofileCap); rlimErr != nil {
+		s.logf("[BIONIC][RLIMIT][WARN] raise RLIMIT_NOFILE failed (before=%d/%d target=%d after=%d/%d): %v",
+			rlimReport.BeforeCur, rlimReport.BeforeMax, rlimReport.TargetCur,
+			rlimReport.AfterCur, rlimReport.AfterMax, rlimErr)
+	} else {
+		s.logf("[BIONIC][RLIMIT] nofile before=%d/%d target=%d after=%d/%d",
+			rlimReport.BeforeCur, rlimReport.BeforeMax, rlimReport.TargetCur,
+			rlimReport.AfterCur, rlimReport.AfterMax)
+	}
+
 	wineserverBin := filepath.Join(cfg.WineRuntimeDir, "bin", "wineserver")
 	s.cleanupStaleWineserver(ctx, wineserverBin, cfg.WinePrefixDir, builtEnv.EnvSlice)
 	s.cleanupStaleWineTmpDirs(builtEnv.EnvMap["TMPDIR"])
@@ -910,6 +930,9 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		_ = wsErrW.Close()
 		wsStreamWG.Wait()
 		return nil, fmt.Errorf("start wineserver: %w", err)
+	}
+	if wsProc.PID() > 0 {
+		s.wineserverPID.Store(int64(wsProc.PID()))
 	}
 	wsWaitCh := make(chan error, 1)
 	go func() {
@@ -1144,12 +1167,58 @@ func (s *Supervisor) streamLines(tag string, r io.Reader, wg *sync.WaitGroup) {
 	defer wg.Done()
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 4096), 256*1024)
+	isErrStream := strings.HasSuffix(tag, ":err")
 	for scanner.Scan() {
-		s.logf("[%s] %s", tag, scanner.Text())
+		line := scanner.Text()
+		s.logf("[%s] %s", tag, line)
+		if isErrStream && strings.Contains(line, "Cannot get server thread queue") {
+			s.triggerServerQueueFDDiag(tag)
+		}
 	}
 	if err := scanner.Err(); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 		s.logf("[%s][WARN] stream error: %v", tag, err)
 	}
+}
+
+func (s *Supervisor) resetQueueDiagOnce() {
+	s.diagMu.Lock()
+	s.queueDiagOnce = &sync.Once{}
+	s.diagMu.Unlock()
+}
+
+func (s *Supervisor) triggerServerQueueFDDiag(sourceTag string) {
+	s.diagMu.Lock()
+	if s.queueDiagOnce == nil {
+		s.queueDiagOnce = &sync.Once{}
+	}
+	once := s.queueDiagOnce
+	s.diagMu.Unlock()
+
+	once.Do(func() {
+		selfPID := os.Getpid()
+		selfInfo, selfErr := InspectProcessOpenFiles(selfPID)
+		if selfErr != nil {
+			s.logf("[BIONIC][FD_DIAG] trigger=%s selfPid=%d openFds=%d limits=%q err=%v",
+				sourceTag, selfInfo.PID, selfInfo.OpenFDs, selfInfo.MaxOpenFiles, selfErr)
+		} else {
+			s.logf("[BIONIC][FD_DIAG] trigger=%s selfPid=%d openFds=%d limits=%q",
+				sourceTag, selfInfo.PID, selfInfo.OpenFDs, selfInfo.MaxOpenFiles)
+		}
+
+		wsPID := int(s.wineserverPID.Load())
+		if wsPID <= 0 {
+			s.logf("[BIONIC][FD_DIAG] trigger=%s wineserverPid=0 (not recorded)", sourceTag)
+			return
+		}
+		wsInfo, wsErr := InspectProcessOpenFiles(wsPID)
+		if wsErr != nil {
+			s.logf("[BIONIC][FD_DIAG] trigger=%s wineserverPid=%d openFds=%d limits=%q err=%v",
+				sourceTag, wsInfo.PID, wsInfo.OpenFDs, wsInfo.MaxOpenFiles, wsErr)
+		} else {
+			s.logf("[BIONIC][FD_DIAG] trigger=%s wineserverPid=%d openFds=%d limits=%q",
+				sourceTag, wsInfo.PID, wsInfo.OpenFDs, wsInfo.MaxOpenFiles)
+		}
+	})
 }
 
 func (s *Supervisor) logf(format string, args ...any) {

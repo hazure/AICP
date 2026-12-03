@@ -462,6 +462,7 @@ func parseReceivedControlFDs(oob []byte) []int {
 		}
 		for _, fd := range fds {
 			if fd >= 0 {
+				syscall.CloseOnExec(fd)
 				out = append(out, fd)
 			}
 		}
