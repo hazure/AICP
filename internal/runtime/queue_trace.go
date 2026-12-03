@@ -10,8 +10,9 @@ import (
 
 const (
 	// WinebootDiagnosticDebugChannels is appended exclusively to wineboot's final WINEDEBUG value
-	// to capture server/winstation/font/msg/loaddll/virtual/mapping/module/seh diagnostics.
-	WinebootDiagnosticDebugChannels = ",+server,+winstation,+font,+msg,+loaddll,warn+virtual,warn+mapping,warn+module,warn+seh"
+	// to capture module/winstation/win/msg and warn-level font/seh/virtual diagnostics at full speed
+	// without +server protocol overhead, trace+font volume, or trace+seh FEX context noise.
+	WinebootDiagnosticDebugChannels = ",+module,+winstation,+win,+msg,warn+font,warn+seh,warn+virtual"
 
 	// QueueTraceTriggerSubstring is the exact Wine stderr marker that triggers snapshot emission.
 	QueueTraceTriggerSubstring = "Cannot get server thread queue"
@@ -19,14 +20,14 @@ const (
 	// QueueTraceDumpFileName is the atomic snapshot log written inside TMPDIR.
 	QueueTraceDumpFileName = "aicl_queue_trace.log"
 
-	defaultBucketWinstationCap = 100
-	defaultBucketErrorsCap     = 80
-	defaultBucketFontHeadCap   = 25
-	defaultBucketFontTailCap   = 25
-	defaultQueueTraceRingCap   = 80
-	defaultQueueTraceAfterCap  = 40
-	defaultMaxTrackedThreads   = 64
-	defaultPerThreadRingCap    = 80
+	defaultBucketWinstationCap    = 100
+	defaultBucketDllMainErrorsCap = 150
+	defaultBucketFontHeadCap      = 25
+	defaultBucketFontTailCap      = 25
+	defaultQueueTraceRingCap      = 80
+	defaultQueueTraceAfterCap     = 40
+	defaultMaxTrackedThreads      = 64
+	defaultPerThreadRingCap       = 200
 
 	defaultRepeatedLineMaxForward = 20
 )
@@ -43,21 +44,19 @@ var bucketWinstationKeywords = []string{
 	"session_shared",
 }
 
-var bucketErrorsLoaddllKeywords = []string{
-	":loaddll:",
-	":warn:",
+var bucketDllMainErrorsKeywords = []string{
+	"process_attach",
+	"call_dll_entry_point",
+	"dll_init",
+	"winstation",
+	"desktop",
+	"warn:font",
+	"warn:seh",
+	"warn:virtual",
 	"invalid_handle",
-	"access_denied",
-	"no_memory",
-	"invalid_parameter",
-	"unsuccessful",
-	"privilege_not_held",
-	"sharing_violation",
-	"not_implemented",
-	"status_",
-	"seh",
 	"invalid frame",
 	"exception",
+	"status_",
 }
 
 var bucketFontKeywords = []string{
@@ -165,6 +164,11 @@ func matchesAnyKeyword(lowerLine string, keywords []string) bool {
 func isWinstationBucketNoise(lowerLine string) bool {
 	return strings.Contains(lowerLine, "get_mapping_info") ||
 		strings.Contains(lowerLine, "shared_file=")
+}
+
+func isModuleImportNoise(lowerLine string) bool {
+	return strings.Contains(lowerLine, "find_dll_file") ||
+		strings.Contains(lowerLine, "import_dll")
 }
 
 func isSuccessfulMappingLine(lowerLine string) bool {
@@ -279,7 +283,7 @@ func (r *boundedStringRing) snapshot() []string {
 
 type queueTraceSnapshot struct {
 	winstation           []string
-	errors               []string
+	dllMainErrors        []string
 	fontHead             []string
 	fontTail             []string
 	triggerThreadID      string
@@ -298,7 +302,7 @@ type queueTraceSnapshot struct {
 type QueueTraceCollector struct {
 	mu                sync.Mutex
 	winstationCap     int
-	errorsCap         int
+	dllMainErrorsCap  int
 	fontHeadCap       int
 	fontTailCap       int
 	ringCap           int
@@ -308,13 +312,13 @@ type QueueTraceCollector struct {
 	dumpDir           string
 	emit              func(string)
 
-	winstation  []string
-	errors      []string
-	fontHead    []string
-	fontTail    *boundedStringRing
-	fontTotal   int
-	ring        *boundedStringRing
-	threadRings map[string]*boundedStringRing
+	winstation    []string
+	dllMainErrors []string
+	fontHead      []string
+	fontTail      *boundedStringRing
+	fontTotal     int
+	ring          *boundedStringRing
+	threadRings   map[string]*boundedStringRing
 
 	triggered bool
 	flushed   bool
@@ -326,13 +330,13 @@ type QueueTraceCollector struct {
 }
 
 // NewQueueTraceCollector creates a concurrent collector with standard bounded capacities:
-// Bucket A winstation_queue (100), Bucket B errors_loaddll (80),
-// Bucket C font_head (25) + font_tail (25), per-thread ring (64 threads x 80 lines),
+// Bucket A winstation_queue (100), Bucket B dllmain_errors (150),
+// Bucket C font_head (25) + font_tail (25), per-thread ring (64 threads x 200 lines),
 // global ring_before (80), after (40).
 func NewQueueTraceCollector(dumpDir string, emit func(string)) *QueueTraceCollector {
 	return &QueueTraceCollector{
 		winstationCap:     defaultBucketWinstationCap,
-		errorsCap:         defaultBucketErrorsCap,
+		dllMainErrorsCap:  defaultBucketDllMainErrorsCap,
 		fontHeadCap:       defaultBucketFontHeadCap,
 		fontTailCap:       defaultBucketFontTailCap,
 		ringCap:           defaultQueueTraceRingCap,
@@ -342,7 +346,7 @@ func NewQueueTraceCollector(dumpDir string, emit func(string)) *QueueTraceCollec
 		dumpDir:           strings.TrimSpace(dumpDir),
 		emit:              emit,
 		winstation:        make([]string, 0, defaultBucketWinstationCap),
-		errors:            make([]string, 0, defaultBucketErrorsCap),
+		dllMainErrors:     make([]string, 0, defaultBucketDllMainErrorsCap),
 		fontHead:          make([]string, 0, defaultBucketFontHeadCap),
 		fontTail:          newBoundedStringRing(defaultBucketFontTailCap),
 		ring:              newBoundedStringRing(defaultQueueTraceRingCap),
@@ -389,7 +393,7 @@ func (c *QueueTraceCollector) Observe(source, line string) bool {
 				}
 				c.frozen = queueTraceSnapshot{
 					winstation:           append([]string(nil), c.winstation...),
-					errors:               append([]string(nil), c.errors...),
+					dllMainErrors:        append([]string(nil), c.dllMainErrors...),
 					fontHead:             append([]string(nil), c.fontHead...),
 					fontTail:             c.fontTail.snapshot(),
 					triggerThreadID:      triggerTID,
@@ -455,6 +459,9 @@ func (c *QueueTraceCollector) recordThreadRingLocked(rawLine, taggedLine string)
 	if c.threadRings == nil {
 		return
 	}
+	if isModuleImportNoise(strings.ToLower(rawLine)) {
+		return
+	}
 	tid := ExtractWineThreadID(rawLine)
 	if tid == "" {
 		return
@@ -472,15 +479,18 @@ func (c *QueueTraceCollector) recordThreadRingLocked(rawLine, taggedLine string)
 
 func (c *QueueTraceCollector) recordBucketsLocked(rawLine, taggedLine string) {
 	lower := strings.ToLower(rawLine)
+	moduleNoise := isModuleImportNoise(lower)
 	if len(c.winstation) < c.winstationCap &&
+		!moduleNoise &&
 		!isWinstationBucketNoise(lower) &&
 		matchesAnyKeyword(lower, bucketWinstationKeywords) {
 		c.winstation = append(c.winstation, taggedLine)
 	}
-	if len(c.errors) < c.errorsCap &&
+	if len(c.dllMainErrors) < c.dllMainErrorsCap &&
+		!moduleNoise &&
 		!isSuccessfulMappingLine(lower) &&
-		matchesAnyKeyword(lower, bucketErrorsLoaddllKeywords) {
-		c.errors = append(c.errors, taggedLine)
+		matchesAnyKeyword(lower, bucketDllMainErrorsKeywords) {
+		c.dllMainErrors = append(c.dllMainErrors, taggedLine)
 	}
 	if matchesAnyKeyword(lower, bucketFontKeywords) {
 		c.fontTotal++
@@ -494,7 +504,7 @@ func (c *QueueTraceCollector) recordBucketsLocked(rawLine, taggedLine string) {
 
 func (c *QueueTraceCollector) releaseBuffersLocked() {
 	c.winstation = nil
-	c.errors = nil
+	c.dllMainErrors = nil
 	c.fontHead = nil
 	c.fontTail = nil
 	c.ring = nil
@@ -526,7 +536,7 @@ func (c *QueueTraceCollector) emitAndDumpSnapshot(snap queueTraceSnapshot, reaso
 }
 
 func buildQueueTraceSnapshotLines(snap queueTraceSnapshot, reason string) []string {
-	totalCap := 12 + len(snap.winstation) + len(snap.errors) + len(snap.fontHead) + len(snap.fontTail) +
+	totalCap := 12 + len(snap.winstation) + len(snap.dllMainErrors) + len(snap.fontHead) + len(snap.fontTail) +
 		len(snap.triggerThreadHistory) + len(snap.ringBefore) + len(snap.after)
 	lines := make([]string, 0, totalCap)
 
@@ -536,8 +546,8 @@ func buildQueueTraceSnapshotLines(snap queueTraceSnapshot, reason string) []stri
 	}
 
 	lines = append(lines, fmt.Sprintf(
-		"[BIONIC][QUEUE_TRACE] === BEGIN snapshot reason=%s trigger_tid=%s winstation_queue=%d errors_loaddll=%d font_head=%d font_tail=%d font_total=%d trigger_thread_history=%d ring_before=%d after=%d ===",
-		reason, tidLabel, len(snap.winstation), len(snap.errors), len(snap.fontHead), len(snap.fontTail),
+		"[BIONIC][QUEUE_TRACE] === BEGIN snapshot reason=%s trigger_tid=%s winstation_queue=%d dllmain_errors=%d font_head=%d font_tail=%d font_total=%d trigger_thread_history=%d ring_before=%d after=%d ===",
+		reason, tidLabel, len(snap.winstation), len(snap.dllMainErrors), len(snap.fontHead), len(snap.fontTail),
 		snap.fontTotal, len(snap.triggerThreadHistory), len(snap.ringBefore), len(snap.after),
 	))
 
@@ -546,9 +556,9 @@ func buildQueueTraceSnapshotLines(snap queueTraceSnapshot, reason string) []stri
 		lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][winstation_queue][%03d] %s", i+1, l))
 	}
 
-	lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][errors_loaddll] count=%d", len(snap.errors)))
-	for i, l := range snap.errors {
-		lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][errors_loaddll][%02d] %s", i+1, l))
+	lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][dllmain_errors] count=%d", len(snap.dllMainErrors)))
+	for i, l := range snap.dllMainErrors {
+		lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][dllmain_errors][%03d] %s", i+1, l))
 	}
 
 	lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][font_head] count=%d (total_matched=%d)", len(snap.fontHead), snap.fontTotal))
@@ -563,7 +573,7 @@ func buildQueueTraceSnapshotLines(snap queueTraceSnapshot, reason string) []stri
 
 	lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][trigger_thread_history] tid=%s count=%d", tidLabel, len(snap.triggerThreadHistory)))
 	for i, l := range snap.triggerThreadHistory {
-		lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][trigger_thread_history][%02d] %s", i+1, l))
+		lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][trigger_thread_history][%03d] %s", i+1, l))
 	}
 
 	lines = append(lines, fmt.Sprintf("[BIONIC][QUEUE_TRACE][ring_before] count=%d", len(snap.ringBefore)))

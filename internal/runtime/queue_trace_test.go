@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-func TestAppendWinebootDebugChannelsIncludesLoaddllAndOverridesExtraEnv(t *testing.T) {
+func TestAppendWinebootDebugChannelsUsesModuleWinMsgAndOverridesExtraEnv(t *testing.T) {
 	base := []string{
 		"WINEPREFIX=/tmp/pfx",
 		"WINEDEBUG=err+all,fixme-all",
@@ -29,7 +29,7 @@ func TestAppendWinebootDebugChannelsIncludesLoaddllAndOverridesExtraEnv(t *testi
 	if debugCount != 1 {
 		t.Fatalf("expected exactly 1 WINEDEBUG entry, got %d (%v)", debugCount, got)
 	}
-	want := "fixme-all,+server,+winstation,+font,+msg,+loaddll,warn+virtual,warn+mapping,warn+module,warn+seh"
+	want := "fixme-all,+module,+winstation,+win,+msg,warn+font,warn+seh,warn+virtual"
 	if finalVal != want {
 		t.Fatalf("expected WINEDEBUG=%q, got %q", want, finalVal)
 	}
@@ -56,7 +56,7 @@ func TestExtractWineThreadIDAndHighFreqClassification(t *testing.T) {
 		line string
 		want bool
 	}{
-		{"002c:trace:font:font_init loading /system/fonts", true},
+		{"002c:trace:module:process_attach (L\"win32u.dll\",0x0)", true},
 		{"002c:warn:virtual:alloc_virtual_memory STATUS_NO_MEMORY", true},
 		{"002c: create_msg_queue() = STATUS_ACCESS_DENIED", true},
 		{"0000002c: get_msg_queue_handle() = 0", true},
@@ -72,96 +72,144 @@ func TestExtractWineThreadIDAndHighFreqClassification(t *testing.T) {
 	}
 }
 
-func TestQueueTraceNoiseExclusionForSharedFileAndSuccessfulMappings(t *testing.T) {
+func TestQueueTraceFiltersFindDllFileAndImportDllAndCapturesDllMainErrors(t *testing.T) {
 	tmpDir := t.TempDir()
 	var emitted []string
 	c := NewQueueTraceCollector(tmpDir, func(line string) {
 		emitted = append(emitted, line)
 	})
 
-	// Flood 120 noisy get_mapping_info/create_mapping success lines containing shared_file=0000.
-	// None of these should enter Bucket A (winstation_queue) or Bucket B (errors_loaddll).
+	// Flood 200 noisy find_dll_file and import_dll lines (including ones mentioning desktop/winstation/status_)
+	// plus 120 noisy get_mapping_info/create_mapping success lines.
+	// None of these should enter Bucket A (winstation_queue), Bucket B (dllmain_errors),
+	// or per-thread trigger_thread_history.
+	for i := 0; i < 200; i++ {
+		c.Observe("cli", fmt.Sprintf(`002c:trace:module:find_dll_file searching L"desktop_helper_%03d.dll" status_pending`, i))
+		c.Observe("cli", fmt.Sprintf(`002c:trace:module:import_dll Loading library winstation_%03d.dll`, i))
+	}
 	for i := 0; i < 120; i++ {
 		c.Observe("srv", fmt.Sprintf(`002c: create_mapping( access=000f000d, flags=01000000 ) idx=%d`, i))
 		c.Observe("srv", fmt.Sprintf(`002c: create_mapping() = 0 { handle=%04x }`, i+1))
 		c.Observe("srv", fmt.Sprintf(`002c: get_mapping_info( handle=%04x, access=00000004 )`, i+1))
-		c.Observe("srv", fmt.Sprintf(`002c: get_mapping_info() = 0 { size=00110000, shared_file=0000, name=L"kernel32.dll" }`))
+		c.Observe("srv", `002c: get_mapping_info() = 0 { size=00110000, shared_file=0000, name=L"kernel32.dll" }`)
 	}
 
-	// Real Bucket A and Bucket B entries MUST still enter unimpeded.
-	c.Observe("srv", `002c: open_winstation( name=L"WinSta0" ) = OBJECT_NAME_NOT_FOUND`)
-	c.Observe("cli", `002c:trace:winstation:winstation_init creating default desktop`)
-	c.Observe("srv", `002c: open_mapping( name=L"\\KernelObjects\\__wine_session" ) = 0`)
-	c.Observe("srv", `002c: get_msg_queue_handle() = INVALID_HANDLE`)
-	c.Observe("srv", `002c: create_mapping() = NO_MEMORY { handle=0000 }`)
-	c.Observe("cli", `002c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\win32u.dll"`)
+	// Real Bucket B (dllmain_errors) entries covering every key event category MUST be captured cleanly.
+	dllMainEvents := []string{
+		`002c:trace:module:process_attach (L"win32u.dll",0x0) - START`,
+		`002c:trace:module:call_dll_entry_point Calling PE dll 0x100000 (win32u.dll) reason=1`,
+		`002c:trace:module:dll_init win32u.dll returned 1`,
+		`002c:trace:winstation:winstation_init opening WinSta0`,
+		`002c:trace:win:create_desktop_window Default desktop setup`,
+		`002c:warn:font:load_font fallback missing glyph`,
+		`002c:warn:seh:unwind invalid frame at 0x1234`,
+		`002c:warn:virtual:map_image STATUS_CONFLICTING_ADDRESSES`,
+		`002c:err:msg:get_msg_queue_handle returned INVALID_HANDLE`,
+		`002c:err:seh:dispatch exception 0xc0000005`,
+	}
+	for _, ev := range dllMainEvents {
+		c.Observe("cli", ev)
+	}
 
 	c.Observe("cli", "002c:err:msg:get_server_queue_handle Cannot get server thread queue")
 	c.FlushOnEOF()
 
 	joined := strings.Join(emitted, "\n")
-	// 4 pre-trigger Bucket A lines + trigger line itself (contains "queue_handle") = 5.
-	if !strings.Contains(joined, "trigger_tid=002c winstation_queue=5 errors_loaddll=3") {
-		t.Fatalf("noise lines polluted Bucket A or Bucket B; header:\n%s", emitted[0])
+	// Verify header reports exact dllmain_errors=10 (all 10 real events, zero find_dll_file/import_dll/mapping noise).
+	if !strings.Contains(joined, "trigger_tid=002c ") || !strings.Contains(joined, "dllmain_errors=10 ") {
+		t.Fatalf("unexpected dllmain_errors count or trigger_tid; header:\n%s", emitted[0])
 	}
-	// Verify Bucket A contains none of shared_file=0000 or get_mapping_info.
 	for _, l := range emitted {
-		if strings.Contains(l, "[winstation_queue][") && (strings.Contains(l, "shared_file=") || strings.Contains(l, "get_mapping_info")) {
-			t.Fatalf("Bucket A leaked noisy mapping line: %s", l)
+		if strings.Contains(l, "[winstation_queue][") &&
+			(strings.Contains(l, "shared_file=") || strings.Contains(l, "get_mapping_info") ||
+				strings.Contains(l, "find_dll_file") || strings.Contains(l, "import_dll")) {
+			t.Fatalf("Bucket A leaked noisy line: %s", l)
 		}
-		if strings.Contains(l, "[errors_loaddll][") && strings.Contains(l, ") = 0") {
-			t.Fatalf("Bucket B leaked successful mapping line: %s", l)
+		if strings.Contains(l, "[dllmain_errors][") &&
+			(strings.Contains(l, "find_dll_file") || strings.Contains(l, "import_dll") || strings.Contains(l, ") = 0")) {
+			t.Fatalf("Bucket B leaked noisy line: %s", l)
+		}
+		if strings.Contains(l, "[trigger_thread_history][") &&
+			(strings.Contains(l, "find_dll_file") || strings.Contains(l, "import_dll")) {
+			t.Fatalf("trigger_thread_history leaked find_dll_file/import_dll noise: %s", l)
 		}
 	}
-	// Verify failed create_mapping() = NO_MEMORY was preserved in Bucket B.
-	if !strings.Contains(joined, "[errors_loaddll][02] [srv] 002c: create_mapping() = NO_MEMORY { handle=0000 }") {
-		t.Fatalf("Bucket B missed failed create_mapping line:\n%s", joined)
+	if !strings.Contains(joined, `[dllmain_errors][001] [cli] 002c:trace:module:process_attach (L"win32u.dll",0x0) - START`) {
+		t.Fatalf("Bucket B missing process_attach entry:\n%s", joined)
+	}
+	if !strings.Contains(joined, `[dllmain_errors][010] [cli] 002c:err:seh:dispatch exception 0xc0000005`) {
+		t.Fatalf("Bucket B missing exception entry:\n%s", joined)
 	}
 }
 
-func TestQueueTraceTriggerThreadHistorySurvivesParallelThreadFlood(t *testing.T) {
+func TestQueueTraceDllMainBucketCap150AndTriggerThreadHistoryCap200(t *testing.T) {
 	tmpDir := t.TempDir()
 	var emitted []string
 	c := NewQueueTraceCollector(tmpDir, func(line string) {
 		emitted = append(emitted, line)
 	})
 
-	// Dynamic trigger thread ID 00a8 emits 10 key dual-stream lines.
-	for i := 0; i < 5; i++ {
-		c.Observe("srv", fmt.Sprintf("00a8: open_desktop( name=L\"Default\" ) step=%d", i))
-		c.Observe("cli", fmt.Sprintf("00a8:trace:msg:get_server_queue_handle prep=%d", i))
+	// Emit 220 real DllMain events on thread 002c interleaved with 220 find_dll_file/import_dll noise lines
+	// plus 250 lines from another thread 0044 (evicting 002c from global ring_before of 80).
+	for i := 0; i < 220; i++ {
+		c.Observe("cli", fmt.Sprintf(`002c:trace:module:find_dll_file L"noise_%03d.dll"`, i))
+		c.Observe("cli", fmt.Sprintf(`002c:trace:module:import_dll L"noise_%03d.dll"`, i))
+		c.Observe("cli", fmt.Sprintf(`002c:trace:module:process_attach (L"mod_%03d.dll",0x0) - END retval=1`, i))
+	}
+	for i := 0; i < 250; i++ {
+		c.Observe("cli", fmt.Sprintf(`0044:trace:win:enumerate_window idx=%03d`, i))
 	}
 
-	// Parallel noisy thread 0044 floods 200 lines — completely evicts 00a8 from global ring_before (80).
-	for i := 0; i < 200; i++ {
-		c.Observe("srv", fmt.Sprintf("0044: set_key_value( hkey=002c, name=L\"Font_%03d\" )", i))
-	}
-
-	// Trigger happens on 00A8 (mixed uppercase to verify normalization).
-	c.Observe("cli", "00A8:err:msg:get_server_queue_handle Cannot get server thread queue")
+	// Trigger on 002C (uppercase to verify lowercase TID normalization).
+	c.Observe("cli", "002C:err:msg:get_server_queue_handle Cannot get server thread queue")
 	c.FlushOnEOF()
 
 	joined := strings.Join(emitted, "\n")
-	if !strings.Contains(joined, "trigger_tid=00a8") {
-		t.Fatalf("failed to dynamically extract trigger_tid=00a8:\n%s", emitted[0])
+	// Bucket B dllmain_errors caps at 150 (first 150 matching events, 000..149).
+	if !strings.Contains(joined, "trigger_tid=002c ") ||
+		!strings.Contains(joined, "dllmain_errors=150 ") ||
+		!strings.Contains(joined, "trigger_thread_history=200 ") {
+		t.Fatalf("expected dllmain_errors=150 and trigger_thread_history=200; header:\n%s", emitted[0])
 	}
-	if !strings.Contains(joined, "[BIONIC][QUEUE_TRACE][trigger_thread_history] tid=00a8 count=11") {
-		t.Fatalf("expected 11 lines (10 pre + 1 trigger) in trigger_thread_history for 00a8:\n%s", joined)
+	// Bucket B should retain mod_000..mod_149.
+	if !strings.Contains(joined, `[dllmain_errors][001] [cli] 002c:trace:module:process_attach (L"mod_000.dll",0x0) - END retval=1`) {
+		t.Fatalf("dllmain_errors missing first entry mod_000")
 	}
-	if !strings.Contains(joined, `[trigger_thread_history][01] [srv] 00a8: open_desktop( name=L"Default" ) step=0`) {
-		t.Fatalf("trigger_thread_history missing earliest 00a8 srv line")
+	if !strings.Contains(joined, `[dllmain_errors][150] [cli] 002c:trace:module:process_attach (L"mod_149.dll",0x0) - END retval=1`) {
+		t.Fatalf("dllmain_errors missing 150th entry mod_149")
 	}
-	if !strings.Contains(joined, `[trigger_thread_history][11] [cli] 00A8:err:msg:get_server_queue_handle Cannot get server thread queue`) {
-		t.Fatalf("trigger_thread_history missing trigger line")
+	// trigger_thread_history (ring cap 200) received 220 non-noise lines + 1 trigger = 221 lines,
+	// so it must retain the latest 200: mod_021..mod_219 (199 lines) + trigger line (entry #200),
+	// with zero find_dll_file or import_dll pollution.
+	if !strings.Contains(joined, `[BIONIC][QUEUE_TRACE][trigger_thread_history] tid=002c count=200`) {
+		t.Fatalf("missing trigger_thread_history header count=200")
 	}
-	// Verify atomic dump file also includes trigger_thread_history.
+	if !strings.Contains(joined, `[trigger_thread_history][001] [cli] 002c:trace:module:process_attach (L"mod_021.dll",0x0) - END retval=1`) {
+		t.Fatalf("trigger_thread_history ring did not preserve exact 200-entry tail starting at mod_021")
+	}
+	if !strings.Contains(joined, `[trigger_thread_history][199] [cli] 002c:trace:module:process_attach (L"mod_219.dll",0x0) - END retval=1`) {
+		t.Fatalf("trigger_thread_history missing mod_219 at slot 199")
+	}
+	if !strings.Contains(joined, `[trigger_thread_history][200] [cli] 002C:err:msg:get_server_queue_handle Cannot get server thread queue`) {
+		t.Fatalf("trigger_thread_history missing trigger line at slot 200")
+	}
+	for _, l := range emitted {
+		if strings.Contains(l, "[trigger_thread_history][") &&
+			(strings.Contains(l, "find_dll_file") || strings.Contains(l, "import_dll")) {
+			t.Fatalf("trigger_thread_history leaked module import noise: %s", l)
+		}
+	}
+
+	// Verify atomic dump file also includes 200-entry trigger_thread_history and 150-entry dllmain_errors.
 	dumpPath := filepath.Join(tmpDir, QueueTraceDumpFileName)
 	dumpBytes, err := os.ReadFile(dumpPath)
 	if err != nil {
 		t.Fatalf("read atomic dump %s: %v", dumpPath, err)
 	}
-	if !strings.Contains(string(dumpBytes), "[BIONIC][QUEUE_TRACE][trigger_thread_history] tid=00a8 count=11") {
-		t.Fatalf("atomic dump file missing trigger_thread_history section")
+	dumpText := string(dumpBytes)
+	if !strings.Contains(dumpText, "[BIONIC][QUEUE_TRACE][dllmain_errors] count=150") ||
+		!strings.Contains(dumpText, "[BIONIC][QUEUE_TRACE][trigger_thread_history] tid=002c count=200") {
+		t.Fatalf("atomic dump missing expected dllmain_errors/trigger_thread_history counts")
 	}
 }
 
@@ -175,17 +223,17 @@ func TestQueueTraceIsolatedBucketsNoFontStarvationAndPostFlushSilence(t *testing
 		emittedMu.Unlock()
 	})
 
-	// 1. Seed 5 Bucket A and 5 Bucket B lines.
+	// 1. Seed 5 Bucket A (winstation_queue) and 5 Bucket B (dllmain_errors) lines.
 	for i := 0; i < 5; i++ {
-		if fwd := c.Observe("srv", fmt.Sprintf("002c: open_winstation() idx=%d", i)); fwd {
+		if fwd := c.Observe("srv", fmt.Sprintf("002c: get_msg_queue_handle() idx=%d", i)); fwd {
 			t.Fatalf("expected +server line intercepted")
 		}
-		if fwd := c.Observe("cli", fmt.Sprintf("002c:trace:loaddll:build_module loaded mod_%d.dll", i)); fwd {
-			t.Fatalf("expected :trace:loaddll: line intercepted")
+		if fwd := c.Observe("cli", fmt.Sprintf(`002c:trace:module:call_dll_entry_point mod_%d.dll`, i)); fwd {
+			t.Fatalf("expected :trace:module: line intercepted")
 		}
 	}
 
-	// 2. Flood 300 font lines — must NOT starve Bucket A or Bucket B.
+	// 2. Flood 300 font trace lines — must NOT starve Bucket A or Bucket B.
 	for i := 0; i < 300; i++ {
 		if fwd := c.Observe("cli", fmt.Sprintf("002c:trace:font:add_font freetype idx=%03d", i)); fwd {
 			t.Fatalf("expected :trace:font: line intercepted")
@@ -219,8 +267,10 @@ func TestQueueTraceIsolatedBucketsNoFontStarvationAndPostFlushSilence(t *testing
 	countBeforePostFlood := len(emitted)
 	emittedMu.Unlock()
 
-	// 6 pre-trigger Bucket A lines + trigger line itself (contains "queue_handle") = 7.
-	if !strings.Contains(joined, "trigger_tid=002c winstation_queue=7 errors_loaddll=7 font_head=25 font_tail=25 font_total=300 trigger_thread_history=80 ring_before=80 after=40") {
+	// Bucket A: 5 get_msg_queue_handle + 1 INVALID_HANDLE + 1 trigger (queue_handle) = 7.
+	// Bucket B: 5 call_dll_entry_point + 1 INVALID_HANDLE + 1 warn:seh = 7.
+	// trigger_thread_history: 313 lines pushed for 002c -> capped cleanly at 200.
+	if !strings.Contains(joined, "trigger_tid=002c winstation_queue=7 dllmain_errors=7 font_head=25 font_tail=25 font_total=300 trigger_thread_history=200 ring_before=80 after=40") {
 		t.Fatalf("unexpected snapshot header:\n%s", emitted[0])
 	}
 	if !strings.Contains(joined, "[BIONIC][QUEUE_TRACE][font_head][01] [cli] 002c:trace:font:add_font freetype idx=000") {
@@ -279,7 +329,7 @@ func TestQueueTraceConcurrentDualStream(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 50; i++ {
-			c.Observe("cli", fmt.Sprintf("002c:trace:font:load freetype_%d", i))
+			c.Observe("cli", fmt.Sprintf("002c:trace:module:process_attach mod_%d.dll", i))
 		}
 		c.Observe("cli", "002c:err:msg:get_server_queue_handle Cannot get server thread queue")
 		for i := 0; i < 60; i++ {
@@ -325,6 +375,7 @@ func TestRepeatedLineSuppressorAndPureStdout(t *testing.T) {
 	for i := 0; i < 21; i++ {
 		lines = append(lines, "_r_debug not found in ld.so")
 	}
+	lines = append(lines, "002c:trace:module:find_dll_file L\"kernel32.dll\"")
 	lines = append(lines, "0980: get_handle_fd( handle=000c )")
 
 	var wg sync.WaitGroup
@@ -349,8 +400,8 @@ func TestRepeatedLineSuppressorAndPureStdout(t *testing.T) {
 	if got := strings.Count(logs, "[wineboot:err] _r_debug not found in ld.so"); got != 20 {
 		t.Fatalf("expected exactly 20 forwarded _r_debug lines, got %d", got)
 	}
-	if strings.Contains(logs, "[wineboot:err] 0980: get_handle_fd") {
-		t.Fatalf("+server line leaked into regular [wineboot:err] stream")
+	if strings.Contains(logs, "[wineboot:err] 0980: get_handle_fd") || strings.Contains(logs, "[wineboot:err] 002c:trace:module:find_dll_file") {
+		t.Fatalf("high-freq trace/+server line leaked into regular [wineboot:err] stream")
 	}
 	if !strings.Contains(logs, `[BIONIC][LOG_SUPPRESS] tag=wineboot:err limit=20 suppressed_total=23 breakdown=["Cannot get server thread queue"=15, "failed to create desktop window"=5, "wayland_process_init"=2, "_r_debug not found in ld.so"=1]`) {
 		t.Fatalf("missing or unexpected suppression summary in logs:\n%s", logs)
