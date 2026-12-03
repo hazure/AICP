@@ -695,12 +695,28 @@ func TestWaylandStubPointerAndKeyboardInputInjection(t *testing.T) {
 	if err != nil || n < 16 {
 		t.Fatalf("expected wl_keyboard.keymap + repeat_info, got n=%d err=%v", n, err)
 	}
+	kmObj := binary.LittleEndian.Uint32(buf[0:4])
+	kmWord1 := binary.LittleEndian.Uint32(buf[4:8])
+	kmOp := uint16(kmWord1 & 0xFFFF)
+	kmFmt := binary.LittleEndian.Uint32(buf[8:12])
+	kmSize := binary.LittleEndian.Uint32(buf[12:16])
+	if kmObj != 31 || kmOp != 0 || kmFmt != 1 || kmSize == 0 {
+		t.Fatalf("expected wl_keyboard(31).keymap format=1 size>0, got obj=%d op=%d fmt=%d size=%d", kmObj, kmOp, kmFmt, kmSize)
+	}
 	keymapFDs := parseReceivedControlFDs(oob[:oobn])
 	if len(keymapFDs) != 1 {
 		t.Fatalf("expected 1 keymap FD via SCM_RIGHTS, got %d", len(keymapFDs))
 	}
+	kmData := make([]byte, kmSize)
+	readN, readErr := syscall.Pread(keymapFDs[0], kmData, 0)
 	for _, fd := range keymapFDs {
 		_ = syscall.Close(fd)
+	}
+	if readErr != nil || uint32(readN) != kmSize {
+		t.Fatalf("Pread keymap FD failed: readN=%d want=%d err=%v", readN, kmSize, readErr)
+	}
+	if !strings.HasPrefix(string(kmData), "xkb_keymap {") || kmData[len(kmData)-1] != 0 {
+		t.Fatalf("expected NUL-terminated xkb_keymap text, got len=%d tail=%d", len(kmData), kmData[len(kmData)-1])
 	}
 
 	// 4. Inject pointer down via WaylandInputSink at normalized (0.5, 0.25) on 1280x720 -> (640.0, 180.0)

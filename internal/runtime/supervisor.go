@@ -889,6 +889,7 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 
 	wineserverBin := filepath.Join(cfg.WineRuntimeDir, "bin", "wineserver")
 	s.cleanupStaleWineserver(ctx, wineserverBin, cfg.WinePrefixDir, builtEnv.EnvSlice)
+	s.cleanupStaleWineTmpDirs(builtEnv.EnvMap["TMPDIR"])
 	wsOutR, wsOutW := io.Pipe()
 	wsErrR, wsErrW := io.Pipe()
 	var wsStreamWG sync.WaitGroup
@@ -955,6 +956,8 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	} else {
 		s.logf("[WAYLAND][REG] ensured [Software\\\\Wine\\\\Drivers] Graphics=wayland in user.reg (changed=%v)", wlRegChanged)
 	}
+
+	s.logPrefixRegSizes(cfg.WinePrefixDir)
 
 	dxvkReport, err := MountDXVK(cfg.DXVKDir, cfg.WinePrefixDir, cfg.DXVKDLLs)
 	if err != nil {
@@ -1189,6 +1192,39 @@ func (s *Supervisor) cleanupStaleWineserver(ctx context.Context, wineserverBin, 
 		<-waitCh
 		s.logf("[WINESERVER] cleanup wineserver -k timed out after 2s (non-blocking)")
 	}
+}
+
+// cleanupStaleWineTmpDirs removes stale/empty `.wine-*` server socket directories under tmpDir
+// after `wineserver -k` has completed, preventing stale socket lock conflicts.
+func (s *Supervisor) cleanupStaleWineTmpDirs(tmpDir string) {
+	cleaned := strings.TrimSpace(tmpDir)
+	if cleaned == "" {
+		return
+	}
+	matches, err := filepath.Glob(filepath.Join(cleaned, ".wine-*"))
+	if err != nil || len(matches) == 0 {
+		return
+	}
+	removed := 0
+	for _, m := range matches {
+		if rmErr := os.RemoveAll(m); rmErr == nil {
+			removed++
+		}
+	}
+	if removed > 0 {
+		s.logf("[WINESERVER] cleanup removed %d stale .wine-* dir(s) in %s", removed, cleaned)
+	}
+}
+
+func (s *Supervisor) logPrefixRegSizes(winePrefixDir string) {
+	statSize := func(name string) int64 {
+		info, err := os.Stat(filepath.Join(winePrefixDir, name))
+		if err != nil || info.IsDir() {
+			return -1
+		}
+		return info.Size()
+	}
+	s.logf("[PREFIX] system.reg=%d user.reg=%d", statSize("system.reg"), statSize("user.reg"))
 }
 
 func (s *Supervisor) terminateProcessWithWait(proc ManagedProcess, waitCh <-chan error) error {
