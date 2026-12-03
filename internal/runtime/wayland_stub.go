@@ -198,6 +198,8 @@ const (
 	wlObjSubsurface
 	wlObjRegion
 	wlObjCallback
+	wlObjViewporter
+	wlObjViewport
 	wlObjUnknown
 )
 
@@ -222,6 +224,7 @@ var defaultWaylandGlobals = []wlGlobalDef{
 	{name: 4, iface: "wl_output", version: 3, kind: wlObjOutput},
 	{name: 5, iface: "xdg_wm_base", version: 2, kind: wlObjXdgWmBase},
 	{name: 6, iface: "wl_seat", version: 5, kind: wlObjSeat},
+	{name: 7, iface: "wp_viewporter", version: 1, kind: wlObjViewporter},
 }
 
 func (s *WaylandStub) serveClient(conn *net.UnixConn, clientID uint64) {
@@ -504,6 +507,27 @@ func (s *WaylandStub) handleMessage(
 		if opcode == 0 { // destroy
 			delete(objs, objID)
 			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+		}
+
+	case wlObjViewporter:
+		switch opcode {
+		case 0: // destroy
+			delete(objs, objID)
+			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+		case 1: // get_viewport(id: new_id, surface: object)
+			if len(payload) >= 4 {
+				id := binary.LittleEndian.Uint32(payload[0:4])
+				objs[id] = &wlObject{id: id, kind: wlObjViewport}
+			}
+		}
+
+	case wlObjViewport:
+		switch opcode {
+		case 0: // destroy
+			delete(objs, objID)
+			return writeWLMessage(conn, 1, 1, encodeUint32(objID))
+		case 1, 2: // set_source(x, y, width, height) / set_destination(width, height)
+			return nil
 		}
 
 	case wlObjSeat:

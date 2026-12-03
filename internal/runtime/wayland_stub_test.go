@@ -312,3 +312,108 @@ func TestWaylandStubLogsClientConnectAndDisconnect(t *testing.T) {
 	defer mu.Unlock()
 	t.Fatalf("expected client connected & disconnected logs, got: %v", logs)
 }
+
+func TestWaylandStubWpViewporterProtocol(t *testing.T) {
+	runtimeDir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stub, err := StartWaylandStub(ctx, runtimeDir, DefaultWaylandDisplayName, 1280, 720, func(e error) {
+		t.Logf("wayland stub warn: %v", e)
+	})
+	if err != nil {
+		t.Fatalf("StartWaylandStub failed: %v", err)
+	}
+	defer func() { _ = stub.Close() }()
+
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: stub.SocketPath(), Net: "unix"})
+	if err != nil {
+		t.Fatalf("DialUnix wayland stub: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// 1. wl_display(1).get_registry(regID=2) + wl_display(1).sync(cbID=3)
+	sendWLReq(t, conn, 1, 1, encodeUint32(2))
+	sendWLReq(t, conn, 1, 0, encodeUint32(3))
+
+	ev1 := readWLEvents(t, conn, 250*time.Millisecond)
+	globals := make(map[string]uint32)
+	for _, ev := range ev1 {
+		if ev.objID == 2 && ev.opcode == 0 && len(ev.payload) >= 12 {
+			name := binary.LittleEndian.Uint32(ev.payload[0:4])
+			sLen := int(binary.LittleEndian.Uint32(ev.payload[4:8]))
+			if sLen > 1 && 8+sLen <= len(ev.payload) {
+				iface := string(ev.payload[8 : 8+sLen-1])
+				globals[iface] = name
+			}
+		}
+	}
+	vpName, ok := globals["wp_viewporter"]
+	if !ok {
+		t.Fatalf("expected wp_viewporter global advertised, got %v", globals)
+	}
+	compName, ok := globals["wl_compositor"]
+	if !ok {
+		t.Fatalf("expected wl_compositor global advertised, got %v", globals)
+	}
+
+	// 2. Bind wl_compositor(10) and wp_viewporter(11)
+	bindGlobal := func(name uint32, iface string, newID uint32) {
+		var p []byte
+		p = appendUint32(p, name)
+		p = appendWLString(p, iface)
+		p = appendUint32(p, 1)
+		p = appendUint32(p, newID)
+		sendWLReq(t, conn, 2, 0, p)
+	}
+	bindGlobal(compName, "wl_compositor", 10)
+	bindGlobal(vpName, "wp_viewporter", 11)
+
+	// 3. wl_compositor(10).create_surface(20)
+	sendWLReq(t, conn, 10, 0, encodeUint32(20))
+
+	// 4. wp_viewporter(11).get_viewport(id=21, surface=20)
+	var getVP []byte
+	getVP = appendUint32(getVP, 21)
+	getVP = appendUint32(getVP, 20)
+	sendWLReq(t, conn, 11, 1, getVP)
+
+	// 5. wp_viewport(21).set_source(x=0, y=0, w=1280<<8, h=720<<8)
+	var setSrc []byte
+	setSrc = appendUint32(setSrc, 0)
+	setSrc = appendUint32(setSrc, 0)
+	setSrc = appendUint32(setSrc, 1280<<8)
+	setSrc = appendUint32(setSrc, 720<<8)
+	sendWLReq(t, conn, 21, 1, setSrc)
+
+	// 6. wp_viewport(21).set_destination(w=1920, h=1080)
+	var setDst []byte
+	setDst = appendUint32(setDst, 1920)
+	setDst = appendUint32(setDst, 1080)
+	sendWLReq(t, conn, 21, 2, setDst)
+
+	// 7. wp_viewport(21).destroy() + wp_viewporter(11).destroy() + wl_display(1).sync(cbID=22)
+	sendWLReq(t, conn, 21, 0, nil)
+	sendWLReq(t, conn, 11, 0, nil)
+	sendWLReq(t, conn, 1, 0, encodeUint32(22))
+
+	ev2 := readWLEvents(t, conn, 250*time.Millisecond)
+	var delViewport, delViewporter, gotSyncDone bool
+	for _, ev := range ev2 {
+		if ev.objID == 1 && ev.opcode == 1 && len(ev.payload) >= 4 {
+			switch binary.LittleEndian.Uint32(ev.payload[0:4]) {
+			case 21:
+				delViewport = true
+			case 11:
+				delViewporter = true
+			}
+		}
+		if ev.objID == 22 && ev.opcode == 0 {
+			gotSyncDone = true
+		}
+	}
+	if !delViewport || !delViewporter || !gotSyncDone {
+		t.Fatalf("expected delete_id(21), delete_id(11), and sync(22) done; got delViewport=%v delViewporter=%v syncDone=%v",
+			delViewport, delViewporter, gotSyncDone)
+	}
+}
