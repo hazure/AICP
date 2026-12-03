@@ -73,6 +73,17 @@ func (p *osManagedProcess) PID() int {
 	return p.cmd.Process.Pid
 }
 
+type exitCodeProvider interface {
+	ExitCode() (int, bool)
+}
+
+func (p *osManagedProcess) ExitCode() (int, bool) {
+	if p.cmd == nil || p.cmd.ProcessState == nil {
+		return -1, false
+	}
+	return p.cmd.ProcessState.ExitCode(), true
+}
+
 func (p *osManagedProcess) Wait() error { return p.cmd.Wait() }
 
 func (p *osManagedProcess) Signal(sig os.Signal) error {
@@ -270,6 +281,10 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 			procErr = err
 			if !HasConvergedPrefix(cfg.WinePrefixDir) {
 				streamWG.Wait()
+				if isBenignWinebootWaitDelay(proc, procErr, cfg.WinePrefixDir) {
+					s.logf("[WINEBOOT] wineboot -u exited 0 with exec.ErrWaitDelay (background Wine services inherited stdio pipes); continuing")
+					return true, nil
+				}
 				if procErr != nil {
 					return false, fmt.Errorf("wineboot -u failed before prefix convergence: %w", procErr)
 				}
@@ -291,9 +306,40 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 	}
 	streamWG.Wait()
 	if procErr != nil {
+		if isBenignWinebootWaitDelay(proc, procErr, cfg.WinePrefixDir) {
+			s.logf("[WINEBOOT] wineboot -u exited 0 with exec.ErrWaitDelay (background Wine services inherited stdio pipes); continuing")
+			return true, nil
+		}
 		return false, fmt.Errorf("wineboot -u exited with error: %w", procErr)
 	}
 	return true, nil
+}
+
+// isBenignWinebootWaitDelay returns true when wineboot exited cleanly (exit code 0),
+// generated at least one prefix marker (system.reg or .update-timestamp), and Go's
+// exec.Cmd.Wait only returned exec.ErrWaitDelay because background Wine daemons
+// (e.g. services.exe) legitimately inherited stdout/stderr pipes.
+func isBenignWinebootWaitDelay(proc ManagedProcess, err error, prefixDir string) bool {
+	if !errors.Is(err, exec.ErrWaitDelay) {
+		return false
+	}
+	provider, ok := proc.(exitCodeProvider)
+	if !ok {
+		return false
+	}
+	code, hasState := provider.ExitCode()
+	if !hasState || code != 0 {
+		return false
+	}
+	return hasAnyPrefixMarker(prefixDir)
+}
+
+func hasAnyPrefixMarker(prefixDir string) bool {
+	ts := filepath.Join(prefixDir, ".update-timestamp")
+	reg := filepath.Join(prefixDir, "system.reg")
+	tsInfo, err1 := os.Stat(ts)
+	regInfo, err2 := os.Stat(reg)
+	return (err1 == nil && !tsInfo.IsDir()) || (err2 == nil && !regInfo.IsDir())
 }
 
 // HasConvergedPrefix reports whether `.update-timestamp` and `system.reg` exist in prefixDir.

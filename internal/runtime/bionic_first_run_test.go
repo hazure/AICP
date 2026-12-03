@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -171,5 +172,99 @@ func TestInitPrefixRepairsPrefixLayoutEvenWhenConverged(t *testing.T) {
 	}
 	if target != "../drive_c" {
 		t.Fatalf("expected dosdevices/c: -> ../drive_c, got %q", target)
+	}
+}
+
+type fakeWaitDelayProcess struct {
+	exitCode int
+	hasState bool
+	waitErr  error
+	onWait   func()
+}
+
+func (p *fakeWaitDelayProcess) PID() int                   { return 4242 }
+func (p *fakeWaitDelayProcess) Signal(sig os.Signal) error { return nil }
+func (p *fakeWaitDelayProcess) Kill() error                { return nil }
+func (p *fakeWaitDelayProcess) ExitCode() (int, bool)      { return p.exitCode, p.hasState }
+func (p *fakeWaitDelayProcess) Wait() error {
+	if p.onWait != nil {
+		p.onWait()
+	}
+	return p.waitErr
+}
+
+type fakeWaitDelayRunner struct {
+	proc ManagedProcess
+}
+
+func (r *fakeWaitDelayRunner) Start(_ context.Context, _ CommandSpec) (ManagedProcess, error) {
+	return r.proc, nil
+}
+
+func TestInitPrefixTreatsBenignWinebootWaitDelayAsSuccess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test targets Unix/Android Bionic host")
+	}
+
+	// Case 1: exit code 0 + exec.ErrWaitDelay + system.reg generated -> success
+	prefix := t.TempDir()
+	runner := &fakeWaitDelayRunner{
+		proc: &fakeWaitDelayProcess{
+			exitCode: 0,
+			hasState: true,
+			waitErr:  exec.ErrWaitDelay,
+			onWait: func() {
+				_ = os.WriteFile(filepath.Join(prefix, "system.reg"), []byte("WINE REGISTRY"), 0o644)
+			},
+		},
+	}
+	sup := NewSupervisor(runner, nil, nil, nil)
+	inited, err := sup.InitPrefix(context.Background(), SessionConfig{
+		WinePrefixDir:  prefix,
+		WineRuntimeDir: filepath.Join(t.TempDir(), "wine"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected benign exec.ErrWaitDelay after exit 0 + system.reg to succeed, got: %v", err)
+	}
+	if !inited {
+		t.Fatalf("expected inited=true")
+	}
+
+	// Case 2: non-zero exit code + exec.ErrWaitDelay -> MUST fail
+	prefixFail := t.TempDir()
+	runnerFail := &fakeWaitDelayRunner{
+		proc: &fakeWaitDelayProcess{
+			exitCode: 1,
+			hasState: true,
+			waitErr:  exec.ErrWaitDelay,
+			onWait: func() {
+				_ = os.WriteFile(filepath.Join(prefixFail, "system.reg"), []byte("WINE REGISTRY"), 0o644)
+				_ = os.WriteFile(filepath.Join(prefixFail, ".update-timestamp"), []byte("1"), 0o644)
+			},
+		},
+	}
+	supFail := NewSupervisor(runnerFail, nil, nil, nil)
+	if _, err := supFail.InitPrefix(context.Background(), SessionConfig{
+		WinePrefixDir:  prefixFail,
+		WineRuntimeDir: filepath.Join(t.TempDir(), "wine"),
+	}, nil); err == nil {
+		t.Fatalf("expected non-zero exit code with exec.ErrWaitDelay to fail")
+	}
+
+	// Case 3: exit code 0 + exec.ErrWaitDelay but NO system.reg/.update-timestamp -> MUST fail
+	prefixEmpty := t.TempDir()
+	runnerEmpty := &fakeWaitDelayRunner{
+		proc: &fakeWaitDelayProcess{
+			exitCode: 0,
+			hasState: true,
+			waitErr:  exec.ErrWaitDelay,
+		},
+	}
+	supEmpty := NewSupervisor(runnerEmpty, nil, nil, nil)
+	if _, err := supEmpty.InitPrefix(context.Background(), SessionConfig{
+		WinePrefixDir:  prefixEmpty,
+		WineRuntimeDir: filepath.Join(t.TempDir(), "wine"),
+	}, nil); err == nil {
+		t.Fatalf("expected exec.ErrWaitDelay without system.reg or .update-timestamp to fail")
 	}
 }
