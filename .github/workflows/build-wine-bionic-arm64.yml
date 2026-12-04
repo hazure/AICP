@@ -1,6 +1,9 @@
 name: Build Bionic Wine + DAC Layer + aicr (ARM64)
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       ndk_version:
@@ -12,21 +15,35 @@ on:
         required: false
         default: ""
       bionic_wine_url:
-        description: "Prebuilt Bionic Wine tar.gz URL (must contain Android Bionic /system/bin/linker64 wine binaries)"
+        description: "Prebuilt Bionic Wine tar.gz/wcp URL (must contain Android Bionic /system/bin/linker64 wine binaries)"
         required: false
-        default: ""
+        default: "https://github.com/The412Banner/winlator-contents/releases/download/bionic-layers-20261129-v19/proton-11.0-3-arm64ec.wcp"
       bionic_wine_sha256:
-        description: "Optional expected SHA-256 checksum for prebuilt bionic_wine_url"
+        description: "Expected SHA-256 checksum for prebuilt bionic_wine_url"
         required: false
-        default: ""
+        default: "bebf3122330d0df9ab98da3b9c79a9a5ac6af186e3e34f2fbc6e9f68eb4b0e04"
       wine_source_ref:
         description: "Wine / Hangover upstream tag or commit label"
         required: false
-        default: "wine-11.16"
+        default: "the412-v19-proton-11.0-3"
       enable_arm64ec:
         description: "Enable ARM64EC / WoW64 Box64 module support"
         required: false
         default: "true"
+      publish_release:
+        description: "Automatically publish GitHub Release with all built artifacts"
+        type: boolean
+        required: false
+        default: true
+      release_tag:
+        description: "Optional Release tag override (defaults to v<version>-r15-<short_sha>)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark published GitHub Release as pre-release"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -48,13 +65,18 @@ jobs:
         with:
           go-version: "1.22"
 
+      - name: Run Go vet and unit tests
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
       - name: Install build dependencies and Android NDK
         env:
           NDK_VERSION: ${{ inputs.ndk_version || 'r27c' }}
           NDK_SHA256: ${{ inputs.ndk_sha256 }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl unzip tar gzip xz-utils zstd coreutils binutils file python3
+          sudo apt-get install -y --no-install-recommends curl unzip tar gzip xz-utils zstd coreutils binutils file python3 jq
           NDK_DIR="${RUNNER_TEMP}/android-ndk-${NDK_VERSION}"
           if [ ! -d "${NDK_DIR}" ]; then
             curl -fsSL -o "${RUNNER_TEMP}/ndk.zip" "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
@@ -70,14 +92,22 @@ jobs:
           fi
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "${GITHUB_ENV}"
 
-      - name: Build libaicr.so and self-describing aicp-engine-arm64.tar.gz package
+      - name: Build libaicr.so, aicp, aicp.exe and aicp-engine-arm64.tar.gz
         run: |
           mkdir -p dist/artifacts dist/aicp_engine
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/artifacts/libaicr.so ./cmd/aicr
-          file dist/artifacts/libaicr.so
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          LDFLAGS="-s -w -X github.com/hazure/aicp/internal/version.Commit=${SHORT_SHA}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/artifacts/libaicr.so ./cmd/aicr
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/artifacts/aicp ./cmd/aicp
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/artifacts/aicp.exe ./cmd/aicp
+          file dist/artifacts/libaicr.so dist/artifacts/aicp dist/artifacts/aicp.exe
           cp dist/artifacts/libaicr.so dist/aicp_engine/libaicr.so
-          go run ./cmd/aicp layout --json --manifest configs/deps_manifest.json --out dist/aicp_engine/layout.json >/dev/null
+          go run -ldflags="${LDFLAGS}" ./cmd/aicp layout --json --manifest configs/deps_manifest.json --out dist/aicp_engine/layout.json >/dev/null
+          cp dist/aicp_engine/layout.json dist/artifacts/layout.json
           tar -czf dist/artifacts/aicp-engine-arm64.tar.gz -C dist/aicp_engine libaicr.so layout.json
+          AICP_VERSION="$(jq -r '.version // "v0.1.0i"' dist/aicp_engine/layout.json)"
+          echo "SHORT_SHA=${SHORT_SHA}" >> "${GITHUB_ENV}"
+          echo "AICP_VERSION=${AICP_VERSION}" >> "${GITHUB_ENV}"
 
       - name: Build libaicl_dac.so and package aicl-dac-arm64.tar.gz
         run: |
@@ -87,11 +117,16 @@ jobs:
           cp dist/dac_layer/libaicl_dac.so dist/dac_layer/libVkLayer_aicl_dac.so
           tar -czf dist/artifacts/aicl-dac-arm64.tar.gz -C dist/dac_layer libaicl_dac.so libVkLayer_aicl_dac.so VkLayer_aicl_dac.json
 
+      - name: Fetch verified DXVK and Box64 PE layers
+        run: |
+          bash scripts/fetch_deps.sh --only dxvk,box64 --json
+          ls -la deps/dxvk deps/box64
+
       - name: Prepare wine-bionic-arm64.tar.gz
         env:
-          BIONIC_WINE_URL: ${{ inputs.bionic_wine_url }}
-          BIONIC_WINE_SHA256: ${{ inputs.bionic_wine_sha256 }}
-          WINE_SOURCE_REF: ${{ inputs.wine_source_ref || 'wine-11.16' }}
+          BIONIC_WINE_URL: ${{ inputs.bionic_wine_url || 'https://github.com/The412Banner/winlator-contents/releases/download/bionic-layers-20261129-v19/proton-11.0-3-arm64ec.wcp' }}
+          BIONIC_WINE_SHA256: ${{ inputs.bionic_wine_sha256 || 'bebf3122330d0df9ab98da3b9c79a9a5ac6af186e3e34f2fbc6e9f68eb4b0e04' }}
+          WINE_SOURCE_REF: ${{ inputs.wine_source_ref || 'the412-v19-proton-11.0-3' }}
           ENABLE_ARM64EC: ${{ inputs.enable_arm64ec || 'true' }}
           NDK_VERSION: ${{ inputs.ndk_version || 'r27c' }}
         run: |
@@ -187,41 +222,61 @@ jobs:
             tar -czf dist/artifacts/wine-bionic-arm64.tar.gz -C dist bionic_wine
           fi
 
-      - name: Assemble unified versioned AICP component bundle (aicp-bundle-v0.1.0i-arm64.tar.gz)
+      - name: Assemble unified versioned AICP component bundle
         run: |
+          rm -rf dist/aicp_unified
           mkdir -p dist/aicp_unified/deps/bionic_wine dist/aicp_unified/deps/dac_layer dist/aicp_unified/deps/box64 dist/aicp_unified/deps/dxvk
-          cp dist/artifacts/libaicr.so dist/aicp_unified/libaicr.so
-          go run ./cmd/aicp layout --json --manifest configs/deps_manifest.json --out dist/aicp_unified/layout.json >/dev/null
+          cp -a dist/artifacts/libaicr.so dist/aicp_unified/libaicr.so
+          cp -a dist/artifacts/layout.json dist/aicp_unified/layout.json
           tar -xzf dist/artifacts/wine-bionic-arm64.tar.gz -C dist/aicp_unified/deps/bionic_wine
           tar -xzf dist/artifacts/aicl-dac-arm64.tar.gz -C dist/aicp_unified/deps/dac_layer
+          cp -a deps/box64/. dist/aicp_unified/deps/box64/
+          cp -a deps/dxvk/. dist/aicp_unified/deps/dxvk/
           (
             cd dist/aicp_unified
-            find . -type f ! -name 'SHA256SUMS.txt' | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS.txt
+            find . -type f ! -name 'SHA256SUMS.txt' | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r f; do
+              sha256sum "$f"
+            done > SHA256SUMS.txt
           )
-          tar -czf dist/artifacts/aicp-bundle-v0.1.0i-arm64.tar.gz -C dist/aicp_unified .
+          BUNDLE_NAME="aicp-bundle-${AICP_VERSION}-arm64.tar.gz"
+          tar -czf "dist/artifacts/${BUNDLE_NAME}" -C dist/aicp_unified .
+          echo "BUNDLE_NAME=${BUNDLE_NAME}" >> "${GITHUB_ENV}"
 
       - name: Generate unified SHA256SUMS.txt and deps_manifest_snippet.json
         env:
-          WINE_SOURCE_REF: ${{ inputs.wine_source_ref || 'wine-11.16' }}
+          WINE_SOURCE_REF: ${{ inputs.wine_source_ref || 'the412-v19-proton-11.0-3' }}
         run: |
           (
             cd dist/artifacts
-            sha256sum libaicr.so aicp-engine-arm64.tar.gz aicp-bundle-v0.1.0i-arm64.tar.gz aicl-dac-arm64.tar.gz wine-bionic-arm64.tar.gz > SHA256SUMS.txt
+            sha256sum \
+              "${BUNDLE_NAME}" \
+              aicp-engine-arm64.tar.gz \
+              libaicr.so \
+              aicp \
+              aicp.exe \
+              layout.json \
+              aicl-dac-arm64.tar.gz \
+              wine-bionic-arm64.tar.gz \
+              > SHA256SUMS.txt
             cat SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
           )
           python3 - <<'PY'
           import hashlib, json, os, pathlib
           art = pathlib.Path("dist/artifacts")
+          bundle_name = os.environ["BUNDLE_NAME"]
           def meta(fname):
               p = art / fname
               h = hashlib.sha256(p.read_bytes()).hexdigest()
               return {"archiveName": fname, "sha256": h, "sizeBytes": p.stat().st_size}
           snippet = {
               "aicr": meta("libaicr.so"),
+              "aicp": meta("aicp"),
+              "aicp_exe": meta("aicp.exe"),
               "aicp_engine": meta("aicp-engine-arm64.tar.gz"),
-              "aicp_unified_bundle": meta("aicp-bundle-v0.1.0i-arm64.tar.gz"),
+              "aicp_unified_bundle": meta(bundle_name),
               "dac_layer": meta("aicl-dac-arm64.tar.gz"),
-              "bionic_wine": {**meta("wine-bionic-arm64.tar.gz"), "version": os.environ.get("WINE_SOURCE_REF", "wine-11.16")},
+              "bionic_wine": {**meta("wine-bionic-arm64.tar.gz"), "version": os.environ.get("WINE_SOURCE_REF", "the412-v19-proton-11.0-3")},
           }
           out = art / "deps_manifest_snippet.json"
           out.write_text(json.dumps(snippet, indent=2) + "\n", encoding="utf-8")
@@ -234,9 +289,72 @@ jobs:
           name: aicp-bionic-arm64-bundle
           path: |
             dist/artifacts/libaicr.so
+            dist/artifacts/aicp
+            dist/artifacts/aicp.exe
+            dist/artifacts/layout.json
             dist/artifacts/aicp-engine-arm64.tar.gz
-            dist/artifacts/aicp-bundle-v0.1.0i-arm64.tar.gz
+            dist/artifacts/${{ env.BUNDLE_NAME }}
             dist/artifacts/aicl-dac-arm64.tar.gz
             dist/artifacts/wine-bionic-arm64.tar.gz
             dist/artifacts/SHA256SUMS.txt
             dist/artifacts/deps_manifest_snippet.json
+
+      - name: Publish GitHub Release automatically
+        if: ${{ github.event_name == 'push' || inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_RELEASE_TAG}" ]; then
+            TAG="${INPUT_RELEASE_TAG}"
+          else
+            TAG="${AICP_VERSION}-r15-${SHORT_SHA}"
+          fi
+
+          NOTES_FILE="${RUNNER_TEMP}/release_notes.md"
+          cat > "${NOTES_FILE}" <<EOF
+          ## AICP ${TAG} (GitHub Actions 自动构建发布)
+
+          - **Commit**: \`${GITHUB_SHA}\` (\`${SHORT_SHA}\`)
+          - **Workflow Run**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - **Unified Bundle**: \`${BUNDLE_NAME}\`（含 \`libaicr.so\`、\`layout.json\` 及全部 4 个校验运行层 \`deps/{bionic_wine,box64,dxvk,dac_layer}\`）
+
+          ### SHA256SUMS
+          \`\`\`text
+          $(cat dist/artifacts/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          ASSETS=(
+            "dist/artifacts/${BUNDLE_NAME}"
+            "dist/artifacts/aicp-engine-arm64.tar.gz"
+            "dist/artifacts/libaicr.so"
+            "dist/artifacts/aicp"
+            "dist/artifacts/aicp.exe"
+            "dist/artifacts/layout.json"
+            "dist/artifacts/aicl-dac-arm64.tar.gz"
+            "dist/artifacts/wine-bionic-arm64.tar.gz"
+            "dist/artifacts/SHA256SUMS.txt"
+            "dist/artifacts/deps_manifest_snippet.json"
+          )
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber "${ASSETS[@]}"
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file "${NOTES_FILE}"
+          else
+            EXTRA_FLAGS=()
+            if [ "${INPUT_PRERELEASE}" = "true" ]; then
+              EXTRA_FLAGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "AICP ${TAG} (Box64 + Bionic Wine Bundle)" \
+              --notes-file "${NOTES_FILE}" \
+              "${EXTRA_FLAGS[@]}" \
+              "${ASSETS[@]}"
+          fi
+          echo "Published Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
