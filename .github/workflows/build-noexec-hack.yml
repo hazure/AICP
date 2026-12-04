@@ -7,10 +7,6 @@ on:
         description: "Target GitHub Release tag to attach libnoexec_hack.so"
         required: false
         default: "wine-arm64-hangover-11.16"
-  push:
-    paths:
-      - "native/noexec_hack.c"
-      - ".github/workflows/build-noexec-hack.yml"
 
 permissions:
   contents: write

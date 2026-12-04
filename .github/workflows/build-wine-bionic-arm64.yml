@@ -80,7 +80,7 @@ jobs:
           NDK_SHA256: ${{ inputs.ndk_sha256 }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl unzip tar gzip xz-utils zstd coreutils binutils file python3 jq
+          sudo apt-get install -y --no-install-recommends curl unzip tar gzip xz-utils zstd coreutils binutils file python3 jq cmake ninja-build
           NDK_DIR="${RUNNER_TEMP}/android-ndk-${NDK_VERSION}"
           if [ ! -d "${NDK_DIR}" ]; then
             curl -fsSL -o "${RUNNER_TEMP}/ndk.zip" "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
@@ -125,6 +125,58 @@ jobs:
         run: |
           bash scripts/fetch_deps.sh --only dxvk,box64 --json
           ls -la deps/dxvk deps/box64
+
+      - name: Build self-contained Bionic ARM64 libfreetype.so (NDK r27c API 28)
+        run: |
+          FT_SRC="${RUNNER_TEMP}/freetype-src"
+          FT_BUILD="${RUNNER_TEMP}/freetype-build"
+          FT_OUT="${PWD}/dist/freetype_bionic"
+          rm -rf "${FT_SRC}" "${FT_BUILD}" "${FT_OUT}"
+          mkdir -p "${FT_OUT}"
+
+          git clone --depth 1 --branch VER-2-13-3 https://github.com/freetype/freetype.git "${FT_SRC}"
+
+          cmake -S "${FT_SRC}" -B "${FT_BUILD}" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-soname,libfreetype.so" \
+            -DFT_DISABLE_BZIP2=TRUE \
+            -DFT_DISABLE_PNG=TRUE \
+            -DFT_DISABLE_BROTLI=TRUE \
+            -DFT_DISABLE_HARFBUZZ=TRUE \
+            -DFT_DISABLE_ZLIB=FALSE \
+            -DFT_REQUIRE_ZLIB=TRUE
+          cmake --build "${FT_BUILD}" --parallel
+
+          BUILT_SO="$(find "${FT_BUILD}" -maxdepth 2 -type f -name 'libfreetype.so*' | head -n 1)"
+          if [ -z "${BUILT_SO}" ] || [ ! -f "${BUILT_SO}" ]; then
+            echo "[ERROR] Built libfreetype.so not found under ${FT_BUILD}" >&2
+            find "${FT_BUILD}" -maxdepth 2 >&2
+            exit 1
+          fi
+          cp -L "${BUILT_SO}" "${FT_OUT}/libfreetype.so"
+          "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "${FT_OUT}/libfreetype.so"
+          chmod 0755 "${FT_OUT}/libfreetype.so"
+          ln -sfn libfreetype.so "${FT_OUT}/libfreetype.so.6"
+
+          echo "=== readelf -d dist/freetype_bionic/libfreetype.so ==="
+          DYN_OUT="$(readelf -d "${FT_OUT}/libfreetype.so")"
+          echo "${DYN_OUT}"
+          if echo "${DYN_OUT}" | grep -qi 'termux'; then
+            echo "[ERROR] libfreetype.so contains Termux RUNPATH/RPATH!" >&2
+            exit 1
+          fi
+          BAD_NEEDED="$(echo "${DYN_OUT}" | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p' | grep -vE '^(libc\.so|libm\.so|libz\.so|libdl\.so)$' || true)"
+          if [ -n "${BAD_NEEDED}" ]; then
+            echo "[ERROR] libfreetype.so links disallowed non-system shared libs: ${BAD_NEEDED}" >&2
+            exit 1
+          fi
+          ls -la "${FT_OUT}"
+          sha256sum "${FT_OUT}/libfreetype.so"
+          rm -rf "${FT_SRC}" "${FT_BUILD}"
 
       - name: Prepare wine-bionic-arm64.tar.gz
         env:
@@ -198,6 +250,12 @@ jobs:
               fi
             done
 
+            mkdir -p "${NORM_ROOT}/lib"
+            cp -a "${PWD}/dist/freetype_bionic/libfreetype.so" "${NORM_ROOT}/lib/libfreetype.so"
+            ln -sfn libfreetype.so "${NORM_ROOT}/lib/libfreetype.so.6"
+            echo "=== Verified bundled FreeType in ${NORM_ROOT}/lib ==="
+            ls -la "${NORM_ROOT}/lib/libfreetype"*
+
             cat > "${NORM_ROOT}/BUILD_METADATA.json" <<EOF
           {
             "kind": "bionic_wine",
@@ -207,10 +265,12 @@ jobs:
             "enableArm64ec": "${ENABLE_ARM64EC}",
             "ndkVersion": "${NDK_VERSION}",
             "apiLevel": 28,
+            "bundledFreeType": "2.13.3-bionic-api28",
             "status": "verified_bionic_prebuilt"
           }
           EOF
             tar -czf dist/artifacts/wine-bionic-arm64.tar.gz -C "${NORM_ROOT}" .
+            tar -tzf dist/artifacts/wine-bionic-arm64.tar.gz | grep -E '(^\./)?lib/libfreetype\.so(\.6)?$'
             rm -rf "${RAW_ARCHIVE}" "${EXTRACT_DIR}"
           else
             cat > dist/bionic_wine/BUILD_METADATA.json <<EOF
