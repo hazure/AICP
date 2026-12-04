@@ -3,7 +3,10 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -243,5 +246,161 @@ func TestSupervisorLaunchBox64ModePureJSONStdout(t *testing.T) {
 	}
 	if !strings.Contains(stderrBuf.String(), "[BOX64] mountedDlls=wowbox64.dll") {
 		t.Fatalf("expected [BOX64] log on stderr, got:\n%s", stderrBuf.String())
+	}
+}
+
+func TestDepsManifestPinnedConcreteVersionsNoLatest(t *testing.T) {
+	manifestPath := filepath.Join("..", "..", "configs", "deps_manifest.json")
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read deps_manifest.json: %v", err)
+	}
+	var doc struct {
+		Dependencies []struct {
+			ID                 string            `json:"id"`
+			Version            string            `json:"version"`
+			ExpectedFileHashes map[string]string `json:"expectedFileHashes"`
+		} `json:"dependencies"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse deps_manifest.json: %v", err)
+	}
+	for _, dep := range doc.Dependencies {
+		v := strings.TrimSpace(dep.Version)
+		if v == "" || strings.Contains(strings.ToLower(v), "latest") {
+			t.Fatalf("dependency %q must use a concrete pinned version, got %q", dep.ID, dep.Version)
+		}
+		if dep.ID == "box64" && dep.ExpectedFileHashes["wowbox64.dll"] == "" {
+			t.Fatalf("box64 entry missing expectedFileHashes.wowbox64.dll")
+		}
+		if dep.ID == "dxvk" && dep.ExpectedFileHashes["d3d11.dll"] == "" {
+			t.Fatalf("dxvk entry missing expectedFileHashes.d3d11.dll")
+		}
+	}
+}
+
+func TestSupervisorBlocksLaunchOnComponentHashMismatchAndPromptsReinstall(t *testing.T) {
+	tmp := t.TempDir()
+	wineDir := filepath.Join(tmp, "wine")
+	prefixDir := filepath.Join(tmp, "prefix")
+	gameDir := filepath.Join(tmp, "game")
+	box64Dir := filepath.Join(tmp, "box64")
+	exePath := filepath.Join(gameDir, "stub.exe")
+	for _, d := range []string{filepath.Join(wineDir, "bin"), prefixDir, gameDir, box64Dir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	for _, f := range []string{
+		filepath.Join(prefixDir, ".update-timestamp"),
+		filepath.Join(prefixDir, "system.reg"),
+		exePath,
+	} {
+		if err := os.WriteFile(f, []byte("ok\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+	}
+	goodPayload := []byte("MZ-wowbox64-clean")
+	goodSum := sha256.Sum256(goodPayload)
+	goodHex := hex.EncodeToString(goodSum[:])
+
+	sidecarPath := filepath.Join(box64Dir, "component_hashes.json")
+	if err := os.WriteFile(sidecarPath, []byte(`{"version":"hangover-11.16","hashes":{"wowbox64.dll":"`+goodHex+`"}}`), 0o644); err != nil {
+		t.Fatalf("write sidecar: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(box64Dir, "wowbox64.dll"), goodPayload, 0o644); err != nil {
+		t.Fatalf("write wowbox64.dll: %v", err)
+	}
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	runner := &fakeCommandRunner{}
+	sup := NewSupervisor(runner, fakeProbe{files: map[string]bool{}}, NewRegistry(), NewNDJSONEmitter(&stdoutBuf, &stderrBuf, true))
+
+	res, err := sup.Launch(context.Background(), SessionConfig{
+		SessionID:      "verify-pass",
+		Translator:     TranslatorBox64,
+		WineRuntimeDir: wineDir,
+		WinePrefixDir:  prefixDir,
+		GameRootDir:    gameDir,
+		ExecutablePath: exePath,
+		Box64Dir:       box64Dir,
+	}, map[string]string{"TMPDIR": tmp})
+	if err != nil {
+		t.Fatalf("expected Launch to pass with matching hash, got %v", err)
+	}
+	if res.ComponentVerify == nil || res.ComponentVerify.VerifiedCount != 1 {
+		t.Fatalf("expected VerifiedCount=1, got %+v", res.ComponentVerify)
+	}
+
+	// Corrupt wowbox64.dll and verify Launch is strictly blocked before starting any process.
+	if err := os.WriteFile(filepath.Join(box64Dir, "wowbox64.dll"), []byte("CORRUPTED"), 0o644); err != nil {
+		t.Fatalf("corrupt wowbox64.dll: %v", err)
+	}
+	stderrBuf.Reset()
+	runnerAfter := &fakeCommandRunner{}
+	supAfter := NewSupervisor(runnerAfter, fakeProbe{files: map[string]bool{}}, NewRegistry(), NewNDJSONEmitter(&stdoutBuf, &stderrBuf, true))
+	_, err = supAfter.Launch(context.Background(), SessionConfig{
+		SessionID:      "verify-fail",
+		Translator:     TranslatorBox64,
+		WineRuntimeDir: wineDir,
+		WinePrefixDir:  prefixDir,
+		GameRootDir:    gameDir,
+		ExecutablePath: exePath,
+		Box64Dir:       box64Dir,
+	}, map[string]string{"TMPDIR": tmp})
+	if err == nil {
+		t.Fatalf("expected corrupted wowbox64.dll to block Launch")
+	}
+	var verifyErr *ComponentVerifyError
+	if !errors.As(err, &verifyErr) {
+		t.Fatalf("expected *ComponentVerifyError, got %T: %v", err, err)
+	}
+	if !strings.Contains(verifyErr.Error(), "卸载") || !strings.Contains(verifyErr.Error(), "重新安装") {
+		t.Fatalf("expected uninstall+reinstall prompt in error message, got %q", verifyErr.Error())
+	}
+	if len(runnerAfter.commands) != 0 {
+		t.Fatalf("expected zero processes started when component hash verification fails, got %d", len(runnerAfter.commands))
+	}
+	if stdoutBuf.Len() != 0 {
+		t.Fatalf("expected pure stdout (0 raw bytes), got %q", stdoutBuf.String())
+	}
+	if !strings.Contains(stderrBuf.String(), "[VERIFY][BLOCKED]") {
+		t.Fatalf("expected [VERIFY][BLOCKED] log on stderr, got:\n%s", stderrBuf.String())
+	}
+}
+
+func TestBuildAndWriteComponentLayoutDescriptor(t *testing.T) {
+	manifestPath := filepath.Join("..", "..", "configs", "deps_manifest.json")
+	desc, err := BuildComponentLayoutDescriptor(manifestPath)
+	if err != nil {
+		t.Fatalf("BuildComponentLayoutDescriptor failed: %v", err)
+	}
+	if desc.ComponentID != "aicp" || desc.Translator != TranslatorBox64 {
+		t.Fatalf("unexpected layout identity: %+v", desc)
+	}
+	if strings.Contains(strings.ToLower(desc.Version), "latest") || desc.Version == "" {
+		t.Fatalf("layout version must be concrete, got %q", desc.Version)
+	}
+	if !desc.HashPolicy.VerifyOnLaunch || !desc.HashPolicy.RequireLayoutFile {
+		t.Fatalf("expected VerifyOnLaunch and RequireLayoutFile enabled: %+v", desc.HashPolicy)
+	}
+	if len(desc.Home.Actions) < 4 || len(desc.Settings.Groups) < 2 {
+		t.Fatalf("expected declarative home actions and settings groups, got actions=%d groups=%d", len(desc.Home.Actions), len(desc.Settings.Groups))
+	}
+
+	outPath := filepath.Join(t.TempDir(), "rooms", "aicp", "layout.json")
+	if err := WriteComponentLayoutAtomic(outPath, desc); err != nil {
+		t.Fatalf("WriteComponentLayoutAtomic failed: %v", err)
+	}
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read written layout.json: %v", err)
+	}
+	var decoded ComponentLayoutDescriptor
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal written layout.json: %v", err)
+	}
+	if decoded.ComponentID != "aicp" || len(decoded.Components) != len(desc.Components) {
+		t.Fatalf("roundtrip mismatch: %+v", decoded)
 	}
 }

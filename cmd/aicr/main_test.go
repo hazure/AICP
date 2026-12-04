@@ -250,3 +250,70 @@ func TestAICRHelpJsonFalseAndPrefixedFlagParsing(t *testing.T) {
 		t.Fatalf("prefixed --vendor Mali probe failed: code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
 }
+
+func TestAICRVerifyComponentsAndLaunchMismatchPureNDJSON(t *testing.T) {
+	root := t.TempDir()
+	wineDir := filepath.Join(root, "wine")
+	prefixDir := filepath.Join(root, "prefix")
+	gameDir := filepath.Join(root, "game")
+	box64Dir := filepath.Join(root, "box64")
+	exePath := filepath.Join(gameDir, "stub.exe")
+	for _, d := range []string{filepath.Join(wineDir, "bin"), prefixDir, gameDir, box64Dir} {
+		_ = os.MkdirAll(d, 0o755)
+	}
+	_ = os.WriteFile(exePath, []byte("MZ"), 0o644)
+	_ = os.WriteFile(filepath.Join(box64Dir, "wowbox64.dll"), []byte("tampered"), 0o644)
+
+	manifestPath := filepath.Join(root, "manifest.json")
+	_ = os.WriteFile(manifestPath, []byte(`{"dependencies":[{"id":"box64","version":"hangover-11.16","expectedFileHashes":{"wowbox64.dll":"0000000000000000000000000000000000000000000000000000000000000000"}}]}`), 0o644)
+
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{
+		"verify-components", "--json", "--box64-dir", box64Dir, "--component-manifest", manifestPath,
+	}, &stdout, &stderr, nil, Dependencies{})
+	if code != 1 {
+		t.Fatalf("expected verify-components mismatch exit code 1, got %d stdout=%s", code, stdout.String())
+	}
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected single-line NDJSON on stdout, got %d lines: %q", len(lines), stdout.String())
+	}
+	var ev runtime.NDJSONEvent
+	if err := json.Unmarshal([]byte(lines[0]), &ev); err != nil {
+		t.Fatalf("invalid NDJSON on stdout: %v (%s)", err, lines[0])
+	}
+	if ev.Success || ev.Error == nil || ev.Error.Code != "COMPONENT_HASH_MISMATCH" || ev.Error.Details != "uninstall_and_reinstall_required" {
+		t.Fatalf("unexpected verify error payload: %+v", ev)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(context.Background(), []string{
+		"launch", "--json", "--runtime-dir", wineDir, "--prefix", prefixDir, "--game-dir", gameDir, "--exe", exePath, "--box64-dir", box64Dir, "--component-manifest", manifestPath,
+	}, &stdout, &stderr, nil, Dependencies{Probe: stubProbe{}, Runner: stubRunner{}})
+	if code != 1 {
+		t.Fatalf("expected launch hash mismatch exit code 1, got %d stdout=%s", code, stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "COMPONENT_HASH_MISMATCH") {
+		t.Fatalf("expected COMPONENT_HASH_MISMATCH on stdout, got %s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	outLayout := filepath.Join(root, "rooms", "aicp", "layout.json")
+	code = Run(context.Background(), []string{"layout", "--json", "--out", outLayout}, &stdout, &stderr, nil, Dependencies{})
+	if code != 0 {
+		t.Fatalf("layout --json exited %d: stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	layoutLines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(layoutLines) != 1 {
+		t.Fatalf("expected single NDJSON line from layout, got %d", len(layoutLines))
+	}
+	var layoutEv runtime.NDJSONEvent
+	if err := json.Unmarshal([]byte(layoutLines[0]), &layoutEv); err != nil || !layoutEv.Success || layoutEv.Command != "layout" {
+		t.Fatalf("unexpected layout event: err=%v ev=%+v", err, layoutEv)
+	}
+	if _, statErr := os.Stat(outLayout); statErr != nil {
+		t.Fatalf("expected layout file written at %s: %v", outLayout, statErr)
+	}
+}

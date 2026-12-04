@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -58,10 +59,14 @@ func Run(
 		return runInit(ctx, emitter, subArgs, lookupEnv, deps)
 	case "launch":
 		return runLaunch(ctx, emitter, subArgs, lookupEnv, deps)
+	case "layout":
+		return runLayout(emitter, subArgs, lookupEnv)
+	case "verify-components":
+		return runVerifyComponents(emitter, subArgs, lookupEnv)
 	case "stop":
 		return runStop(emitter, subArgs, lookupEnv, deps)
 	default:
-		if err := emitter.EmitError(subcmd, "UNKNOWN_COMMAND", fmt.Sprintf("unknown subcommand %q", subcmd), "supported: probe, init, launch, stop", nil); err != nil {
+		if err := emitter.EmitError(subcmd, "UNKNOWN_COMMAND", fmt.Sprintf("unknown subcommand %q", subcmd), "supported: probe, init, launch, verify-components, stop", nil); err != nil {
 			return 2
 		}
 		return 2
@@ -69,7 +74,7 @@ func Run(
 }
 
 func runHelp(emitter *runtime.NDJSONEmitter, noCommand bool) int {
-	usage := "Usage: aicr <probe|init|launch|stop> [--json] [options]"
+	usage := "Usage: aicr <probe|init|launch|layout|verify-components|stop> [--json] [options]"
 	if noCommand {
 		if err := emitter.EmitError("aicr", "MISSING_COMMAND", "subcommand is required", usage, nil); err != nil {
 			return 2
@@ -78,7 +83,7 @@ func runHelp(emitter *runtime.NDJSONEmitter, noCommand bool) int {
 	}
 	if err := emitter.EmitResult("help", map[string]any{
 		"usage":       usage,
-		"subcommands": []string{"probe", "init", "launch", "stop"},
+		"subcommands": []string{"probe", "init", "launch", "layout", "verify-components", "stop"},
 	}, usage); err != nil {
 		return 1
 	}
@@ -246,6 +251,7 @@ func runLaunch(
 	fexRootFS := fs.String("fex-rootfs", envOrDefault(lookupEnv, "FEX_ROOTFS", ""), "Optional FEX RootFS path")
 	translator := fs.String("translator", envOrDefault(lookupEnv, runtime.EnvTranslatorMode, runtime.TranslatorFEX), "Translator mode (fex or box64)")
 	box64Dir := fs.String("box64-dir", envOrDefault(lookupEnv, runtime.EnvBox64Dir, ""), "Optional Box64 DLL/runtime directory")
+	componentManifest := fs.String("component-manifest", envOrDefault(lookupEnv, runtime.EnvComponentManifest, ""), "Optional component checksum manifest path")
 	pidFile := fs.String("pid-file", envOrDefault(lookupEnv, "AICR_PID_FILE", ""), "Optional PID file path for stop")
 	if err := fs.Parse(args); err != nil {
 		_ = emitter.EmitError("launch", "INVALID_ARGS", "failed parsing launch flags", err.Error(), nil)
@@ -300,6 +306,9 @@ func runLaunch(
 	if visited["box64-dir"] || cfg.Box64Dir == "" {
 		cfg.Box64Dir = *box64Dir
 	}
+	if visited["component-manifest"] || cfg.ComponentManifestPath == "" {
+		cfg.ComponentManifestPath = *componentManifest
+	}
 	if visited["pid-file"] || cfg.PIDFilePath == "" {
 		cfg.PIDFilePath = *pidFile
 	}
@@ -315,18 +324,123 @@ func runLaunch(
 		probe = runtime.OSProbe{LookupEnv: lookupEnv}
 	}
 	sup := runtime.NewSupervisor(deps.Runner, probe, runtime.NewRegistry(), emitter)
-	res, err := sup.Launch(ctx, cfg, collectBaseEnv(lookupEnv))
+	baseEnv := collectBaseEnv(lookupEnv)
+	res, err := sup.Launch(ctx, cfg, baseEnv)
 	if err != nil {
 		code := "LAUNCH_FAILED"
+		details := ""
 		exitStatus := 2
+		var verifyErr *runtime.ComponentVerifyError
+		if errors.As(err, &verifyErr) {
+			code = "COMPONENT_HASH_MISMATCH"
+			details = "uninstall_and_reinstall_required"
+			exitStatus = 1
+			_ = emitter.EmitError("launch", code, verifyErr.Error(), details, verifyErr)
+			return exitStatus
+		}
 		if strings.Contains(err.Error(), "is required") || strings.Contains(err.Error(), "must not") {
 			code = "VALIDATION_FAILED"
 			exitStatus = 1
 		}
-		_ = emitter.EmitError("launch", code, err.Error(), "", res)
+		_ = emitter.EmitError("launch", code, err.Error(), details, res)
 		return exitStatus
 	}
 	if err := emitter.EmitResult("launch", res, fmt.Sprintf("session=%s exitCode=%d", res.SessionID, res.ExitCode)); err != nil {
+		return 2
+	}
+	return 0
+}
+
+func runVerifyComponents(
+	emitter *runtime.NDJSONEmitter,
+	args []string,
+	lookupEnv func(string) (string, bool),
+) int {
+	fs := flag.NewFlagSet("verify-components", flag.ContinueOnError)
+	fs.SetOutput(emitter.Stderr)
+	jsonFlag := fs.Bool("json", false, "output NDJSON to stdout")
+	configPath := fs.String("config", "", "path to SessionConfig JSON file")
+	runtimeDir := fs.String("runtime-dir", envOrDefault(lookupEnv, "AICR_WINE_RUNTIME_DIR", ""), "Bionic Wine runtime directory")
+	dxvkDir := fs.String("dxvk-dir", envOrDefault(lookupEnv, "AICR_DXVK_DIR", ""), "Optional DXVK DLL directory")
+	box64Dir := fs.String("box64-dir", envOrDefault(lookupEnv, runtime.EnvBox64Dir, ""), "Optional Box64 DLL/runtime directory")
+	dacLayerDir := fs.String("dac-layer-dir", envOrDefault(lookupEnv, "AICL_DAC_LAYER_DIR", ""), "Optional DAC Vulkan layer directory")
+	componentManifest := fs.String("component-manifest", envOrDefault(lookupEnv, runtime.EnvComponentManifest, ""), "Optional component checksum manifest path")
+	if err := fs.Parse(args); err != nil {
+		_ = emitter.EmitError("verify-components", "INVALID_ARGS", "failed parsing verify-components flags", err.Error(), nil)
+		return 1
+	}
+	emitter.JSONMode = emitter.JSONMode || *jsonFlag
+
+	var cfg runtime.SessionConfig
+	if strings.TrimSpace(*configPath) != "" {
+		loaded, err := loadSessionConfigFile(*configPath)
+		if err != nil {
+			_ = emitter.EmitError("verify-components", "CONFIG_LOAD_FAILED", err.Error(), "", nil)
+			return 1
+		}
+		cfg = loaded
+	}
+	visited := visitedFlags(fs)
+	if visited["runtime-dir"] || cfg.WineRuntimeDir == "" {
+		cfg.WineRuntimeDir = *runtimeDir
+	}
+	if visited["dxvk-dir"] || cfg.DXVKDir == "" {
+		cfg.DXVKDir = *dxvkDir
+	}
+	if visited["box64-dir"] || cfg.Box64Dir == "" {
+		cfg.Box64Dir = *box64Dir
+	}
+	if visited["dac-layer-dir"] || cfg.DACLayerDir == "" {
+		cfg.DACLayerDir = *dacLayerDir
+	}
+	if visited["component-manifest"] || cfg.ComponentManifestPath == "" {
+		cfg.ComponentManifestPath = *componentManifest
+	}
+
+	report, err := runtime.VerifyRuntimeComponents(cfg, collectBaseEnv(lookupEnv))
+	if err != nil {
+		var verifyErr *runtime.ComponentVerifyError
+		if errors.As(err, &verifyErr) {
+			_ = emitter.EmitError("verify-components", "COMPONENT_HASH_MISMATCH", verifyErr.Error(), "uninstall_and_reinstall_required", verifyErr)
+			return 1
+		}
+		_ = emitter.EmitError("verify-components", "COMPONENT_VERIFY_FAILED", err.Error(), "uninstall_and_reinstall_required", nil)
+		return 1
+	}
+	if err := emitter.EmitResult("verify-components", report, fmt.Sprintf("verified=%d", report.VerifiedCount)); err != nil {
+		return 2
+	}
+	return 0
+}
+
+func runLayout(
+	emitter *runtime.NDJSONEmitter,
+	args []string,
+	lookupEnv func(string) (string, bool),
+) int {
+	fs := flag.NewFlagSet("layout", flag.ContinueOnError)
+	fs.SetOutput(emitter.Stderr)
+	jsonFlag := fs.Bool("json", false, "output NDJSON to stdout")
+	outPath := fs.String("out", "", "optional path to write self-describing layout.json atomically")
+	manifestPath := fs.String("manifest", envOrDefault(lookupEnv, runtime.EnvComponentManifest, ""), "optional deps_manifest.json path")
+	if err := fs.Parse(args); err != nil {
+		_ = emitter.EmitError("layout", "INVALID_ARGS", "failed parsing layout flags", err.Error(), nil)
+		return 1
+	}
+	emitter.JSONMode = emitter.JSONMode || *jsonFlag
+
+	desc, err := runtime.BuildComponentLayoutDescriptor(*manifestPath)
+	if err != nil {
+		_ = emitter.EmitError("layout", "LAYOUT_BUILD_FAILED", err.Error(), "", nil)
+		return 1
+	}
+	if strings.TrimSpace(*outPath) != "" {
+		if writeErr := runtime.WriteComponentLayoutAtomic(*outPath, desc); writeErr != nil {
+			_ = emitter.EmitError("layout", "LAYOUT_WRITE_FAILED", writeErr.Error(), "", nil)
+			return 2
+		}
+	}
+	if err := emitter.EmitResult("layout", desc, fmt.Sprintf("component=%s version=%s actions=%d groups=%d", desc.ComponentID, desc.Version, len(desc.Home.Actions), len(desc.Settings.Groups))); err != nil {
 		return 2
 	}
 	return 0
@@ -482,7 +596,7 @@ func collectBaseEnv(lookup func(string) (string, bool)) map[string]string {
 		}
 	}
 	if lookup != nil {
-		for _, k := range []string{"PATH", "HOME", "TMPDIR", "AICL_GPU_VENDOR"} {
+		for _, k := range []string{"PATH", "HOME", "TMPDIR", "AICL_GPU_VENDOR", runtime.EnvComponentManifest} {
 			if v, ok := lookup(k); ok {
 				out[k] = v
 			}

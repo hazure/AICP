@@ -18,6 +18,7 @@ import (
 	"github.com/hazure/aicp/internal/patcher"
 	"github.com/hazure/aicp/internal/perf"
 	"github.com/hazure/aicp/internal/registry"
+	"github.com/hazure/aicp/internal/runtime"
 	"github.com/hazure/aicp/internal/storage"
 	"github.com/hazure/aicp/internal/version"
 )
@@ -51,6 +52,8 @@ func Run(
 	switch subcmd {
 	case "version":
 		return runVersion(emitter, subArgs)
+	case "layout":
+		return runLayout(emitter, subArgs, lookupEnv)
 	case "modules":
 		return runModules(ctx, emitter, subArgs, lookupEnv)
 	case "validate-manifest":
@@ -70,7 +73,7 @@ func Run(
 }
 
 func runHelp(emitter *contract.Emitter, noCommand bool) int {
-	usage := "Usage: aicp <version|modules|validate-manifest|verify|apply|rollback> [--json] [options]"
+	usage := "Usage: aicp <version|layout|modules|validate-manifest|verify|apply|rollback> [--json] [options]"
 	if noCommand {
 		if err := emitter.EmitFailure("aicp", "MISSING_COMMAND", "subcommand is required", usage, nil); err != nil {
 			return 2
@@ -79,7 +82,7 @@ func runHelp(emitter *contract.Emitter, noCommand bool) int {
 	}
 	if err := emitter.EmitSuccess("help", map[string]any{
 		"usage":       usage,
-		"subcommands": []string{"version", "modules", "validate-manifest", "verify", "apply", "rollback"},
+		"subcommands": []string{"version", "layout", "modules", "validate-manifest", "verify", "apply", "rollback"},
 	}, usage); err != nil {
 		return 1
 	}
@@ -107,6 +110,41 @@ func runVersion(emitter *contract.Emitter, args []string) int {
 	}
 	human := fmt.Sprintf("aicp %s (build %s, commit %s, %s/%s, %s)", v.Version, v.BuildNumber, v.Commit, v.OS, v.Arch, v.GoVersion)
 	if err := emitter.EmitSuccess("version", payload, human); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func runLayout(emitter *contract.Emitter, args []string, lookupEnv func(string) (string, bool)) int {
+	fs := flag.NewFlagSet("layout", flag.ContinueOnError)
+	fs.SetOutput(emitter.Stderr)
+	jsonFlag := fs.Bool("json", false, "output JSON")
+	outPath := fs.String("out", "", "optional path to write self-describing layout.json atomically")
+	manifestFlag := fs.String("manifest", "", "optional deps_manifest.json path")
+	if _, err := parseFlexibleFlags(fs, args); err != nil {
+		return emitFlagError(emitter, "layout", err)
+	}
+	emitter.JSONMode = emitter.JSONMode || *jsonFlag
+
+	manifestPath := strings.TrimSpace(*manifestFlag)
+	if manifestPath == "" && lookupEnv != nil {
+		if v, ok := lookupEnv(runtime.EnvComponentManifest); ok {
+			manifestPath = strings.TrimSpace(v)
+		}
+	}
+	desc, err := runtime.BuildComponentLayoutDescriptor(manifestPath)
+	if err != nil {
+		_ = emitter.EmitFailure("layout", "LAYOUT_BUILD_FAILED", err.Error(), "", nil)
+		return 1
+	}
+	if strings.TrimSpace(*outPath) != "" {
+		if writeErr := runtime.WriteComponentLayoutAtomic(*outPath, desc); writeErr != nil {
+			_ = emitter.EmitFailure("layout", "LAYOUT_WRITE_FAILED", writeErr.Error(), "", nil)
+			return 2
+		}
+	}
+	human := fmt.Sprintf("layout %s v%s (actions=%d, settingsGroups=%d)", desc.ComponentID, desc.Version, len(desc.Home.Actions), len(desc.Settings.Groups))
+	if err := emitter.EmitSuccess("layout", desc, human); err != nil {
 		return 1
 	}
 	return 0

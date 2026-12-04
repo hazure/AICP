@@ -25,6 +25,7 @@ const (
 	EnvDACHeight         = "AICL_DAC_HEIGHT"
 	EnvVKInstanceLayers  = "VK_INSTANCE_LAYERS"
 	EnvVKLayerPath       = "VK_LAYER_PATH"
+	EnvComponentManifest = "AICR_COMPONENT_MANIFEST"
 	DefaultDACLayerName  = "VK_LAYER_AICL_DAC"
 	DisplayBackendAHBDAC = "ahb-dac"
 )
@@ -57,25 +58,27 @@ const (
 
 // SessionConfig defines soft-coded runtime paths and DAC IPC endpoints for a session.
 type SessionConfig struct {
-	SessionID         string            `json:"sessionId"`
-	DisplayBackend    string            `json:"displayBackend,omitempty"`
-	DACLayerDir       string            `json:"dacLayerDir,omitempty"`
-	Width             int               `json:"width,omitempty"`
-	Height            int               `json:"height,omitempty"`
-	DisplaySocketPath string            `json:"displaySocketPath,omitempty"`
-	InputSocketPath   string            `json:"inputSocketPath,omitempty"`
-	Fullscreen        bool              `json:"fullscreen"`
-	WineRuntimeDir    string            `json:"wineRuntimeDir"`
-	WinePrefixDir     string            `json:"winePrefixDir"`
-	GameRootDir       string            `json:"gameRootDir,omitempty"`
-	ExecutablePath    string            `json:"executablePath,omitempty"`
-	DXVKDir           string            `json:"dxvkDir,omitempty"`
-	DXVKDLLs          []string          `json:"dxvkDlls,omitempty"`
-	FEXRootFS         string            `json:"fexRootfs,omitempty"`
-	Translator        string            `json:"translator,omitempty"`
-	Box64Dir          string            `json:"box64Dir,omitempty"`
-	PIDFilePath       string            `json:"pidFilePath,omitempty"`
-	ExtraEnv          map[string]string `json:"extraEnv,omitempty"`
+	SessionID             string            `json:"sessionId"`
+	DisplayBackend        string            `json:"displayBackend,omitempty"`
+	DACLayerDir           string            `json:"dacLayerDir,omitempty"`
+	Width                 int               `json:"width,omitempty"`
+	Height                int               `json:"height,omitempty"`
+	DisplaySocketPath     string            `json:"displaySocketPath,omitempty"`
+	InputSocketPath       string            `json:"inputSocketPath,omitempty"`
+	Fullscreen            bool              `json:"fullscreen"`
+	WineRuntimeDir        string            `json:"wineRuntimeDir"`
+	WinePrefixDir         string            `json:"winePrefixDir"`
+	GameRootDir           string            `json:"gameRootDir,omitempty"`
+	ExecutablePath        string            `json:"executablePath,omitempty"`
+	DXVKDir               string            `json:"dxvkDir,omitempty"`
+	DXVKDLLs              []string          `json:"dxvkDlls,omitempty"`
+	FEXRootFS             string            `json:"fexRootfs,omitempty"`
+	Translator            string            `json:"translator,omitempty"`
+	Box64Dir              string            `json:"box64Dir,omitempty"`
+	ComponentManifestPath string            `json:"componentManifestPath,omitempty"`
+	ComponentHashes       map[string]string `json:"componentHashes,omitempty"`
+	PIDFilePath           string            `json:"pidFilePath,omitempty"`
+	ExtraEnv              map[string]string `json:"extraEnv,omitempty"`
 }
 
 // InputEvent represents a single normalized touch, pointer, or key event forwarded from Android :game.

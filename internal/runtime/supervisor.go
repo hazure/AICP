@@ -135,16 +135,17 @@ var DefaultFEXUnixLibNames = []string{"libarm64ecfex.so", "libwow64fex.so"}
 
 // LaunchResult summarizes a completed or stopped Bionic Wine runtime session.
 type LaunchResult struct {
-	SessionID         string            `json:"sessionId"`
-	ExitCode          int               `json:"exitCode"`
-	GPU               GpuProbeResult    `json:"gpu"`
-	PrefixInitialized bool              `json:"prefixInitialized"`
-	Translator        string            `json:"translator,omitempty"`
-	DXVK              DXVKMountReport   `json:"dxvk"`
-	FEX               FEXMountReport    `json:"fex,omitempty"`
-	Box64             *Box64MountReport `json:"box64,omitempty"`
-	DisplaySocketPath string            `json:"displaySocketPath,omitempty"`
-	InputSocketPath   string            `json:"inputSocketPath,omitempty"`
+	SessionID         string                 `json:"sessionId"`
+	ExitCode          int                    `json:"exitCode"`
+	GPU               GpuProbeResult         `json:"gpu"`
+	PrefixInitialized bool                   `json:"prefixInitialized"`
+	Translator        string                 `json:"translator,omitempty"`
+	ComponentVerify   *ComponentVerifyReport `json:"componentVerify,omitempty"`
+	DXVK              DXVKMountReport        `json:"dxvk"`
+	FEX               FEXMountReport         `json:"fex,omitempty"`
+	Box64             *Box64MountReport      `json:"box64,omitempty"`
+	DisplaySocketPath string                 `json:"displaySocketPath,omitempty"`
+	InputSocketPath   string                 `json:"inputSocketPath,omitempty"`
 }
 
 // Supervisor orchestrates Bionic Wine, wineserver, wineboot convergence, DXVK mounting,
@@ -703,6 +704,15 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	gpu := ProbeGPU(s.Probe, gpuOpts)
 	s.logf("[GPU] driver=%s hasKgsl=%v icd=%s reason=%s", gpu.DriverKind, gpu.HasKGSL, gpu.ICDPath, gpu.Reason)
 
+	verifyReport, verifyErr := VerifyRuntimeComponents(cfg, baseEnv)
+	if verifyErr != nil {
+		s.logf("[VERIFY][BLOCKED] %v", verifyErr)
+		return nil, verifyErr
+	}
+	if verifyReport.VerifiedCount > 0 {
+		s.logf("[VERIFY] checked=%d sources=%s", verifyReport.VerifiedCount, strings.Join(verifyReport.Sources, ","))
+	}
+
 	ipcCtx, ipcCancel := context.WithCancel(ctx)
 	defer ipcCancel()
 
@@ -1127,6 +1137,7 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		GPU:               gpu,
 		PrefixInitialized: prefixInit,
 		Translator:        translatorMode,
+		ComponentVerify:   &verifyReport,
 		DXVK:              dxvkReport,
 		FEX:               fexReport,
 		Box64:             box64Report,

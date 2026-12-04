@@ -37,6 +37,12 @@
         "d3d10core.dll",
         "d3d9.dll"
       ],
+      "expectedFileHashes": {
+        "d3d11.dll": "9e521b5bf5d65f1873b3163bca8002cf0c9c50ab44477e9627c5dcb6a36ab2ba",
+        "dxgi.dll": "c9d8198e15ce6415901868fc1a6ba301ffd2ceea328d2367686253895ef9836c",
+        "d3d10core.dll": "a68e803f820b0df2ca92411eecce65bb3a86a4d0ba8dd3124979a70c8342989f",
+        "d3d9.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d"
+      },
       "notes": "Extracts 64-bit Windows PE DLLs into deps/dxvk/ for Wine system32 override (WINEDLLOVERRIDES=d3d11,dxgi=n,b)."
     },
     {
@@ -257,6 +263,9 @@
       "expectedOutputs": [
         "wowbox64.dll"
       ],
+      "expectedFileHashes": {
+        "wowbox64.dll": "58d036888d638f05a72193702f97071aabc9baf7959e7736d48d9c450acc3440"
+      },
       "expectedSha256Status": "verified_offline_cache",
       "notes": "Reuses verified offline cache deps/_cache/hangover_11.16_dlls.tar (30,126,080 bytes) containing wowbox64.dll (4,676,096 bytes) for Box64 WoW64 translation."
     }

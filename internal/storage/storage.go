@@ -229,7 +229,7 @@ func (r *PathResolver) GameDir(version string) (string, error) {
 	if strings.TrimSpace(r.cfg.GamesRoot) == "" {
 		return "", fmt.Errorf("games root is not configured")
 	}
-	ver := SanitizeSegment(version, "latest")
+	ver := SanitizeSegment(version, "unversioned")
 	dirName := fmt.Sprintf("%s-%s", ver, r.cfg.GameBaseName)
 	return JoinCrossPlatform(r.cfg.GamesRoot, dirName)
 }

@@ -31,6 +31,7 @@ var DefaultBox64EnvDefaults = map[string]string{
 	"BOX64_DYNAREC_BIGBLOCK":  "1",
 	"BOX64_DYNAREC_SAFEFLAGS": "1",
 	"BOX64_DYNAREC_STRONGMEM": "1",
+	"BOX64_MMAP32":            "1",
 	"BOX64_LOG":               "0",
 	"BOX64_NOBANNER":          "1",
 }

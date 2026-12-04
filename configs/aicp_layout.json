@@ -1,0 +1,273 @@
+{
+  "schemaVersion": 1,
+  "componentId": "aicp",
+  "displayName": "AICP Box64 + Wine 兼容环境",
+  "version": "v0.1.0f",
+  "buildNumber": "15",
+  "translator": "box64",
+  "hashPolicy": {
+    "verifyOnLaunch": true,
+    "requireLayoutFile": true,
+    "onMismatch": "block_and_prompt_reinstall",
+    "mismatchTitle": "组件哈希校验失败",
+    "mismatchMessage": "检测到组件文件摘要不匹配或已损坏，已阻止启动，请在「下载」页卸载并重新安装对应组件。"
+  },
+  "components": [
+    {
+      "id": "aicp",
+      "displayName": "AICP 引擎",
+      "version": "v0.1.0f"
+    },
+    {
+      "id": "dxvk",
+      "displayName": "DXVK 图形库",
+      "version": "v3.2",
+      "targetSubdir": "dxvk",
+      "expectedOutputs": [
+        "d3d11.dll",
+        "dxgi.dll",
+        "d3d10core.dll",
+        "d3d9.dll"
+      ],
+      "expectedFileHashes": {
+        "d3d10core.dll": "a68e803f820b0df2ca92411eecce65bb3a86a4d0ba8dd3124979a70c8342989f",
+        "d3d11.dll": "9e521b5bf5d65f1873b3163bca8002cf0c9c50ab44477e9627c5dcb6a36ab2ba",
+        "d3d9.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+        "dxgi.dll": "c9d8198e15ce6415901868fc1a6ba301ffd2ceea328d2367686253895ef9836c"
+      }
+    },
+    {
+      "id": "bionic_wine",
+      "displayName": "Wine 运行时",
+      "version": "the412-v19-proton-11.0-3",
+      "targetSubdir": "bionic_wine",
+      "expectedOutputs": [
+        "bin/wine",
+        "bin/wineserver",
+        "lib/wine/aarch64-windows",
+        "BUILD_METADATA.json"
+      ]
+    },
+    {
+      "id": "dac_layer",
+      "displayName": "Native DAC Layer",
+      "version": "r14-b4-ndk-r27c-api28",
+      "targetSubdir": "dac_layer",
+      "expectedOutputs": [
+        "libaicl_dac.so",
+        "libVkLayer_aicl_dac.so",
+        "VkLayer_aicl_dac.json"
+      ]
+    },
+    {
+      "id": "box64",
+      "displayName": "Box64 转译器",
+      "version": "hangover-11.16",
+      "targetSubdir": "box64",
+      "expectedOutputs": [
+        "wowbox64.dll"
+      ],
+      "expectedFileHashes": {
+        "wowbox64.dll": "58d036888d638f05a72193702f97071aabc9baf7959e7736d48d9c450acc3440"
+      }
+    }
+  ],
+  "home": {
+    "title": "Box64 + Wine 微 Windows 环境",
+    "subtitle": "组件自描述契约 · 独立房间沙盒隔离",
+    "statusFields": [
+      {
+        "key": "aicp",
+        "label": "AICP 引擎",
+        "value": "v0.1.0f",
+        "icon": "extension"
+      },
+      {
+        "key": "dxvk",
+        "label": "DXVK 图形库",
+        "value": "v3.2",
+        "icon": "layers"
+      },
+      {
+        "key": "bionic_wine",
+        "label": "Wine 运行时",
+        "value": "the412-v19-proton-11.0-3",
+        "icon": "terminal"
+      },
+      {
+        "key": "dac_layer",
+        "label": "Native DAC Layer",
+        "value": "r14-b4-ndk-r27c-api28",
+        "icon": "display_settings"
+      },
+      {
+        "key": "box64",
+        "label": "Box64 转译器",
+        "value": "hangover-11.16",
+        "icon": "memory"
+      }
+    ],
+    "guidance": {
+      "incompleteTitle": "运行环境组件未就绪",
+      "incompleteMessage": "请前往「下载」页安装或补全 Wine / Box64 组件，或在「更多 -\u003e 设置」核验配置。",
+      "actionId": "navigate_download",
+      "icon": "download"
+    },
+    "actions": [
+      {
+        "id": "launch_game",
+        "icon": "play_arrow",
+        "contentDescription": "启动游戏",
+        "visibleWhen": "idle",
+        "primary": true
+      },
+      {
+        "id": "stop_game",
+        "icon": "stop",
+        "contentDescription": "停止游戏",
+        "visibleWhen": "running",
+        "primary": true
+      },
+      {
+        "id": "verify_components",
+        "icon": "verified_user",
+        "contentDescription": "校验组件",
+        "visibleWhen": "always"
+      },
+      {
+        "id": "navigate_download",
+        "icon": "download",
+        "contentDescription": "前往下载页",
+        "visibleWhen": "always"
+      },
+      {
+        "id": "navigate_settings",
+        "icon": "settings",
+        "contentDescription": "前往设置",
+        "visibleWhen": "always"
+      },
+      {
+        "id": "refresh_status",
+        "icon": "refresh",
+        "contentDescription": "刷新状态",
+        "visibleWhen": "always"
+      }
+    ]
+  },
+  "settings": {
+    "groups": [
+      {
+        "id": "box64_runtime",
+        "title": "Box64 转译与指令优化",
+        "icon": "memory",
+        "items": [
+          {
+            "key": "box64_dynarec",
+            "type": "toggle",
+            "title": "Box64 Dynarec 动态重编译",
+            "description": "开启 ARM64 动态指令加速",
+            "icon": "speed",
+            "envKey": "BOX64_DYNAREC",
+            "defaultValue": "1"
+          },
+          {
+            "key": "box64_bigblock",
+            "type": "toggle",
+            "title": "大代码块合并",
+            "description": "提升连续指令块译码吞吐",
+            "icon": "tune",
+            "envKey": "BOX64_BIGBLOCK",
+            "defaultValue": "1"
+          },
+          {
+            "key": "box64_mmap32",
+            "type": "toggle",
+            "title": "32 位低地址空间约束",
+            "description": "适配 39-bit ARM64 内核 32 位 PE 地址映射",
+            "icon": "layers",
+            "envKey": "BOX64_MMAP32",
+            "defaultValue": "1"
+          },
+          {
+            "key": "box64_strongmem",
+            "type": "choice",
+            "title": "内存模型严格度",
+            "description": "控制多线程同步严格度（推荐 1）",
+            "icon": "memory",
+            "envKey": "BOX64_STRONGMEM",
+            "defaultValue": "1",
+            "options": [
+              "0",
+              "1",
+              "2"
+            ]
+          },
+          {
+            "key": "box64_log",
+            "type": "choice",
+            "title": "Box64 诊断输出级别",
+            "description": "仅向 stderr 契约流输出诊断日志",
+            "icon": "terminal",
+            "envKey": "BOX64_LOG",
+            "defaultValue": "0",
+            "options": [
+              "0",
+              "1",
+              "2"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "wine_and_integrity",
+        "title": "Wine 图形与启动校验",
+        "icon": "display_settings",
+        "items": [
+          {
+            "key": "dxvk_hud",
+            "type": "toggle",
+            "title": "DXVK HUD 帧率叠加",
+            "description": "在渲染画面显示帧率与渲染管线信息",
+            "icon": "monitor_heart",
+            "envKey": "DXVK_HUD",
+            "defaultValue": "0"
+          },
+          {
+            "key": "audio_driver",
+            "type": "toggle",
+            "title": "Wine 音频输出驱动",
+            "description": "启用实验性音频输出支持",
+            "icon": "volume_up",
+            "envKey": "AICL_AUDIO_DRIVER",
+            "defaultValue": "0"
+          },
+          {
+            "key": "verify_hashes_on_launch",
+            "type": "toggle",
+            "title": "启动前主动校验组件哈希",
+            "description": "每次启动前核验组件 SHA-256，异常时阻止启动",
+            "icon": "verified_user",
+            "envKey": "AICR_VERIFY_HASHES",
+            "defaultValue": "1"
+          },
+          {
+            "key": "action_verify_components",
+            "type": "action",
+            "title": "立即校验组件哈希",
+            "description": "扫描已分配组件房间中的 SHA-256 清单",
+            "icon": "verified_user",
+            "actionId": "verify_components"
+          },
+          {
+            "key": "action_reset_prefix",
+            "type": "action",
+            "title": "重置微 Windows 前缀",
+            "description": "清理并重建隔离 Wine 前缀，不删除游戏目录",
+            "icon": "restart_alt",
+            "actionId": "reset_prefix"
+          }
+        ]
+      }
+    ]
+  }
+}
