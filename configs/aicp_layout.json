@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "componentId": "aicp",
   "displayName": "AICP Box64 + Wine 兼容环境",
-  "version": "v0.1.0f",
-  "buildNumber": "15",
+  "version": "v0.1.0g",
+  "buildNumber": "16",
   "translator": "box64",
   "hashPolicy": {
     "verifyOnLaunch": true,
@@ -16,7 +16,7 @@
     {
       "id": "aicp",
       "displayName": "AICP 引擎",
-      "version": "v0.1.0f"
+      "version": "v0.1.0g"
     },
     {
       "id": "dxvk",
@@ -79,7 +79,7 @@
       {
         "key": "aicp",
         "label": "AICP 引擎",
-        "value": "v0.1.0f",
+        "value": "v0.1.0g",
         "icon": "extension"
       },
       {
