@@ -390,65 +390,44 @@ jobs:
           git config user.email "hazure@users.noreply.github.com"
           git checkout -b "${SYNC_BRANCH}"
 
-          python3 - "${AICP_VERSION}" "${RELEASE_URL}" "${DOWNLOAD_URL}" "${BUNDLE_NAME}" "${BUNDLE_SIZE}" "${BUNDLE_SHA}" <<'PY'
-          import datetime, json, pathlib, sys
-          ver, release_url, dl_url, fname, size_str, sha = sys.argv[1:7]
-          size = int(size_str)
-          today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-          now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-          def update_entry(entry):
-              if entry.get("id") != "aicp":
-                  return False
-              entry["version"] = ver
-              entry["sourceUrl"] = release_url
-              entry["downloadUrl"] = dl_url
-              entry["fileName"] = fname
-              entry["sizeBytes"] = size
-              entry["sha256"] = sha
-              if "releaseDate" in entry:
-                  entry["releaseDate"] = today
-              return True
-
-          catalog_path = pathlib.Path("catalog.json")
-          if catalog_path.is_file():
-              data = json.loads(catalog_path.read_text(encoding="utf-8"))
-              changed = False
-              for key in ("items", "components"):
-                  for item in data.get(key, []):
-                      if update_entry(item):
-                          changed = True
-              if changed:
-                  data["updatedAt"] = now_iso
-                  catalog_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-          manifest_path = pathlib.Path("client/android/app/src/debug/assets/components_manifest.json")
-          if manifest_path.is_file():
-              mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
-              mchanged = False
-              for comp in mdata.get("components", []):
-                  if update_entry(comp):
-                      mchanged = True
-              if mchanged:
-                  manifest_path.write_text(json.dumps(mdata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-          PY
+          python3 "${GITHUB_WORKSPACE}/scripts/sync_aicl_catalog.py" \
+            --aicl-root "${AICL_DIR}" \
+            --component-id "aicp" \
+            --version "${AICP_VERSION}" \
+            --release-url "${RELEASE_URL}" \
+            --download-url "${DOWNLOAD_URL}" \
+            --file-name "${BUNDLE_NAME}" \
+            --size-bytes "${BUNDLE_SIZE}" \
+            --sha256 "${BUNDLE_SHA}"
 
           if git diff --quiet; then
             echo "AICL catalog.json already up to date with ${RELEASE_TAG}"
             exit 0
           fi
 
-          git add catalog.json client/android/app/src/debug/assets/components_manifest.json
+          git add catalog.json
+          if [ -f "client/android/app/src/debug/assets/components_manifest.json" ]; then
+            git add client/android/app/src/debug/assets/components_manifest.json
+          fi
           git commit -m "chore(catalog): sync AICP bundle to ${RELEASE_TAG}"
           git push -u origin "${SYNC_BRANCH}" --force
 
-          GH_TOKEN="${AICL_SYNC_TOKEN}" gh pr create \
-            --repo "${AICL_REPO}" \
-            --base "${AICL_BASE_BRANCH}" \
-            --head "${SYNC_BRANCH}" \
-            --title "chore(catalog): sync AICP bundle to ${RELEASE_TAG}" \
-            --body "Automatically synced from [${GITHUB_REPOSITORY} Release ${RELEASE_TAG}](${RELEASE_URL}) (workflow run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
+          PR_BODY="Automatically synced from [${GITHUB_REPOSITORY} Release ${RELEASE_TAG}](${RELEASE_URL}) (workflow run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
 
           - **File**: \`${BUNDLE_NAME}\`
           - **Size**: \`${BUNDLE_SIZE}\` bytes
           - **SHA-256**: \`${BUNDLE_SHA}\`"
+
+          if GH_TOKEN="${AICL_SYNC_TOKEN}" gh pr view "${SYNC_BRANCH}" --repo "${AICL_REPO}" >/dev/null 2>&1; then
+            GH_TOKEN="${AICL_SYNC_TOKEN}" gh pr edit "${SYNC_BRANCH}" \
+              --repo "${AICL_REPO}" \
+              --title "chore(catalog): sync AICP bundle to ${RELEASE_TAG}" \
+              --body "${PR_BODY}"
+          else
+            GH_TOKEN="${AICL_SYNC_TOKEN}" gh pr create \
+              --repo "${AICL_REPO}" \
+              --base "${AICL_BASE_BRANCH}" \
+              --head "${SYNC_BRANCH}" \
+              --title "chore(catalog): sync AICP bundle to ${RELEASE_TAG}" \
+              --body "${PR_BODY}"
+          fi
