@@ -178,7 +178,6 @@ func ResolveFontSearchDirs(cfg SessionConfig, baseEnv map[string]string) (primar
 	if wineRoot := strings.TrimSpace(cfg.WineRuntimeDir); wineRoot != "" {
 		cleanWine := filepath.Clean(wineRoot)
 		primary = append(primary,
-			filepath.Join(cleanWine, "share", "wine", "fonts"),
 			filepath.Join(cleanWine, "share", "fonts"),
 			filepath.Join(cleanWine, "fonts"),
 		)
@@ -205,6 +204,9 @@ func ResolveFontSearchDirs(cfg SessionConfig, baseEnv map[string]string) (primar
 			filepath.Join(string(filepath.Separator)+"system", "fonts"),
 			filepath.Join(string(filepath.Separator)+"usr", "share", "fonts"),
 		)
+	}
+	if wineRoot := strings.TrimSpace(cfg.WineRuntimeDir); wineRoot != "" {
+		fallback = append(fallback, filepath.Join(filepath.Clean(wineRoot), "share", "wine", "fonts"))
 	}
 
 	return dedupePreserveOrder(primary), dedupePreserveOrder(fallback)
@@ -615,9 +617,12 @@ func selectFontsToInject(discovered []discoveredFont) fontSelection {
 				addPicked(f)
 			}
 		}
-		// 3. Keyword-matched fonts in this directory tier (prefer regular faces for arialSrc).
+		// 3. Keyword-matched fonts in this directory tier (prefer regular non-excluded Latin faces for arialSrc).
 		for _, kw := range familyKeywords {
 			for _, f := range tier {
+				if isExcludedNonLatinScriptFont(f.lowerName) {
+					continue
+				}
 				if strings.Contains(f.lowerName, kw) {
 					if arialSrc == "" && !isStyleVariantFontName(f.lowerName) {
 						arialSrc = f.path
@@ -626,22 +631,35 @@ func selectFontsToInject(discovered []discoveredFont) fontSelection {
 				}
 			}
 		}
-		// 4. Any remaining non-empty .ttf in this tier if nothing was picked yet from this tier.
+		// 4. Any remaining non-empty, non-excluded Latin .ttf in this tier if nothing was picked yet from this tier.
 		if len(selected) == tierBefore {
 			for _, f := range tier {
+				if isExcludedNonLatinScriptFont(f.lowerName) {
+					continue
+				}
 				if arialSrc == "" && !isStyleVariantFontName(f.lowerName) {
 					arialSrc = f.path
 				}
 				addPicked(f)
 			}
 		}
-		if arialSrc == "" && len(tier) > 0 {
-			arialSrc = tier[0].path
+		if arialSrc == "" {
+			for _, f := range tier {
+				if !isExcludedNonLatinScriptFont(f.lowerName) {
+					arialSrc = f.path
+					break
+				}
+			}
 		}
 	}
 
-	if arialSrc == "" && len(selected) > 0 {
-		arialSrc = selected[0]
+	if arialSrc == "" {
+		for _, p := range selected {
+			if !isExcludedNonLatinScriptFont(strings.ToLower(filepath.Base(p))) {
+				arialSrc = p
+				break
+			}
+		}
 	}
 
 	// Resolve Arial style variants (Bold / Italic / BoldItalic) by directory priority,
@@ -740,7 +758,10 @@ func isExcludedNonLatinScriptFont(lowerName string) bool {
 	return isOldItalicScriptFont(lowerName) ||
 		strings.Contains(lowerName, "emoji") ||
 		strings.Contains(lowerName, "symbol") ||
-		strings.Contains(lowerName, "dingbat")
+		strings.Contains(lowerName, "dingbat") ||
+		strings.Contains(lowerName, "marlett") ||
+		strings.Contains(lowerName, "wingding") ||
+		strings.Contains(lowerName, "webdings")
 }
 
 func isSansFamilyFontName(lowerName string) bool {

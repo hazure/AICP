@@ -1060,3 +1060,305 @@ func TestInjectWineFontsExcludesOldItalicNonLatinScriptFonts(t *testing.T) {
 		t.Fatalf("standard bold-italic/bold-oblique fonts must match isBoldItalicStyleFontName")
 	}
 }
+
+func TestInjectWineFontsExcludesWineSymbolFontsAndFallsBackToLatin(t *testing.T) {
+	root := t.TempDir()
+	wineShareFonts := filepath.Join(root, "bionic_wine", "share", "wine", "fonts")
+	sysFallback := filepath.Join(root, "sys_fonts")
+	for _, d := range []string{wineShareFonts, sysFallback} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	// Symbol-only primary dir (marlett, wingding, webdings, symbol + case variants)
+	symbolOnlyDir := filepath.Join(root, "symbol_only")
+	if err := os.MkdirAll(symbolOnlyDir, 0o755); err != nil {
+		t.Fatalf("mkdir symbolOnlyDir: %v", err)
+	}
+	for _, sym := range []string{"marlett.ttf", "Marlett.ttf", "WingDing2.ttf", "Webdings.ttf", "symbol.ttf"} {
+		if err := os.WriteFile(filepath.Join(symbolOnlyDir, sym), []byte("SYMBOL-GLYPH"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", sym, err)
+		}
+	}
+	robotoBytes := []byte("TTF-LATIN-ROBOTO")
+	italicBytes := []byte("TTF-LATIN-SOURCESANS-ITALIC")
+	if err := os.WriteFile(filepath.Join(sysFallback, "Roboto-Regular.ttf"), robotoBytes, 0o644); err != nil {
+		t.Fatalf("write Roboto-Regular.ttf: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sysFallback, "SourceSansPro-Italic.ttf"), italicBytes, 0o644); err != nil {
+		t.Fatalf("write SourceSansPro-Italic.ttf: %v", err)
+	}
+
+	// 1. Symbol-only primary dir must NOT materialize marlett/wingding/webdings as arial.ttf,
+	// and InjectWineFontsWithFallback must fall back to sysFallback Latin fonts.
+	prefix := filepath.Join(root, "prefix")
+	rep, err := InjectWineFontsWithFallback(prefix, []string{symbolOnlyDir}, []string{sysFallback})
+	if err != nil {
+		t.Fatalf("InjectWineFontsWithFallback failed: %v", err)
+	}
+	if rep.ArialMappedFrom != "Roboto-Regular.ttf" {
+		t.Fatalf("expected fallback to Roboto-Regular.ttf instead of marlett/symbol fonts, got %q", rep.ArialMappedFrom)
+	}
+	if rep.ArialVariantSources["ariali.ttf"] != "SourceSansPro-Italic.ttf" {
+		t.Fatalf("expected SourceSansPro-Italic.ttf for ariali.ttf, got %q", rep.ArialVariantSources["ariali.ttf"])
+	}
+	gotArial, err := os.ReadFile(filepath.Join(prefix, "drive_c", "windows", "Fonts", "arial.ttf"))
+	if err != nil || string(gotArial) != string(robotoBytes) {
+		t.Fatalf("unexpected arial.ttf content: %q err=%v", string(gotArial), err)
+	}
+
+	// 2. ResolveFontSearchDirs places share/wine/fonts in fallback AFTER system font dirs
+	// so real Android /system/fonts takes precedence over Wine's bundled marlett/tahoma.
+	primary, fallback := ResolveFontSearchDirs(SessionConfig{
+		WineRuntimeDir: filepath.Join(root, "bionic_wine"),
+		WinePrefixDir:  prefix,
+	}, nil)
+	for _, p := range primary {
+		if p == wineShareFonts {
+			t.Fatalf("share/wine/fonts must not sit in primary dirs ahead of /system/fonts: %v", primary)
+		}
+	}
+	foundWineShareInFallback := false
+	for _, f := range fallback {
+		if f == wineShareFonts {
+			foundWineShareInFallback = true
+		}
+	}
+	if !foundWineShareInFallback {
+		t.Fatalf("expected share/wine/fonts in fallback dirs, got %v", fallback)
+	}
+}
+
+type box64TimingAndTeardownRunner struct {
+	mu                  sync.Mutex
+	wineserverSystemReg string
+	wineserverKillCalls int
+}
+
+func (r *box64TimingAndTeardownRunner) Start(_ context.Context, spec CommandSpec) (ManagedProcess, error) {
+	proc := &fakeManagedProc{pid: 8181, waitCh: make(chan error, 1)}
+	if filepath.Base(spec.Path) == "wineserver" {
+		if len(spec.Args) > 0 && spec.Args[0] == "-k" {
+			r.mu.Lock()
+			r.wineserverKillCalls++
+			r.mu.Unlock()
+			proc.waitCh <- nil
+			return proc, nil
+		}
+		raw, _ := os.ReadFile(filepath.Join(spec.Dir, "system.reg"))
+		r.mu.Lock()
+		r.wineserverSystemReg = string(raw)
+		r.mu.Unlock()
+		return proc, nil
+	}
+	go func() {
+		proc.waitCh <- nil
+	}()
+	return proc, nil
+}
+
+func TestSupervisorPreWineserverBox64RegPrefixTimeoutAndTeardownKill(t *testing.T) {
+	// 1. Default PrefixTimeout & AICR_PREFIX_TIMEOUT_SEC override.
+	supDefault := NewSupervisor(nil, nil, nil, nil)
+	if supDefault.PrefixTimeout != DefaultPrefixTimeout || DefaultPrefixTimeout < 60*time.Second {
+		t.Fatalf("expected DefaultPrefixTimeout >= 60s, got %v", supDefault.PrefixTimeout)
+	}
+	if got := resolvePrefixTimeout(supDefault.PrefixTimeout, SessionConfig{
+		ExtraEnv: map[string]string{"aicr_prefix_timeout_sec": "120"},
+	}, nil); got != 120*time.Second {
+		t.Fatalf("expected ExtraEnv AICR_PREFIX_TIMEOUT_SEC=120 -> 120s, got %v", got)
+	}
+	if got := resolvePrefixTimeout(supDefault.PrefixTimeout, SessionConfig{}, []string{"AICR_PREFIX_TIMEOUT_SEC=90"}); got != 90*time.Second {
+		t.Fatalf("expected env slice AICR_PREFIX_TIMEOUT_SEC=90 -> 90s, got %v", got)
+	}
+	if got := resolvePrefixTimeout(0, SessionConfig{ExtraEnv: map[string]string{EnvPrefixTimeoutSec: "invalid"}}, nil); got != DefaultPrefixTimeout {
+		t.Fatalf("expected invalid AICR_PREFIX_TIMEOUT_SEC to fall back to DefaultPrefixTimeout, got %v", got)
+	}
+
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX/Wayland supervisor timing test targets Unix/Android host")
+	}
+
+	// 2. Verify EnsureBox64Registry overwrites legacy libwow64fex.dll BEFORE wineserver starts
+	// and teardown calls wineserver -k (total >= 2 wineserver -k invocations: pre-start + teardown).
+	root, err := os.MkdirTemp("", "box64pre")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+
+	wineDir := filepath.Join(root, "bionic_wine")
+	prefixDir := filepath.Join(root, "prefix")
+	gameDir := filepath.Join(root, "game")
+	for _, d := range []string{filepath.Join(wineDir, "bin"), prefixDir, gameDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	exePath := filepath.Join(gameDir, "stub.exe")
+	if err := os.WriteFile(exePath, []byte("MZ"), 0o644); err != nil {
+		t.Fatalf("write exe: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(prefixDir, ".update-timestamp"), []byte("1"), 0o644); err != nil {
+		t.Fatalf("write timestamp: %v", err)
+	}
+	staleSysReg := "WINE REGISTRY Version 2\n;; All keys relative to \\\\Machine\n\n[Software\\\\Microsoft\\\\Wow64\\\\x86] 1796401862\n#time=1dd840cda2871c6\n@=\"libwow64fex.dll\"\n"
+	if err := os.WriteFile(filepath.Join(prefixDir, "system.reg"), []byte(staleSysReg), 0o644); err != nil {
+		t.Fatalf("write system.reg: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	runner := &box64TimingAndTeardownRunner{}
+	sup := NewSupervisor(runner, fakeProbe{}, NewRegistry(), NewNDJSONEmitter(&stdout, &stderr, true))
+	sup.GracePeriod = 200 * time.Millisecond
+
+	if _, err := sup.Launch(context.Background(), SessionConfig{
+		SessionID:      "box64-pre-ws",
+		WineRuntimeDir: wineDir,
+		WinePrefixDir:  prefixDir,
+		GameRootDir:    gameDir,
+		ExecutablePath: exePath,
+	}, map[string]string{}); err != nil {
+		t.Fatalf("Launch failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+
+	runner.mu.Lock()
+	wsSysReg := runner.wineserverSystemReg
+	killCalls := runner.wineserverKillCalls
+	runner.mu.Unlock()
+
+	if !strings.Contains(wsSysReg, `@="wowbox64.dll"`) || strings.Contains(wsSysReg, "libwow64fex.dll") {
+		t.Fatalf("expected system.reg updated to wowbox64.dll BEFORE wineserver started, got:\n%s", wsSysReg)
+	}
+	if killCalls < 2 {
+		t.Fatalf("expected wineserver -k invoked on both pre-start cleanup and session teardown (>=2), got %d", killCalls)
+	}
+}
+
+type coldBootFlushRunner struct {
+	mu              sync.Mutex
+	wsStarts        int
+	wsKillCalls     int
+	wsSysRegOnStart []string
+	inMemSysReg     string
+	prefixDir       string
+}
+
+func (r *coldBootFlushRunner) Start(_ context.Context, spec CommandSpec) (ManagedProcess, error) {
+	proc := &fakeManagedProc{pid: 6262, waitCh: make(chan error, 1)}
+	base := filepath.Base(spec.Path)
+	switch {
+	case base == "wineserver":
+		if len(spec.Args) > 0 && spec.Args[0] == "-k" {
+			r.mu.Lock()
+			r.wsKillCalls++
+			// Simulate wineserver flushing its in-memory system.reg hive to disk on shutdown.
+			if r.inMemSysReg != "" {
+				_ = os.WriteFile(filepath.Join(r.prefixDir, "system.reg"), []byte(r.inMemSysReg), 0o640)
+			}
+			r.mu.Unlock()
+			proc.waitCh <- nil
+			return proc, nil
+		}
+		raw, _ := os.ReadFile(filepath.Join(spec.Dir, "system.reg"))
+		r.mu.Lock()
+		r.wsStarts++
+		r.wsSysRegOnStart = append(r.wsSysRegOnStart, string(raw))
+		if len(raw) > 0 {
+			r.inMemSysReg = string(raw)
+		}
+		r.mu.Unlock()
+	case len(spec.Args) > 0 && spec.Args[0] == "wineboot":
+		go func() {
+			protonSysReg := "WINE REGISTRY Version 2\n;; All keys relative to \\\\Machine\n\n[Software\\\\Microsoft\\\\Wow64\\\\x86] 1796401862\n#time=1dd840cda2871c6\n@=\"libwow64fex.dll\"\n"
+			r.mu.Lock()
+			r.inMemSysReg = protonSysReg
+			r.mu.Unlock()
+			_ = os.WriteFile(filepath.Join(spec.Dir, ".update-timestamp"), []byte("12345\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(spec.Dir, "system.reg"), []byte(protonSysReg), 0o640)
+			proc.waitCh <- nil
+		}()
+	default:
+		go func() {
+			proc.waitCh <- nil
+		}()
+	}
+	return proc, nil
+}
+
+func TestSupervisorColdBootFlushesWineserverBeforeBox64AndFontsRegistry(t *testing.T) {
+	root, err := os.MkdirTemp("", "coldwsflush")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+
+	wineDir := filepath.Join(root, "bionic_wine")
+	prefixDir := filepath.Join(root, "prefix")
+	gameDir := filepath.Join(root, "game")
+	fontSrcDir := filepath.Join(root, "fonts_src")
+	for _, d := range []string{filepath.Join(wineDir, "bin"), gameDir, fontSrcDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(fontSrcDir, "Roboto-Regular.ttf"), []byte("FAKE_ROBOTO_TTF"), 0o644); err != nil {
+		t.Fatalf("write font: %v", err)
+	}
+	exePath := filepath.Join(gameDir, "stub.exe")
+	if err := os.WriteFile(exePath, []byte("MZ"), 0o644); err != nil {
+		t.Fatalf("write exe: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	runner := &coldBootFlushRunner{prefixDir: prefixDir}
+	sup := NewSupervisor(runner, fakeProbe{}, NewRegistry(), NewNDJSONEmitter(&stdout, &stderr, true))
+	sup.GracePeriod = 200 * time.Millisecond
+
+	res, err := sup.Launch(context.Background(), SessionConfig{
+		SessionID:      "cold-ws-flush",
+		WineRuntimeDir: wineDir,
+		WinePrefixDir:  prefixDir,
+		GameRootDir:    gameDir,
+		ExecutablePath: exePath,
+		ExtraEnv: map[string]string{
+			EnvFontsDir: fontSrcDir,
+		},
+	}, map[string]string{})
+	if err != nil {
+		t.Fatalf("cold Launch failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+	if !res.PrefixInitialized {
+		t.Fatalf("expected PrefixInitialized=true on cold launch")
+	}
+
+	runner.mu.Lock()
+	wsStarts := runner.wsStarts
+	wsStartsReg := append([]string(nil), runner.wsSysRegOnStart...)
+	runner.mu.Unlock()
+
+	if wsStarts != 2 {
+		t.Fatalf("expected wineserver to restart once after cold InitPrefix (2 starts), got %d", wsStarts)
+	}
+	restartedReg := wsStartsReg[1]
+	if !strings.Contains(restartedReg, `@="wowbox64.dll"`) || strings.Contains(restartedReg, "libwow64fex.dll") {
+		t.Fatalf("expected restarted wineserver to load wowbox64.dll from system.reg, got:\n%s", restartedReg)
+	}
+	if !strings.Contains(restartedReg, `"Arial (TrueType)"="arial.ttf"`) {
+		t.Fatalf("expected restarted wineserver to load injected Arial registry entry, got:\n%s", restartedReg)
+	}
+
+	// Verify final system.reg on disk after teardown still retains wowbox64.dll and Fonts.
+	finalSysRegBytes, err := os.ReadFile(filepath.Join(prefixDir, "system.reg"))
+	if err != nil {
+		t.Fatalf("read final system.reg: %v", err)
+	}
+	finalSysReg := string(finalSysRegBytes)
+	if !strings.Contains(finalSysReg, `@="wowbox64.dll"`) || strings.Contains(finalSysReg, "libwow64fex.dll") {
+		t.Fatalf("final system.reg after cold launch lost wowbox64.dll:\n%s", finalSysReg)
+	}
+	if !strings.Contains(finalSysReg, `"Arial (TrueType)"="arial.ttf"`) {
+		t.Fatalf("final system.reg after cold launch lost Arial font entry:\n%s", finalSysReg)
+	}
+}

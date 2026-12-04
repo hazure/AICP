@@ -147,6 +147,14 @@ type Supervisor struct {
 	activeQueueTrace *QueueTraceCollector
 }
 
+const (
+	// DefaultPrefixTimeout bounds cold wineboot -u prefix convergence on Android ARM64.
+	DefaultPrefixTimeout = 75 * time.Second
+
+	// EnvPrefixTimeoutSec optionally overrides Supervisor.PrefixTimeout in seconds.
+	EnvPrefixTimeoutSec = "AICR_PREFIX_TIMEOUT_SEC"
+)
+
 // NewSupervisor creates a Supervisor with sensible defaults.
 func NewSupervisor(runner CommandRunner, probe SystemProbe, registry *Registry, emitter *NDJSONEmitter) *Supervisor {
 	if runner == nil {
@@ -164,7 +172,7 @@ func NewSupervisor(runner CommandRunner, probe SystemProbe, registry *Registry, 
 		Registry:         registry,
 		Emitter:          emitter,
 		GracePeriod:      2 * time.Second,
-		PrefixTimeout:    25 * time.Second,
+		PrefixTimeout:    DefaultPrefixTimeout,
 		PrefixPollPeriod: 100 * time.Millisecond,
 	}
 }
@@ -319,10 +327,7 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 		waitCh <- waitErr
 	}()
 
-	timeout := s.PrefixTimeout
-	if timeout <= 0 {
-		timeout = 25 * time.Second
-	}
+	timeout := resolvePrefixTimeout(s.PrefixTimeout, cfg, bootEnv)
 	poll := s.PrefixPollPeriod
 	if poll <= 0 {
 		poll = 100 * time.Millisecond
@@ -853,6 +858,13 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		s.logf("[BIONIC][AUDIO] ensured [Software\\\\Wine\\\\Drivers] Audio=%q in user.reg before InitPrefix (changed=%v)",
 			audioRegistryDisplayValue(builtEnv.AudioDriverEffective), audioRegChanged)
 	}
+	if hasExistingSystemReg(cfg.WinePrefixDir) {
+		if regChanged, regErr := EnsureBox64Registry(cfg.WinePrefixDir); regErr != nil {
+			s.logf("[BOX64][REG][WARN] pre-wineserver Box64 registry sync failed: %v", regErr)
+		} else {
+			s.logf("[BOX64][REG] ensured Wow64 x86=wowbox64.dll registry entry before wineserver (changed=%v)", regChanged)
+		}
+	}
 	primaryFontDirs, fallbackFontDirs := ResolveFontSearchDirs(cfg, baseEnv)
 	fontReport, fontErr := InjectWineFontsWithFallback(cfg.WinePrefixDir, primaryFontDirs, fallbackFontDirs)
 	if fontErr != nil {
@@ -910,46 +922,71 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	}
 	s.cleanupStaleWineserver(ctx, wineserverBin, cfg.WinePrefixDir, builtEnv.EnvSlice)
 	s.cleanupStaleWineTmpDirs(builtEnv.EnvMap["TMPDIR"])
-	wsOutR, wsOutW := io.Pipe()
-	wsErrR, wsErrW := io.Pipe()
-	var wsStreamWG sync.WaitGroup
-	wsStreamWG.Add(2)
-	go s.streamLines("wineserver:out", wsOutR, &wsStreamWG)
-	go s.streamLinesWithTrace("wineserver:err", wsErrR, &wsStreamWG, queueTrace, "srv", nil)
+	var (
+		wsProc     ManagedProcess
+		wsWaitCh   chan error
+		wsOutW     *io.PipeWriter
+		wsErrW     *io.PipeWriter
+		wsStreamWG sync.WaitGroup
+		wsRunning  bool
+	)
+	startWineserver := func() error {
+		outR, outW := io.Pipe()
+		errR, errW := io.Pipe()
+		wsStreamWG.Add(2)
+		go s.streamLines("wineserver:out", outR, &wsStreamWG)
+		go s.streamLinesWithTrace("wineserver:err", errR, &wsStreamWG, queueTrace, "srv", nil)
 
-	wsProc, err := s.Runner.Start(ctx, CommandSpec{
-		Path:   wineserverBin,
-		Args:   []string{"-f", "-p"},
-		Dir:    cfg.WinePrefixDir,
-		Env:    builtEnv.EnvSlice,
-		Stdout: wsOutW,
-		Stderr: wsErrW,
-	})
-	if err != nil {
-		_ = wsOutW.Close()
-		_ = wsErrW.Close()
-		wsStreamWG.Wait()
-		if diag := DiagnoseExecError(wineserverBin, err); diag != "" {
-			s.logf("[BIONIC][EXEC_DIAG] %s", diag)
-			if errors.Is(err, os.ErrPermission) {
-				return nil, fmt.Errorf("start wineserver (%s): %w", diag, err)
+		proc, startErr := s.Runner.Start(ctx, CommandSpec{
+			Path:   wineserverBin,
+			Args:   []string{"-f", "-p"},
+			Dir:    cfg.WinePrefixDir,
+			Env:    builtEnv.EnvSlice,
+			Stdout: outW,
+			Stderr: errW,
+		})
+		if startErr != nil {
+			_ = outW.Close()
+			_ = errW.Close()
+			wsStreamWG.Wait()
+			if diag := DiagnoseExecError(wineserverBin, startErr); diag != "" {
+				s.logf("[BIONIC][EXEC_DIAG] %s", diag)
+				if errors.Is(startErr, os.ErrPermission) {
+					return fmt.Errorf("start wineserver (%s): %w", diag, startErr)
+				}
 			}
+			return fmt.Errorf("start wineserver: %w", startErr)
 		}
-		return nil, fmt.Errorf("start wineserver: %w", err)
+		wsProc = proc
+		wsOutW = outW
+		wsErrW = errW
+		if wsProc.PID() > 0 {
+			s.wineserverPID.Store(int64(wsProc.PID()))
+		}
+		wsWaitCh = make(chan error, 1)
+		go func(p ManagedProcess, ch chan error) {
+			ch <- p.Wait()
+		}(wsProc, wsWaitCh)
+		wsRunning = true
+		return nil
 	}
-	if wsProc.PID() > 0 {
-		s.wineserverPID.Store(int64(wsProc.PID()))
-	}
-	wsWaitCh := make(chan error, 1)
-	go func() {
-		wsWaitCh <- wsProc.Wait()
-	}()
-	defer func() {
+	stopWineserver := func() {
+		if !wsRunning {
+			return
+		}
+		wsRunning = false
+		s.cleanupStaleWineserver(context.Background(), wineserverBin, cfg.WinePrefixDir, builtEnv.EnvSlice)
 		_ = s.terminateProcessWithWait(wsProc, wsWaitCh)
+		s.wineserverPID.Store(0)
 		_ = wsOutW.Close()
 		_ = wsErrW.Close()
 		wsStreamWG.Wait()
-	}()
+	}
+
+	if err := startWineserver(); err != nil {
+		return nil, err
+	}
+	defer stopWineserver()
 
 	box64Src := strings.TrimSpace(cfg.Box64Dir)
 	if box64Src == "" {
@@ -975,6 +1012,16 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		return nil, err
 	}
 
+	// On cold prefix initialization, wineserver still holds wineboot's freshly generated
+	// system.reg in memory (with Proton defaults like libwow64fex.dll and without our
+	// injected font entries) and would overwrite disk edits on exit. Flush and stop
+	// wineserver first, patch the quiescent registry files, then restart wineserver so
+	// even the very first session runs with wowbox64.dll and persists cleanly on exit.
+	if prefixInit {
+		s.logf("[WINESERVER] flushing cold-boot wineserver before applying Box64/Fonts registry overrides")
+		stopWineserver()
+	}
+
 	if regChanged, regErr := EnsureBox64Registry(cfg.WinePrefixDir); regErr != nil {
 		s.logf("[BOX64][REG][WARN] ensure Box64 registry failed: %v", regErr)
 	} else {
@@ -995,6 +1042,13 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	}
 
 	s.ensureFontsRegistryAfterInit(cfg.WinePrefixDir, fontReport, fontErr)
+
+	if prefixInit {
+		if err := startWineserver(); err != nil {
+			return nil, err
+		}
+		s.logf("[WINESERVER] restarted wineserver after cold-boot registry sync")
+	}
 
 	s.logPrefixRegSizes(cfg.WinePrefixDir)
 
@@ -1299,6 +1353,29 @@ func (s *Supervisor) triggerServerQueueFDDiag(sourceTag string) {
 				sourceTag, wsInfo.PID, wsInfo.OpenFDs, wsInfo.MaxOpenFiles)
 		}
 	})
+}
+
+func resolvePrefixTimeout(configured time.Duration, cfg SessionConfig, env []string) time.Duration {
+	if raw, ok := lookupExtraEnvCaseInsensitive(cfg.ExtraEnv, EnvPrefixTimeoutSec); ok {
+		if sec, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && sec > 0 {
+			return time.Duration(sec) * time.Second
+		}
+	}
+	for _, entry := range env {
+		eqIdx := strings.IndexByte(entry, '=')
+		if eqIdx <= 0 {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(entry[:eqIdx]), EnvPrefixTimeoutSec) {
+			if sec, err := strconv.Atoi(strings.TrimSpace(entry[eqIdx+1:])); err == nil && sec > 0 {
+				return time.Duration(sec) * time.Second
+			}
+		}
+	}
+	if configured > 0 {
+		return configured
+	}
+	return DefaultPrefixTimeout
 }
 
 func audioRegistryDisplayValue(effective string) string {
