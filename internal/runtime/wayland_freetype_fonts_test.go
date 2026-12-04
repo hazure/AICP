@@ -976,3 +976,87 @@ func TestWineFontsRegistryPreWineserverTimingEscapingAndCoexistence(t *testing.T
 		t.Fatalf("expected idempotent repeat on escaped .reg entry (changed=false), got changed=%v err=%v", changed2, err)
 	}
 }
+
+func TestInjectWineFontsExcludesOldItalicNonLatinScriptFonts(t *testing.T) {
+	root := t.TempDir()
+
+	// Case 1: Simulated Android /system/fonts with NotoSansOldItalic-Regular.ttf alongside
+	// real Latin sans-serif italic/bolditalic fonts.
+	sysFonts1 := filepath.Join(root, "sysfonts_with_latin_italic")
+	if err := os.MkdirAll(sysFonts1, 0o755); err != nil {
+		t.Fatalf("mkdir sysFonts1: %v", err)
+	}
+	files1 := map[string][]byte{
+		"NotoSansOldItalic-Regular.ttf": []byte("NON-LATIN-OLD-ITALIC"),
+		"Old-Italic.ttf":                []byte("NON-LATIN-OLD-HYPHEN-ITALIC"),
+		"Roboto-Regular.ttf":            []byte("TTF-ROBOTO-REG"),
+		"NotoSerif-Italic.ttf":          []byte("TTF-NOTO-SERIF-ITALIC"),
+		"SourceSansPro-Italic.ttf":      []byte("TTF-SOURCE-SANS-ITALIC"),
+		"SourceSansPro-BoldItalic.ttf":  []byte("TTF-SOURCE-SANS-BOLDITALIC"),
+	}
+	for name, payload := range files1 {
+		if err := os.WriteFile(filepath.Join(sysFonts1, name), payload, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	prefix1 := filepath.Join(root, "prefix1")
+	rep1, err := InjectWineFonts(prefix1, []string{sysFonts1})
+	if err != nil {
+		t.Fatalf("InjectWineFonts case 1 failed: %v", err)
+	}
+	if rep1.ArialMappedFrom != "Roboto-Regular.ttf" {
+		t.Fatalf("expected ArialMappedFrom=Roboto-Regular.ttf, got %q", rep1.ArialMappedFrom)
+	}
+	if rep1.ArialVariantSources["ariali.ttf"] != "SourceSansPro-Italic.ttf" {
+		t.Fatalf("expected ariali.ttf mapped from SourceSansPro-Italic.ttf (never NotoSansOldItalic), got %q", rep1.ArialVariantSources["ariali.ttf"])
+	}
+	if rep1.ArialVariantSources["arialbi.ttf"] != "SourceSansPro-BoldItalic.ttf" {
+		t.Fatalf("expected arialbi.ttf mapped from SourceSansPro-BoldItalic.ttf, got %q", rep1.ArialVariantSources["arialbi.ttf"])
+	}
+	gotItalic1, err := os.ReadFile(filepath.Join(prefix1, "drive_c", "windows", "Fonts", "ariali.ttf"))
+	if err != nil || string(gotItalic1) != string(files1["SourceSansPro-Italic.ttf"]) {
+		t.Fatalf("unexpected ariali.ttf payload: %q err=%v", string(gotItalic1), err)
+	}
+
+	// Case 2: Only NotoSansOldItalic-Regular.ttf + Old-Italic.ttf + Roboto-Regular.ttf exist
+	// (no real Latin italic font) -> ariali.ttf MUST fall back to Roboto-Regular.ttf.
+	sysFonts2 := filepath.Join(root, "sysfonts_only_olditalic")
+	if err := os.MkdirAll(sysFonts2, 0o755); err != nil {
+		t.Fatalf("mkdir sysFonts2: %v", err)
+	}
+	files2 := map[string][]byte{
+		"NotoSansOldItalic-Regular.ttf": []byte("NON-LATIN-OLD-ITALIC"),
+		"Old-Italic.ttf":                []byte("NON-LATIN-OLD-HYPHEN-ITALIC"),
+		"Roboto-Regular.ttf":            []byte("TTF-ROBOTO-FALLBACK"),
+	}
+	for name, payload := range files2 {
+		if err := os.WriteFile(filepath.Join(sysFonts2, name), payload, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	prefix2 := filepath.Join(root, "prefix2")
+	rep2, err := InjectWineFonts(prefix2, []string{sysFonts2})
+	if err != nil {
+		t.Fatalf("InjectWineFonts case 2 failed: %v", err)
+	}
+	if rep2.ArialVariantSources["ariali.ttf"] != "Roboto-Regular.ttf" {
+		t.Fatalf("expected ariali.ttf to fall back to Roboto-Regular.ttf instead of OldItalic, got %q", rep2.ArialVariantSources["ariali.ttf"])
+	}
+	gotItalic2, err := os.ReadFile(filepath.Join(prefix2, "drive_c", "windows", "Fonts", "ariali.ttf"))
+	if err != nil || string(gotItalic2) != string(files2["Roboto-Regular.ttf"]) {
+		t.Fatalf("expected Roboto-Regular.ttf fallback in ariali.ttf, got %q err=%v", string(gotItalic2), err)
+	}
+
+	// Case 3: Direct matcher checks.
+	if isItalicStyleFontName("notosansolditalic-regular.ttf") || isItalicStyleFontName("old-italic.ttf") || isItalicStyleFontName("notocoloremoji-italic.ttf") {
+		t.Fatalf("non-Latin/emoji fonts must not match isItalicStyleFontName")
+	}
+	if !isItalicStyleFontName("customsans-italic.ttf") || !isItalicStyleFontName("dejavusans-oblique.ttf") {
+		t.Fatalf("standard italic/oblique fonts must match isItalicStyleFontName")
+	}
+	if !isBoldItalicStyleFontName("customsans-bolditalic.ttf") || !isBoldItalicStyleFontName("customsans-bold-oblique.ttf") {
+		t.Fatalf("standard bold-italic/bold-oblique fonts must match isBoldItalicStyleFontName")
+	}
+}

@@ -93,6 +93,8 @@ var preferredArialVariantCandidates = map[string][]string{
 		"roboto-italic.ttf",
 		"dejavusans-oblique.ttf",
 		"freesansoblique.ttf",
+		"sourcesanspro-italic.ttf",
+		"notoserif-italic.ttf",
 	},
 	"arialbi.ttf": {
 		"arialbi.ttf",
@@ -101,6 +103,8 @@ var preferredArialVariantCandidates = map[string][]string{
 		"roboto-bolditalic.ttf",
 		"dejavusans-boldoblique.ttf",
 		"freesansboldoblique.ttf",
+		"sourcesanspro-bolditalic.ttf",
+		"notoserif-bolditalic.ttf",
 	},
 }
 
@@ -641,16 +645,10 @@ func selectFontsToInject(discovered []discoveredFont) fontSelection {
 	}
 
 	// Resolve Arial style variants (Bold / Italic / BoldItalic) by directory priority,
-	// falling back gracefully to matching weights or the regular Arial source.
-	boldSrc := findArialVariantSource(dirOrders, byDir, "arialbd.ttf", func(lower string) bool {
-		return strings.Contains(lower, "bold") && !strings.Contains(lower, "italic") && !strings.Contains(lower, "oblique")
-	})
-	italicSrc := findArialVariantSource(dirOrders, byDir, "ariali.ttf", func(lower string) bool {
-		return (strings.Contains(lower, "italic") || strings.Contains(lower, "oblique")) && !strings.Contains(lower, "bold")
-	})
-	boldItalicSrc := findArialVariantSource(dirOrders, byDir, "arialbi.ttf", func(lower string) bool {
-		return strings.Contains(lower, "bold") && (strings.Contains(lower, "italic") || strings.Contains(lower, "oblique"))
-	})
+	// using strict style-suffix matching and excluding non-Latin script names (e.g. OldItalic).
+	boldSrc := findArialVariantSource(dirOrders, byDir, "arialbd.ttf", isBoldOnlyFontName)
+	italicSrc := findArialVariantSource(dirOrders, byDir, "ariali.ttf", isItalicStyleFontName)
+	boldItalicSrc := findArialVariantSource(dirOrders, byDir, "arialbi.ttf", isBoldItalicStyleFontName)
 
 	variantSources := make(map[string]string, 3)
 	if boldSrc != "" {
@@ -700,22 +698,123 @@ func findArialVariantSource(
 				return f.path
 			}
 		}
+		// Prefer sans-serif matches over serif/other matches within the same directory tier.
+		var fallbackMatch string
 		for _, f := range tier {
-			if keywordMatch(f.lowerName) {
+			if !keywordMatch(f.lowerName) {
+				continue
+			}
+			if isSansFamilyFontName(f.lowerName) {
 				return f.path
 			}
+			if fallbackMatch == "" {
+				fallbackMatch = f.path
+			}
+		}
+		if fallbackMatch != "" {
+			return fallbackMatch
 		}
 	}
 	return ""
 }
 
+func isOldItalicScriptFont(lowerName string) bool {
+	for _, token := range []string{"olditalic", "old-italic", "old_italic"} {
+		offset := 0
+		for {
+			idx := strings.Index(lowerName[offset:], token)
+			if idx < 0 {
+				break
+			}
+			absIdx := offset + idx
+			if absIdx == 0 || lowerName[absIdx-1] != 'b' {
+				return true
+			}
+			offset = absIdx + len(token)
+		}
+	}
+	return false
+}
+
+func isExcludedNonLatinScriptFont(lowerName string) bool {
+	return isOldItalicScriptFont(lowerName) ||
+		strings.Contains(lowerName, "emoji") ||
+		strings.Contains(lowerName, "symbol") ||
+		strings.Contains(lowerName, "dingbat")
+}
+
+func isSansFamilyFontName(lowerName string) bool {
+	return strings.Contains(lowerName, "sans") ||
+		strings.Contains(lowerName, "arial") ||
+		strings.Contains(lowerName, "roboto") ||
+		strings.Contains(lowerName, "droid") ||
+		strings.Contains(lowerName, "liberation") ||
+		strings.Contains(lowerName, "dejavu")
+}
+
+func isBoldItalicStyleFontName(lowerName string) bool {
+	if isExcludedNonLatinScriptFont(lowerName) {
+		return false
+	}
+	if lowerName == "arialbi.ttf" {
+		return true
+	}
+	stem := strings.TrimSuffix(lowerName, filepath.Ext(lowerName))
+	for _, suffix := range []string{
+		"-bolditalic", "_bolditalic", " bolditalic", "bolditalic",
+		"-bold-italic", "_bold_italic", " bold italic",
+		"-boldoblique", "_boldoblique", " boldoblique", "boldoblique",
+		"-bold-oblique", "_bold_oblique", " bold oblique",
+	} {
+		if strings.HasSuffix(stem, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isItalicStyleFontName(lowerName string) bool {
+	if isExcludedNonLatinScriptFont(lowerName) || isBoldItalicStyleFontName(lowerName) {
+		return false
+	}
+	if lowerName == "ariali.ttf" {
+		return true
+	}
+	stem := strings.TrimSuffix(lowerName, filepath.Ext(lowerName))
+	if strings.Contains(stem, "bold") {
+		return false
+	}
+	for _, suffix := range []string{
+		"-italic", "_italic", " italic", "italic",
+		"-oblique", "_oblique", " oblique", "oblique",
+	} {
+		if strings.HasSuffix(stem, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBoldOnlyFontName(lowerName string) bool {
+	if isExcludedNonLatinScriptFont(lowerName) || isBoldItalicStyleFontName(lowerName) || isItalicStyleFontName(lowerName) {
+		return false
+	}
+	if lowerName == "arialbd.ttf" {
+		return true
+	}
+	stem := strings.TrimSuffix(lowerName, filepath.Ext(lowerName))
+	for _, suffix := range []string{"-bold", "_bold", " bold", "bold"} {
+		if strings.HasSuffix(stem, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 func isStyleVariantFontName(lowerName string) bool {
-	return strings.Contains(lowerName, "bold") ||
-		strings.Contains(lowerName, "italic") ||
-		strings.Contains(lowerName, "oblique") ||
-		lowerName == "arialbd.ttf" ||
-		lowerName == "ariali.ttf" ||
-		lowerName == "arialbi.ttf"
+	return isBoldOnlyFontName(lowerName) ||
+		isItalicStyleFontName(lowerName) ||
+		isBoldItalicStyleFontName(lowerName)
 }
 
 func canonicalFontTargetName(baseName string) string {
