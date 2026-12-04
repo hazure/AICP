@@ -56,6 +56,8 @@ permissions:
 jobs:
   build-bionic-bundle:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - name: Free runner disk space
         run: |
@@ -304,12 +306,10 @@ jobs:
             dist/artifacts/SHA256SUMS.txt
             dist/artifacts/deps_manifest_snippet.json
 
-      - name: Publish GitHub Release automatically
+      - name: Prepare GitHub Release metadata
         if: ${{ github.event_name == 'push' || inputs.publish_release != false }}
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
-          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
@@ -333,37 +333,33 @@ jobs:
           \`\`\`
           EOF
 
-          ASSETS=(
-            "dist/artifacts/${BUNDLE_NAME}"
-            "dist/artifacts/aicp-engine-arm64.tar.gz"
-            "dist/artifacts/libaicr.so"
-            "dist/artifacts/aicp"
-            "dist/artifacts/aicp.exe"
-            "dist/artifacts/layout.json"
-            "dist/artifacts/aicl-dac-arm64.tar.gz"
-            "dist/artifacts/wine-bionic-arm64.tar.gz"
-            "dist/artifacts/SHA256SUMS.txt"
-            "dist/artifacts/deps_manifest_snippet.json"
-          )
-
-          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber "${ASSETS[@]}"
-            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file "${NOTES_FILE}"
-          else
-            EXTRA_FLAGS=()
-            if [ "${INPUT_PRERELEASE}" = "true" ]; then
-              EXTRA_FLAGS+=(--prerelease)
-            fi
-            gh release create "${TAG}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --target "${GITHUB_SHA}" \
-              --title "AICP ${TAG} (Box64 + Bionic Wine Bundle)" \
-              --notes-file "${NOTES_FILE}" \
-              "${EXTRA_FLAGS[@]}" \
-              "${ASSETS[@]}"
-          fi
-          echo "Published Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
           echo "RELEASE_TAG=${TAG}" >> "${GITHUB_ENV}"
+          echo "RELEASE_NOTES_PATH=${NOTES_FILE}" >> "${GITHUB_ENV}"
+
+      - name: Publish GitHub Release automatically
+        if: ${{ github.event_name == 'push' || inputs.publish_release != false }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: "AICP ${{ env.RELEASE_TAG }} (Box64 + Bionic Wine Bundle)"
+          body_path: ${{ env.RELEASE_NOTES_PATH }}
+          prerelease: ${{ inputs.prerelease == true }}
+          make_latest: ${{ inputs.prerelease != true }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/artifacts/${{ env.BUNDLE_NAME }}
+            dist/artifacts/aicp-engine-arm64.tar.gz
+            dist/artifacts/libaicr.so
+            dist/artifacts/aicp
+            dist/artifacts/aicp.exe
+            dist/artifacts/layout.json
+            dist/artifacts/aicl-dac-arm64.tar.gz
+            dist/artifacts/wine-bionic-arm64.tar.gz
+            dist/artifacts/SHA256SUMS.txt
+            dist/artifacts/deps_manifest_snippet.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Sync AICL catalog.json via PR to nocheck_dev
         if: ${{ (github.event_name == 'push' || (inputs.publish_release != false && inputs.sync_aicl_catalog != false)) }}
