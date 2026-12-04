@@ -260,12 +260,31 @@ def validate_tar_member_rel(member_name: str) -> pathlib.PurePosixPath | None:
     return pathlib.PurePosixPath(raw)
 
 
+import contextlib
+import tempfile
+
+
+@contextlib.contextmanager
+def open_tar_any(archive_path: pathlib.Path):
+    with archive_path.open("rb") as fh:
+        magic = fh.read(4)
+    if magic == b"\x28\xb5\x2f\xfd":
+        with tempfile.NamedTemporaryFile(suffix=".tar") as tmp:
+            subprocess.run(["zstd", "-dc", str(archive_path)], stdout=tmp, check=True)
+            tmp.flush()
+            with tarfile.open(tmp.name, "r:") as tf:
+                yield tf
+    else:
+        with tarfile.open(archive_path, "r:*") as tf:
+            yield tf
+
+
 def extract_runtime_bundle_tar(archive_path: pathlib.Path, target_dir: pathlib.Path, repo_root: pathlib.Path) -> list[dict]:
     target_dir.mkdir(parents=True, exist_ok=True)
     root_resolved = target_dir.resolve()
     recorded: list[dict] = []
 
-    with tarfile.open(archive_path, "r:*") as tf:
+    with open_tar_any(archive_path) as tf:
         for m in tf.getmembers():
             rel_p = validate_tar_member_rel(m.name)
             if rel_p is None:
@@ -338,7 +357,7 @@ def extract_selected_from_tar(archive_path: pathlib.Path, target_dir: pathlib.Pa
     extracted: list[dict] = []
 
     target_dir.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(archive_path, "r:*") as tf:
+    with open_tar_any(archive_path) as tf:
         members = [m for m in tf.getmembers() if m.isfile()]
 
         def matches(member_name: str, use_fallback: bool = False) -> str | None:

@@ -75,40 +75,38 @@
     },
     {
       "id": "bionic_wine",
-      "name": "AICP Bionic ARM64 Wine + Box64 + DAC Runtime Bundle (via build-wine-bionic-arm64.yml)",
-      "version": "the412-v19-proton-11.0-3",
+      "name": "AICP Bionic x86_64 Proton Runtime Bundle (The412Banner v19 proton-11.0-3-x86_64 + Box64 0.4.5)",
+      "version": "the412-v19-proton-11.0-3-x86_64",
       "kind": "runtime_bundle",
       "required": false,
       "tolerant": true,
       "targetDir": "deps/bionic_wine",
-      "archiveName": "wine-bionic-arm64.tar.gz",
-      "url": "https://github.com/hazure/AICP/releases/download/v0.1.0i-r15-a807a90/wine-bionic-arm64.tar.gz",
+      "archiveName": "proton-11.0-3-x86_64.wcp",
+      "url": "https://github.com/The412Banner/winlator-contents/releases/download/bionic-layers-20261129-v19/proton-11.0-3-x86_64.wcp",
       "mirrors": [
-        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/v0.1.0i-r15-a807a90/wine-bionic-arm64.tar.gz",
-        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/v0.1.0i-r15-a807a90/wine-bionic-arm64.tar.gz"
+        "https://ghfast.top/https://github.com/The412Banner/winlator-contents/releases/download/bionic-layers-20261129-v19/proton-11.0-3-x86_64.wcp",
+        "https://gh-proxy.com/https://github.com/The412Banner/winlator-contents/releases/download/bionic-layers-20261129-v19/proton-11.0-3-x86_64.wcp"
       ],
-      "sha256": "09aa17c8af4198be486d1a8fa70cd99d98245c7b095947cd8c9ebf1733dbeba1",
-      "sizeBytes": 184451793,
+      "sha256": "a6bedb31af54dfbac665c62d6818deb13542839081990c3746fb7f3c382567e3",
+      "sizeBytes": 65242563,
       "expectedSha256Status": "verified_published_release",
       "expectedOutputs": [
         "bin/wine",
         "bin/wineserver",
-        "lib/wine/aarch64-windows",
-        "BUILD_METADATA.json"
+        "lib/wine/x86_64-unix/ntdll.so",
+        "lib/wine/x86_64-windows"
       ],
       "metadataOnly": {
         "ciWorkflow": ".github/workflows/build-wine-bionic-arm64.yml",
-        "ciRunUrl": "https://github.com/hazure/AICP/actions/runs/47043381881",
-        "ciArtifactName": "aicp-bionic-arm64-bundle",
-        "releaseTag": "v0.1.0i-r15-a807a90",
-        "releaseUrl": "https://github.com/hazure/AICP/releases/tag/v0.1.0i-r15-a807a90",
-        "upstreamUrl": "https://github.com/The412Banner/winlator-contents/releases/download/bionic-layers-20261129-v19/proton-11.0-3-arm64ec.wcp",
-        "upstreamSha256": "bebf3122330d0df9ab98da3b9c79a9a5ac6af186e3e34f2fbc6e9f68eb4b0e04",
-        "upstreamSizeBytes": 117664240,
+        "upstreamUrl": "https://github.com/The412Banner/winlator-contents/releases/download/bionic-layers-20261129-v19/proton-11.0-3-x86_64.wcp",
+        "upstreamSha256": "a6bedb31af54dfbac665c62d6818deb13542839081990c3746fb7f3c382567e3",
+        "upstreamSizeBytes": 65242563,
+        "arch": "x86_64",
+        "enableArm64ec": false,
         "elfInterpreterVerified": "/system/bin/linker64",
-        "ndkVersion": "r27c"
+        "ndkVersion": "r27d"
       },
-      "notes": "Verified pure Android Bionic ARM64EC Wine runtime (The412Banner v19 with 39-bit Android kernel ARM64EC fix) repacked to root layout via CI run 47043381881 and published under release v0.1.0i-r15-a807a90."
+      "notes": "Verified Android Bionic x86_64 Proton 11.0-3 runtime (The412Banner v19, excluding arm64ec, 37/37 ELFs verified x86-64 Bionic) paired with native Android Bionic Box64 0.4.5 (876ecd7)."
     },
     {
       "id": "dac_layer",
@@ -150,31 +148,31 @@
     },
     {
       "id": "box64",
-      "name": "Box64 / Hangover WoW64 PE DLL Bundle (wowbox64.dll via hangover_11.16_dlls.tar)",
-      "version": "hangover-11.16",
+      "name": "Android Bionic Box64 ARM64 Translator (0.4.5 876ecd7 via box64-0.4.5-gst.tzst)",
+      "version": "0.4.5-876ecd7-bionic",
       "kind": "archive_extract",
       "required": false,
       "tolerant": true,
       "targetDir": "deps/box64",
-      "archiveName": "hangover_11.16_dlls.tar",
-      "url": "https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_dlls.tar",
+      "archiveName": "box64-0.4.5-gst.tzst",
+      "url": "https://raw.githubusercontent.com/The412Banner/Bannerlator/f3d3e4f47141882f6f4256ee26b47b32c59611df/app/src/main/assets/box64/box64-0.4.5-gst.tzst",
       "mirrors": [
-        "https://ghfast.top/https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_dlls.tar",
-        "https://gh-proxy.com/https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_dlls.tar"
+        "https://ghfast.top/https://raw.githubusercontent.com/The412Banner/Bannerlator/f3d3e4f47141882f6f4256ee26b47b32c59611df/app/src/main/assets/box64/box64-0.4.5-gst.tzst",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/The412Banner/Bannerlator/f3d3e4f47141882f6f4256ee26b47b32c59611df/app/src/main/assets/box64/box64-0.4.5-gst.tzst"
       ],
-      "sha256": "645bcdf861db157b9057854c98797cedb477a00723429a1b996450dfb28fc6d2",
-      "sizeBytes": 30126080,
+      "sha256": "fbd620aa8642bf8f2920a7477d1a724ccf8f079efc422c546af0ad54d7f1b323",
+      "sizeBytes": 3517881,
       "extractBasenames": [
-        "wowbox64.dll"
+        "box64"
       ],
       "expectedOutputs": [
-        "wowbox64.dll"
+        "box64"
       ],
       "expectedFileHashes": {
-        "wowbox64.dll": "58d036888d638f05a72193702f97071aabc9baf7959e7736d48d9c450acc3440"
+        "box64": "bf5fb58a899f3fc8cf5699b2308dbd17138564a04525b39a5b123438fd7b8989"
       },
-      "expectedSha256Status": "verified_offline_cache",
-      "notes": "Reuses verified offline cache deps/_cache/hangover_11.16_dlls.tar (30,126,080 bytes) containing wowbox64.dll (4,676,096 bytes) for Box64 WoW64 translation."
+      "expectedSha256Status": "verified_published_release",
+      "notes": "Pinned Android Bionic ARM64 Box64 v0.4.5 (876ecd7) from The412Banner/Bannerlator commit f3d3e4f47141882f6f4256ee26b47b32c59611df. Static gate verified: ELF64 AArch64, /system/bin/linker64, zero RUNPATH, NEEDED=[libc.so, libm.so, libdl.so]."
     }
   ]
 }

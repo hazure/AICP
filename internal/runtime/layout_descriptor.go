@@ -379,7 +379,7 @@ func defaultLayoutComponents(aicpVer string) []LayoutComponentSpec {
 		{
 			ID:              "bionic_wine",
 			DisplayName:     "Wine 运行时",
-			Version:         "the412-v19-proton-11.0-3",
+			Version:         "the412-v19-proton-11.0-3-x86_64",
 			Role:            RoleNonVisualRuntime,
 			TargetSubdir:    "bionic_wine",
 			ExpectedOutputs: []string{"bin/wine", "bin/wineserver"},
@@ -387,12 +387,12 @@ func defaultLayoutComponents(aicpVer string) []LayoutComponentSpec {
 		{
 			ID:              "box64",
 			DisplayName:     "Box64 转译器",
-			Version:         "hangover-11.16",
+			Version:         "0.4.5-876ecd7-bionic",
 			Role:            RoleNonVisualTranslator,
 			TargetSubdir:    "box64",
-			ExpectedOutputs: []string{"wowbox64.dll"},
+			ExpectedOutputs: []string{"box64"},
 			ExpectedFileHashes: map[string]string{
-				"wowbox64.dll": "58d036888d638f05a72193702f97071aabc9baf7959e7736d48d9c450acc3440",
+				"box64": "bf5fb58a899f3fc8cf5699b2308dbd17138564a04525b39a5b123438fd7b8989",
 			},
 		},
 		{

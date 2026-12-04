@@ -246,11 +246,15 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 	if err := EnsureWinePrefixLayout(cfg.WinePrefixDir); err != nil {
 		return false, fmt.Errorf("repair wineprefix layout: %w", err)
 	}
-	if wlRegChanged, wlRegErr := EnsureWaylandDriverRegistry(cfg.WinePrefixDir); wlRegErr != nil {
-		s.logf("[WAYLAND][REG][ERROR] ensure Wayland graphics driver registry before wineboot failed: %v", wlRegErr)
-		return false, fmt.Errorf("ensure wayland driver registry: %w", wlRegErr)
-	} else if wlRegChanged {
-		s.logf("[WAYLAND][REG] ensured [Software\\\\Wine\\\\Drivers] Graphics=wayland in user.reg before wineboot (changed=true)")
+	if WineHasWaylandDriver(cfg.WineRuntimeDir) {
+		if wlRegChanged, wlRegErr := EnsureWaylandDriverRegistry(cfg.WinePrefixDir); wlRegErr != nil {
+			s.logf("[WAYLAND][REG][ERROR] ensure Wayland graphics driver registry before wineboot failed: %v", wlRegErr)
+			return false, fmt.Errorf("ensure wayland driver registry: %w", wlRegErr)
+		} else if wlRegChanged {
+			s.logf("[WAYLAND][REG] ensured [Software\\\\Wine\\\\Drivers] Graphics=wayland in user.reg before wineboot (changed=true)")
+		}
+	} else {
+		s.logf("[WAYLAND][REG] skipped Graphics=wayland before wineboot: winewayland driver not present in %s", cfg.WineRuntimeDir)
 	}
 	primaryFonts, fallbackFonts := ResolveFontSearchDirs(cfg, extractFontEnvFromSlice(env))
 	fontReport, fontErr := InjectWineFontsWithFallback(cfg.WinePrefixDir, primaryFonts, fallbackFonts)
@@ -276,8 +280,15 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 	if strings.TrimSpace(wineBin) == "" {
 		wineBin = filepath.Join(cfg.WineRuntimeDir, "bin", "wine")
 	}
+	bootCmdPath, bootCmdArgs := wrapWithBox64IfNeeded(execPrep, wineBin, []string{"wineboot", "-u"})
 	bootEnv := AppendWinebootDebugChannels(env)
-	bootEnv = upsertEnvVar(bootEnv, "WINEDLLOVERRIDES", "mscoree,mshtml,winepulse.drv,winealsa.drv=d")
+	bootOverrides := "mscoree,mshtml,winepulse.drv,winealsa.drv=d"
+	if !WineHasWaylandDriver(cfg.WineRuntimeDir) {
+		// Headless x86_64 Wine without winewayland.drv must disable winex11.drv during
+		// cold wineboot -u so missing X11 libs do not trigger an explorer.exe desktop retry storm.
+		bootOverrides = "mscoree,mshtml,winepulse.drv,winealsa.drv,winex11.drv=d"
+	}
+	bootEnv = upsertEnvVar(bootEnv, "WINEDLLOVERRIDES", bootOverrides)
 	if tmpDir := extractEnvValue(bootEnv, "TMPDIR"); tmpDir != "" {
 		if resolvedTmp, fallbackUsed, tmpErr := EnsureWritableTempDir(tmpDir, filepath.Join(cfg.WinePrefixDir, "tmp")); tmpErr == nil && fallbackUsed {
 			bootEnv = upsertEnvVar(bootEnv, "TMPDIR", resolvedTmp)
@@ -299,8 +310,8 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 	go s.streamLinesWithTrace("wineboot:err", errR, &streamWG, queueTrace, "cli", suppressor)
 
 	proc, err := s.Runner.Start(ctx, CommandSpec{
-		Path:   wineBin,
-		Args:   []string{"wineboot", "-u"},
+		Path:   bootCmdPath,
+		Args:   bootCmdArgs,
 		Dir:    cfg.WinePrefixDir,
 		Env:    bootEnv,
 		Stdout: outW,
@@ -627,8 +638,8 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	}
 
 	execPrep := PrepareRuntimeExecutables(cfg)
-	s.logf("[BIONIC][EXEC_PREP] wineBin=%s wineserverBin=%s chmodFixed=%d repairedSymlinks=%d",
-		execPrep.WineLoaderPath, execPrep.WineServerPath, execPrep.ChmodFixedCount, len(execPrep.RepairedSymlinks))
+	s.logf("[BIONIC][EXEC_PREP] wineBin=%s wineserverBin=%s box64Bin=%s wineIsX86_64=%v chmodFixed=%d repairedSymlinks=%d",
+		execPrep.WineLoaderPath, execPrep.WineServerPath, execPrep.Box64BinaryPath, execPrep.WineIsX86_64, execPrep.ChmodFixedCount, len(execPrep.RepairedSymlinks))
 	for _, w := range execPrep.Warnings {
 		s.logf("[BIONIC][EXEC_PREP][WARN] %s", w)
 	}
@@ -846,11 +857,15 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	if err := os.MkdirAll(cfg.WinePrefixDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create wine prefix dir: %w", err)
 	}
-	if wlRegChanged, wlRegErr := EnsureWaylandDriverRegistry(cfg.WinePrefixDir); wlRegErr != nil {
-		s.logf("[WAYLAND][REG][ERROR] ensure Wayland graphics driver registry before prefix init failed: %v", wlRegErr)
-		return nil, fmt.Errorf("ensure wayland driver registry: %w", wlRegErr)
+	if WineHasWaylandDriver(cfg.WineRuntimeDir) {
+		if wlRegChanged, wlRegErr := EnsureWaylandDriverRegistry(cfg.WinePrefixDir); wlRegErr != nil {
+			s.logf("[WAYLAND][REG][ERROR] ensure Wayland graphics driver registry before prefix init failed: %v", wlRegErr)
+			return nil, fmt.Errorf("ensure wayland driver registry: %w", wlRegErr)
+		} else {
+			s.logf("[WAYLAND][REG] ensured [Software\\\\Wine\\\\Drivers] Graphics=wayland in user.reg before InitPrefix (changed=%v)", wlRegChanged)
+		}
 	} else {
-		s.logf("[WAYLAND][REG] ensured [Software\\\\Wine\\\\Drivers] Graphics=wayland in user.reg before InitPrefix (changed=%v)", wlRegChanged)
+		s.logf("[WAYLAND][REG] skipped Graphics=wayland before InitPrefix: winewayland driver not present in %s", cfg.WineRuntimeDir)
 	}
 	if audioRegChanged, audioRegErr := EnsureAudioDriverRegistry(cfg.WinePrefixDir, builtEnv.AudioDriverEffective); audioRegErr != nil {
 		s.logf("[BIONIC][AUDIO][WARN] ensure Audio driver registry before prefix init failed: %v", audioRegErr)
@@ -920,7 +935,7 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	if strings.TrimSpace(wineserverBin) == "" {
 		wineserverBin = filepath.Join(cfg.WineRuntimeDir, "bin", "wineserver")
 	}
-	s.cleanupStaleWineserver(ctx, wineserverBin, cfg.WinePrefixDir, builtEnv.EnvSlice)
+	s.cleanupStaleWineserver(ctx, execPrep, wineserverBin, cfg.WinePrefixDir, builtEnv.EnvSlice)
 	s.cleanupStaleWineTmpDirs(builtEnv.EnvMap["TMPDIR"])
 	var (
 		wsProc     ManagedProcess
@@ -937,9 +952,10 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		go s.streamLines("wineserver:out", outR, &wsStreamWG)
 		go s.streamLinesWithTrace("wineserver:err", errR, &wsStreamWG, queueTrace, "srv", nil)
 
+		wsCmdPath, wsCmdArgs := wrapWithBox64IfNeeded(execPrep, wineserverBin, []string{"-f", "-p"})
 		proc, startErr := s.Runner.Start(ctx, CommandSpec{
-			Path:   wineserverBin,
-			Args:   []string{"-f", "-p"},
+			Path:   wsCmdPath,
+			Args:   wsCmdArgs,
 			Dir:    cfg.WinePrefixDir,
 			Env:    builtEnv.EnvSlice,
 			Stdout: outW,
@@ -949,7 +965,7 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 			_ = outW.Close()
 			_ = errW.Close()
 			wsStreamWG.Wait()
-			if diag := DiagnoseExecError(wineserverBin, startErr); diag != "" {
+			if diag := DiagnoseExecError(wsCmdPath, startErr); diag != "" {
 				s.logf("[BIONIC][EXEC_DIAG] %s", diag)
 				if errors.Is(startErr, os.ErrPermission) {
 					return fmt.Errorf("start wineserver (%s): %w", diag, startErr)
@@ -975,7 +991,7 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 			return
 		}
 		wsRunning = false
-		s.cleanupStaleWineserver(context.Background(), wineserverBin, cfg.WinePrefixDir, builtEnv.EnvSlice)
+		s.cleanupStaleWineserver(context.Background(), execPrep, wineserverBin, cfg.WinePrefixDir, builtEnv.EnvSlice)
 		_ = s.terminateProcessWithWait(wsProc, wsWaitCh)
 		s.wineserverPID.Store(0)
 		_ = wsOutW.Close()
@@ -1028,10 +1044,12 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		s.logf("[BOX64][REG] ensured Wow64 x86=wowbox64.dll registry entry (changed=%v)", regChanged)
 	}
 
-	if wlRegChanged, wlRegErr := EnsureWaylandDriverRegistry(cfg.WinePrefixDir); wlRegErr != nil {
-		s.logf("[WAYLAND][REG][WARN] re-verify Wayland graphics driver registry after InitPrefix failed: %v", wlRegErr)
-	} else if wlRegChanged {
-		s.logf("[WAYLAND][REG] restored [Software\\\\Wine\\\\Drivers] Graphics=wayland in user.reg after InitPrefix")
+	if WineHasWaylandDriver(cfg.WineRuntimeDir) {
+		if wlRegChanged, wlRegErr := EnsureWaylandDriverRegistry(cfg.WinePrefixDir); wlRegErr != nil {
+			s.logf("[WAYLAND][REG][WARN] re-verify Wayland graphics driver registry after InitPrefix failed: %v", wlRegErr)
+		} else if wlRegChanged {
+			s.logf("[WAYLAND][REG] restored [Software\\\\Wine\\\\Drivers] Graphics=wayland in user.reg after InitPrefix")
+		}
 	}
 
 	if audioRegChanged, audioRegErr := EnsureAudioDriverRegistry(cfg.WinePrefixDir, builtEnv.AudioDriverEffective); audioRegErr != nil {
@@ -1080,6 +1098,7 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	gameArgs := make([]string, 0, 1+len(cfg.GameArgs))
 	gameArgs = append(gameArgs, cfg.ExecutablePath)
 	gameArgs = append(gameArgs, cfg.GameArgs...)
+	gameCmdPath, gameCmdArgs := wrapWithBox64IfNeeded(execPrep, wineBin, gameArgs)
 
 	gameOutR, gameOutW := io.Pipe()
 	gameErrR, gameErrW := io.Pipe()
@@ -1089,8 +1108,8 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	go s.streamLines("wine:err", gameErrR, &gameStreamWG)
 
 	gameProc, err := s.Runner.Start(ctx, CommandSpec{
-		Path:   wineBin,
-		Args:   gameArgs,
+		Path:   gameCmdPath,
+		Args:   gameCmdArgs,
 		Dir:    gameWorkDir,
 		Env:    builtEnv.EnvSlice,
 		Stdout: gameOutW,
@@ -1100,7 +1119,7 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		_ = gameOutW.Close()
 		_ = gameErrW.Close()
 		gameStreamWG.Wait()
-		if diag := DiagnoseExecError(wineBin, err); diag != "" {
+		if diag := DiagnoseExecError(gameCmdPath, err); diag != "" {
 			s.logf("[BIONIC][EXEC_DIAG] %s", diag)
 			if errors.Is(err, os.ErrPermission) {
 				return nil, fmt.Errorf("start game process (%s): %w", diag, err)
@@ -1450,6 +1469,7 @@ func hasPopulatedBionicWineRuntime(wineRuntimeDir, wineLoaderPath string) bool {
 	}
 	for _, libDir := range []string{
 		filepath.Join(cleanedRoot, "lib"),
+		filepath.Join(cleanedRoot, "lib", "wine", "x86_64-unix"),
 		filepath.Join(cleanedRoot, "lib", "wine", "aarch64-unix"),
 	} {
 		entries, err := os.ReadDir(libDir)
@@ -1545,15 +1565,32 @@ func (s *Supervisor) logf(format string, args ...any) {
 	}
 }
 
+// wrapWithBox64IfNeeded routes x86_64 Wine/wineserver binaries through the verified native
+// Android Bionic arm64 box64 executable when present.
+func wrapWithBox64IfNeeded(execPrep RuntimeExecPrepReport, targetBin string, args []string) (string, []string) {
+	box64Bin := strings.TrimSpace(execPrep.Box64BinaryPath)
+	if box64Bin == "" {
+		return targetBin, args
+	}
+	if execPrep.WineIsX86_64 || isX86_64ELF(targetBin) {
+		wrapped := make([]string, 0, 1+len(args))
+		wrapped = append(wrapped, targetBin)
+		wrapped = append(wrapped, args...)
+		return box64Bin, wrapped
+	}
+	return targetBin, args
+}
+
 // cleanupStaleWineserver attempts to kill any orphaned wineserver for the same WINEPREFIX
 // with a bounded 2-second timeout. Failures are logged and never block session startup.
-func (s *Supervisor) cleanupStaleWineserver(ctx context.Context, wineserverBin, winePrefixDir string, env []string) {
+func (s *Supervisor) cleanupStaleWineserver(ctx context.Context, execPrep RuntimeExecPrepReport, wineserverBin, winePrefixDir string, env []string) {
 	cleanCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
+	cmdPath, cmdArgs := wrapWithBox64IfNeeded(execPrep, wineserverBin, []string{"-k"})
 	proc, err := s.Runner.Start(cleanCtx, CommandSpec{
-		Path:   wineserverBin,
-		Args:   []string{"-k"},
+		Path:   cmdPath,
+		Args:   cmdArgs,
 		Dir:    winePrefixDir,
 		Env:    env,
 		Stdout: io.Discard,

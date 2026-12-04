@@ -182,6 +182,11 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 	wineBinDir := filepath.Join(wineRoot, "bin")
 	wineLibDir := filepath.Join(wineRoot, "lib")
 	wineUnixLibDir := filepath.Join(wineLibDir, "wine", "aarch64-unix")
+	wineX86UnixLibDir := filepath.Join(wineLibDir, "wine", "x86_64-unix")
+	hasX86Unix := dirExists(wineX86UnixLibDir)
+	if hasX86Unix {
+		wineUnixLibDir = wineX86UnixLibDir
+	}
 	wineShareDir := filepath.Join(wineRoot, "share", "wine")
 	wineDllAarch64 := filepath.Join(wineLibDir, "wine", "aarch64-windows")
 	wineDllBase := filepath.Join(wineLibDir, "wine")
@@ -225,7 +230,10 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 		wineServer = filepath.Clean(wineServer)
 	}
 
-	dllPaths := []string{wineDllAarch64}
+	dllPaths := make([]string, 0, 5)
+	if !hasX86Unix || dirExists(wineDllAarch64) {
+		dllPaths = append(dllPaths, wineDllAarch64)
+	}
 	for _, optionalArch := range []string{"x86_64-windows", "i386-windows"} {
 		candidate := filepath.Join(wineDllBase, optionalArch)
 		if dirExists(candidate) {
@@ -651,6 +659,7 @@ func probeALSAAvailable(wineRoot string, env map[string]string) (string, bool) {
 	candidates := []string{
 		filepath.Join(cleanedRoot, "share", "alsa", "alsa.conf"),
 		filepath.Join(cleanedRoot, "etc", "asound.conf"),
+		filepath.Join(cleanedRoot, "lib", "wine", "x86_64-unix", "winealsa.so"),
 		filepath.Join(cleanedRoot, "lib", "wine", "aarch64-unix", "winealsa.so"),
 		filepath.Join(cleanedRoot, "lib", "wine", "aarch64-windows", "winealsa.drv"),
 		filepath.Join(cleanedRoot, "lib", "wine", "x86_64-windows", "winealsa.drv"),

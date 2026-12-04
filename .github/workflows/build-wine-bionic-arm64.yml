@@ -12,21 +12,21 @@ on:
         required: false
         default: ""
       bionic_wine_url:
-        description: "Prebuilt Bionic Wine tar.gz/wcp URL (must contain Android Bionic /system/bin/linker64 wine binaries)"
+        description: "Prebuilt Bionic x86_64 Wine/Proton tar.gz/wcp URL (must contain Android Bionic /system/bin/linker64 x86_64 wine binaries)"
         required: false
-        default: "https://github.com/The412Banner/winlator-contents/releases/download/bionic-layers-20261129-v19/proton-11.0-3-arm64ec.wcp"
+        default: "https://github.com/The412Banner/winlator-contents/releases/download/bionic-layers-20261129-v19/proton-11.0-3-x86_64.wcp"
       bionic_wine_sha256:
         description: "Expected SHA-256 checksum for prebuilt bionic_wine_url"
         required: false
-        default: "bebf3122330d0df9ab98da3b9c79a9a5ac6af186e3e34f2fbc6e9f68eb4b0e04"
+        default: "a6bedb31af54dfbac665c62d6818deb13542839081990c3746fb7f3c382567e3"
       wine_source_ref:
-        description: "Wine / Hangover upstream tag or commit label"
+        description: "Wine / Proton upstream tag or commit label"
         required: false
-        default: "the412-v19-proton-11.0-3"
+        default: "the412-v19-proton-11.0-3-x86_64"
       enable_arm64ec:
         description: "Enable ARM64EC / WoW64 Box64 module support"
         required: false
-        default: "true"
+        default: "false"
       publish_release:
         description: "Automatically publish GitHub Release with all built artifacts"
         type: boolean
@@ -118,12 +118,52 @@ jobs:
           export ANDROID_API_LEVEL=28
           export OUT_DIR="${PWD}/dist/dac_layer"
           bash native/dac/build_dac_android.sh
+          echo "=== Static ELF gate: dist/dac_layer/libaicl_dac.so ==="
+          readelf -h dist/dac_layer/libaicl_dac.so | grep -E 'Class:|Machine:'
+          DAC_DYN="$(readelf -d dist/dac_layer/libaicl_dac.so)"
+          echo "${DAC_DYN}" | grep -E 'NEEDED|SONAME|RPATH|RUNPATH' || true
+          if ! readelf -h dist/dac_layer/libaicl_dac.so | grep -q 'AArch64'; then
+            echo "[ERROR] libaicl_dac.so is not AArch64!" >&2
+            exit 1
+          fi
+          if echo "${DAC_DYN}" | grep -qiE 'termux|libc\.so\.6|ld-linux'; then
+            echo "[ERROR] libaicl_dac.so contains disallowed Termux/glibc dependency!" >&2
+            exit 1
+          fi
           cp dist/dac_layer/libaicl_dac.so dist/dac_layer/libVkLayer_aicl_dac.so
           tar -czf dist/artifacts/aicl-dac-arm64.tar.gz -C dist/dac_layer libaicl_dac.so libVkLayer_aicl_dac.so VkLayer_aicl_dac.json
 
-      - name: Fetch verified DXVK and Box64 PE layers
+      - name: Fetch verified DXVK and Bionic Box64 layers & verify ELF gate
         run: |
           bash scripts/fetch_deps.sh --only dxvk,box64 --json
+          chmod 0755 deps/box64/box64
+          mkdir -p deps/box64/bin
+          ln -sfn ../box64 deps/box64/bin/box64
+          echo "=== Static ELF gate: deps/box64/box64 ==="
+          file deps/box64/box64
+          readelf -h deps/box64/box64 | grep -E 'Class:|Machine:'
+          BOX_INTERP="$(readelf -l deps/box64/box64 | grep -E 'INTERP|interpreter' || true)"
+          echo "${BOX_INTERP}"
+          if ! readelf -h deps/box64/box64 | grep -q 'AArch64'; then
+            echo "[ERROR] box64 is not AArch64!" >&2
+            exit 1
+          fi
+          if ! echo "${BOX_INTERP}" | grep -q '/system/bin/linker64'; then
+            echo "[ERROR] box64 does not use Android Bionic /system/bin/linker64!" >&2
+            exit 1
+          fi
+          BOX_DYN="$(readelf -d deps/box64/box64)"
+          echo "${BOX_DYN}" | grep -E 'NEEDED|RPATH|RUNPATH|SONAME' || true
+          if echo "${BOX_DYN}" | grep -qiE 'RPATH|RUNPATH|termux|winlator'; then
+            echo "[ERROR] box64 contains disallowed RPATH/RUNPATH!" >&2
+            exit 1
+          fi
+          BAD_BOX_NEEDED="$(echo "${BOX_DYN}" | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p' | grep -vE '^(libc\.so|libm\.so|libdl\.so)$' || true)"
+          if [ -n "${BAD_BOX_NEEDED}" ]; then
+            echo "[ERROR] box64 links disallowed non-system libs: ${BAD_BOX_NEEDED}" >&2
+            exit 1
+          fi
+          sha256sum deps/box64/box64
           ls -la deps/dxvk deps/box64
 
       - name: Build self-contained Bionic ARM64 libfreetype.so (NDK r27c API 28)
@@ -180,10 +220,10 @@ jobs:
 
       - name: Prepare wine-bionic-arm64.tar.gz
         env:
-          BIONIC_WINE_URL: ${{ inputs.bionic_wine_url || 'https://github.com/The412Banner/winlator-contents/releases/download/bionic-layers-20261129-v19/proton-11.0-3-arm64ec.wcp' }}
-          BIONIC_WINE_SHA256: ${{ inputs.bionic_wine_sha256 || 'bebf3122330d0df9ab98da3b9c79a9a5ac6af186e3e34f2fbc6e9f68eb4b0e04' }}
-          WINE_SOURCE_REF: ${{ inputs.wine_source_ref || 'the412-v19-proton-11.0-3' }}
-          ENABLE_ARM64EC: ${{ inputs.enable_arm64ec || 'true' }}
+          BIONIC_WINE_URL: ${{ inputs.bionic_wine_url || 'https://github.com/The412Banner/winlator-contents/releases/download/bionic-layers-20261129-v19/proton-11.0-3-x86_64.wcp' }}
+          BIONIC_WINE_SHA256: ${{ inputs.bionic_wine_sha256 || 'a6bedb31af54dfbac665c62d6818deb13542839081990c3746fb7f3c382567e3' }}
+          WINE_SOURCE_REF: ${{ inputs.wine_source_ref || 'the412-v19-proton-11.0-3-x86_64' }}
+          ENABLE_ARM64EC: ${{ inputs.enable_arm64ec || 'false' }}
           NDK_VERSION: ${{ inputs.ndk_version || 'r27c' }}
         run: |
           mkdir -p dist/bionic_wine/bin dist/bionic_wine/lib/wine/aarch64-windows dist/bionic_wine/share/wine dist/bionic_wine/vulkan/icd.d
@@ -234,21 +274,56 @@ jobs:
               exit 1
             fi
 
-            # Strictly verify ELF interpreter is Android Bionic (/system/bin/linker64), never glibc
+            # Strictly verify ELF interpreter is Android Bionic (/system/bin/linker64), never glibc,
+            # and verify target architecture & core shared library dependencies.
             for TARGET_BIN in "${NORM_ROOT}/bin/wine" "${NORM_ROOT}/bin/wineserver"; do
               REAL_BIN="$(readlink -f "${TARGET_BIN}")"
-              echo "=== readelf -l ${REAL_BIN} ==="
+              echo "=== Static ELF gate: ${REAL_BIN} ==="
+              readelf -h "${REAL_BIN}" | grep -E 'Class:|Machine:'
+              if [ "${ENABLE_ARM64EC}" != "true" ]; then
+                if ! readelf -h "${REAL_BIN}" | grep -q 'Advanced Micro Devices X86-64'; then
+                  echo "[ERROR] ${REAL_BIN} is not x86_64 (arm64ec excluded)!" >&2
+                  exit 1
+                fi
+              fi
               INTERP_OUT="$(readelf -l "${REAL_BIN}" | grep -E 'INTERP|interpreter' || true)"
               echo "${INTERP_OUT}"
-              if echo "${INTERP_OUT}" | grep -q '/lib/ld-linux-aarch64.so.1'; then
-                echo "[ERROR] ${REAL_BIN} depends on glibc (/lib/ld-linux-aarch64.so.1)!" >&2
+              if echo "${INTERP_OUT}" | grep -qE '/lib/ld-linux|ld-linux-x86-64'; then
+                echo "[ERROR] ${REAL_BIN} depends on glibc!" >&2
                 exit 1
               fi
               if ! echo "${INTERP_OUT}" | grep -q '/system/bin/linker64'; then
                 echo "[ERROR] ${REAL_BIN} does not use Android Bionic (/system/bin/linker64)!" >&2
                 exit 1
               fi
+              BIN_DYN="$(readelf -d "${REAL_BIN}")"
+              echo "${BIN_DYN}" | grep -E 'NEEDED' || true
+              BAD_WINE_NEEDED="$(echo "${BIN_DYN}" | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p' | grep -vE '^(libc\.so|libm\.so|libdl\.so)$' || true)"
+              if [ -n "${BAD_WINE_NEEDED}" ]; then
+                echo "[ERROR] ${REAL_BIN} links disallowed shared libs: ${BAD_WINE_NEEDED}" >&2
+                exit 1
+              fi
             done
+
+            if [ "${ENABLE_ARM64EC}" != "true" ]; then
+              for CORE_SO in ntdll.so win32u.so winevulkan.so; do
+                SO_PATH="${NORM_ROOT}/lib/wine/x86_64-unix/${CORE_SO}"
+                if [ ! -f "${SO_PATH}" ]; then
+                  echo "[ERROR] Missing core x86_64 unix library: ${SO_PATH}" >&2
+                  exit 1
+                fi
+                if ! readelf -h "${SO_PATH}" | grep -q 'Advanced Micro Devices X86-64'; then
+                  echo "[ERROR] ${SO_PATH} is not x86_64!" >&2
+                  exit 1
+                fi
+                SO_BAD="$(readelf -d "${SO_PATH}" | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p' | grep -vE '^(libc\.so|libm\.so|libdl\.so|ntdll\.so|win32u\.so)$' || true)"
+                if [ -n "${SO_BAD}" ]; then
+                  echo "[ERROR] ${SO_PATH} links disallowed shared libs: ${SO_BAD}" >&2
+                  exit 1
+                fi
+              done
+              echo "=== Verified x86_64 core Wine unix libraries (ntdll.so, win32u.so, winevulkan.so) ==="
+            fi
 
             mkdir -p "${NORM_ROOT}/lib"
             cp -a "${PWD}/dist/freetype_bionic/libfreetype.so" "${NORM_ROOT}/lib/libfreetype.so"
@@ -308,7 +383,7 @@ jobs:
 
       - name: Generate unified SHA256SUMS.txt and deps_manifest_snippet.json
         env:
-          WINE_SOURCE_REF: ${{ inputs.wine_source_ref || 'the412-v19-proton-11.0-3' }}
+          WINE_SOURCE_REF: ${{ inputs.wine_source_ref || 'the412-v19-proton-11.0-3-x86_64' }}
         run: |
           (
             cd dist/artifacts
@@ -340,7 +415,7 @@ jobs:
               "aicp_engine": meta("aicp-engine-arm64.tar.gz"),
               "aicp_unified_bundle": meta(bundle_name),
               "dac_layer": meta("aicl-dac-arm64.tar.gz"),
-              "bionic_wine": {**meta("wine-bionic-arm64.tar.gz"), "version": os.environ.get("WINE_SOURCE_REF", "the412-v19-proton-11.0-3")},
+              "bionic_wine": {**meta("wine-bionic-arm64.tar.gz"), "version": os.environ.get("WINE_SOURCE_REF", "the412-v19-proton-11.0-3-x86_64")},
           }
           out = art / "deps_manifest_snippet.json"
           out.write_text(json.dumps(snippet, indent=2) + "\n", encoding="utf-8")

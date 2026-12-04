@@ -5,7 +5,7 @@
   "packageMode": "unified_bundle",
   "displayName": "AICP Box64 + Wine 兼容环境",
   "version": "v0.1.0i",
-  "buildNumber": "18",
+  "buildNumber": "19",
   "translator": "box64",
   "layerBoundary": {
     "visualHostRole": "visual_host_ui_and_display",
@@ -35,7 +35,7 @@
     {
       "id": "bionic_wine",
       "displayName": "Wine 运行时",
-      "version": "the412-v19-proton-11.0-3",
+      "version": "the412-v19-proton-11.0-3-x86_64",
       "role": "non_visual_runtime",
       "targetSubdir": "bionic_wine",
       "required": true
@@ -51,7 +51,7 @@
     {
       "id": "box64",
       "displayName": "Box64 转译器",
-      "version": "hangover-11.16",
+      "version": "0.4.5-876ecd7-bionic",
       "role": "non_visual_translator",
       "targetSubdir": "box64",
       "required": true
@@ -86,14 +86,14 @@
     {
       "id": "bionic_wine",
       "displayName": "Wine 运行时",
-      "version": "the412-v19-proton-11.0-3",
+      "version": "the412-v19-proton-11.0-3-x86_64",
       "role": "non_visual_runtime",
       "targetSubdir": "bionic_wine",
       "expectedOutputs": [
         "bin/wine",
         "bin/wineserver",
-        "lib/wine/aarch64-windows",
-        "BUILD_METADATA.json"
+        "lib/wine/x86_64-unix/ntdll.so",
+        "lib/wine/x86_64-windows"
       ]
     },
     {
@@ -111,14 +111,14 @@
     {
       "id": "box64",
       "displayName": "Box64 转译器",
-      "version": "hangover-11.16",
+      "version": "0.4.5-876ecd7-bionic",
       "role": "non_visual_translator",
       "targetSubdir": "box64",
       "expectedOutputs": [
-        "wowbox64.dll"
+        "box64"
       ],
       "expectedFileHashes": {
-        "wowbox64.dll": "58d036888d638f05a72193702f97071aabc9baf7959e7736d48d9c450acc3440"
+        "box64": "bf5fb58a899f3fc8cf5699b2308dbd17138564a04525b39a5b123438fd7b8989"
       }
     }
   ],
@@ -141,7 +141,7 @@
       {
         "key": "bionic_wine",
         "label": "Wine 运行时",
-        "value": "the412-v19-proton-11.0-3",
+        "value": "the412-v19-proton-11.0-3-x86_64",
         "icon": "terminal"
       },
       {
@@ -153,7 +153,7 @@
       {
         "key": "box64",
         "label": "Box64 转译器",
-        "value": "hangover-11.16",
+        "value": "0.4.5-876ecd7-bionic",
         "icon": "memory"
       }
     ],
@@ -226,7 +226,7 @@
             "title": "大代码块合并",
             "description": "提升连续指令块译码吞吐",
             "icon": "tune",
-            "envKey": "BOX64_BIGBLOCK",
+            "envKey": "BOX64_DYNAREC_BIGBLOCK",
             "defaultValue": "1"
           },
           {
@@ -244,7 +244,7 @@
             "title": "内存模型严格度",
             "description": "控制多线程同步严格度（推荐 1）",
             "icon": "memory",
-            "envKey": "BOX64_STRONGMEM",
+            "envKey": "BOX64_DYNAREC_STRONGMEM",
             "defaultValue": "1",
             "options": [
               "0",

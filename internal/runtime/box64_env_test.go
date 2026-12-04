@@ -41,14 +41,14 @@ func TestDepsManifestContainsOptionalTolerantBox64Entry(t *testing.T) {
 			if !dep.Tolerant {
 				t.Fatalf("expected box64 tolerant=true")
 			}
-			if dep.ArchiveName != "hangover_11.16_dlls.tar" {
+			if dep.ArchiveName != "box64-0.4.5-gst.tzst" {
 				t.Fatalf("unexpected box64 archiveName: %q", dep.ArchiveName)
 			}
 			if dep.SHA256 == "" || dep.SizeBytes <= 0 {
 				t.Fatalf("expected populated sha256 and sizeBytes for box64, got %+v", dep)
 			}
-			if len(dep.ExpectedOutputs) == 0 || dep.ExpectedOutputs[0] != "wowbox64.dll" {
-				t.Fatalf("expected wowbox64.dll in expectedOutputs, got %v", dep.ExpectedOutputs)
+			if len(dep.ExpectedOutputs) == 0 || dep.ExpectedOutputs[0] != "box64" {
+				t.Fatalf("expected box64 in expectedOutputs, got %v", dep.ExpectedOutputs)
 			}
 			return
 		}
@@ -270,8 +270,8 @@ func TestDepsManifestPinnedConcreteVersionsNoLatest(t *testing.T) {
 		if v == "" || strings.Contains(strings.ToLower(v), "latest") {
 			t.Fatalf("dependency %q must use a concrete pinned version, got %q", dep.ID, dep.Version)
 		}
-		if dep.ID == "box64" && dep.ExpectedFileHashes["wowbox64.dll"] == "" {
-			t.Fatalf("box64 entry missing expectedFileHashes.wowbox64.dll")
+		if dep.ID == "box64" && dep.ExpectedFileHashes["box64"] == "" {
+			t.Fatalf("box64 entry missing expectedFileHashes.box64")
 		}
 		if dep.ID == "dxvk" && dep.ExpectedFileHashes["d3d11.dll"] == "" {
 			t.Fatalf("dxvk entry missing expectedFileHashes.d3d11.dll")

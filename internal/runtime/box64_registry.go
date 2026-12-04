@@ -146,6 +146,53 @@ func upsertWineRegDefaultValue(lines []string, section, value string) ([]string,
 	return out, true
 }
 
+// WineHasWaylandDriver reports whether the unpacked Wine runtime under wineRoot provides
+// the Wayland graphics driver (`winewayland.so` or `winewayland.drv`).
+// When wineRoot has no populated Unix shared-library tree (e.g., mocked unit-test fixtures),
+// it returns true to preserve default Wayland behavior.
+func WineHasWaylandDriver(wineRoot string) bool {
+	cleaned := strings.TrimSpace(wineRoot)
+	if cleaned == "" {
+		return true
+	}
+	cleaned = filepath.Clean(cleaned)
+	unixDirs := []string{
+		filepath.Join(cleaned, "lib", "wine", "x86_64-unix"),
+		filepath.Join(cleaned, "lib", "wine", "aarch64-unix"),
+	}
+	hasRealUnixLibs := false
+	for _, d := range unixDirs {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".so") {
+				hasRealUnixLibs = true
+				break
+			}
+		}
+		if hasRealUnixLibs {
+			break
+		}
+	}
+	if !hasRealUnixLibs {
+		return true
+	}
+	waylandCandidates := []string{
+		filepath.Join(cleaned, "lib", "wine", "x86_64-unix", "winewayland.so"),
+		filepath.Join(cleaned, "lib", "wine", "aarch64-unix", "winewayland.so"),
+		filepath.Join(cleaned, "lib", "wine", "x86_64-windows", "winewayland.drv"),
+		filepath.Join(cleaned, "lib", "wine", "aarch64-windows", "winewayland.drv"),
+	}
+	for _, cand := range waylandCandidates {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
 // EnsureWaylandDriverRegistry idempotently ensures `<winePrefix>/user.reg` declares
 // `"Graphics"="wayland"` under `[Software\\Wine\\Drivers]`. If `user.reg` does not exist yet,
 // it creates a standard `WINE REGISTRY Version 2` file atomically. Existing formatting and

@@ -16,6 +16,8 @@ import (
 type RuntimeExecPrepReport struct {
 	WineLoaderPath   string   `json:"wineLoaderPath"`
 	WineServerPath   string   `json:"wineServerPath"`
+	Box64BinaryPath  string   `json:"box64BinaryPath,omitempty"`
+	WineIsX86_64     bool     `json:"wineIsX86_64,omitempty"`
 	ChmodFixedCount  int      `json:"chmodFixedCount"`
 	RepairedSymlinks []string `json:"repairedSymlinks,omitempty"`
 	Warnings         []string `json:"warnings,omitempty"`
@@ -61,6 +63,7 @@ func prepareWineTree(wineRoot string, report *RuntimeExecPrepReport) {
 		filepath.Join(wineRoot, "lib"),
 		filepath.Join(wineRoot, "lib", "wine"),
 		filepath.Join(wineRoot, "lib", "wine", "aarch64-unix"),
+		filepath.Join(wineRoot, "lib", "wine", "x86_64-unix"),
 		filepath.Join(wineRoot, "lib", "wine", "aarch64-windows"),
 		filepath.Join(wineRoot, "lib", "wine", "x86_64-windows"),
 		filepath.Join(wineRoot, "lib", "wine", "i386-windows"),
@@ -77,12 +80,18 @@ func prepareWineTree(wineRoot string, report *RuntimeExecPrepReport) {
 
 	binDir := filepath.Join(wineRoot, "bin")
 	libDir := filepath.Join(wineRoot, "lib")
-	unixLibDir := filepath.Join(libDir, "wine", "aarch64-unix")
+	x86UnixLibDir := filepath.Join(libDir, "wine", "x86_64-unix")
+	armUnixLibDir := filepath.Join(libDir, "wine", "aarch64-unix")
+	unixLibDir := armUnixLibDir
+	if dirExists(x86UnixLibDir) {
+		unixLibDir = x86UnixLibDir
+	}
 
-	// 1. Ensure all Unix libraries & native wine binary under lib/wine/aarch64-unix are executable.
-	ensureAllFilesExecutable(unixLibDir, report)
+	// 1. Ensure all Unix libraries & native wine binaries under x86_64-unix / aarch64-unix are executable.
+	ensureAllFilesExecutable(x86UnixLibDir, report)
+	ensureAllFilesExecutable(armUnixLibDir, report)
 
-	// 2. Ensure bin/wine exists if lib/wine/aarch64-unix/wine or bin/wine64 is present.
+	// 2. Ensure bin/wine exists if lib/wine/<arch>-unix/wine or bin/wine64 is present.
 	materializeWineBinaryIfNeeded(binDir, unixLibDir, report)
 
 	// 3. Ensure all binaries/scripts in bin/ (wineserver, wine, wine64, etc.) are executable.
@@ -95,7 +104,8 @@ func prepareWineTree(wineRoot string, report *RuntimeExecPrepReport) {
 	if resolvedWS := resolveExecutableCandidate(
 		[]string{
 			filepath.Join(binDir, "wineserver"),
-			filepath.Join(unixLibDir, "wineserver"),
+			filepath.Join(x86UnixLibDir, "wineserver"),
+			filepath.Join(armUnixLibDir, "wineserver"),
 		},
 		binDir,
 		"wineserver",
@@ -107,7 +117,8 @@ func prepareWineTree(wineRoot string, report *RuntimeExecPrepReport) {
 	if resolvedWine := resolveExecutableCandidate(
 		[]string{
 			filepath.Join(binDir, "wine"),
-			filepath.Join(unixLibDir, "wine"),
+			filepath.Join(x86UnixLibDir, "wine"),
+			filepath.Join(armUnixLibDir, "wine"),
 			filepath.Join(binDir, "wine64"),
 		},
 		binDir,
@@ -116,6 +127,8 @@ func prepareWineTree(wineRoot string, report *RuntimeExecPrepReport) {
 		report.WineLoaderPath = resolvedWine
 		ensureSingleFileExecutable(resolvedWine, report)
 	}
+
+	report.WineIsX86_64 = isX86_64ELF(report.WineLoaderPath) || isX86_64ELF(report.WineServerPath)
 }
 
 func prepareBox64Tree(box64Dir string, report *RuntimeExecPrepReport) {
@@ -128,6 +141,10 @@ func prepareBox64Tree(box64Dir string, report *RuntimeExecPrepReport) {
 	binDir := filepath.Join(box64Dir, "bin")
 	ensureDirTraversalPerm(binDir, report)
 	ensureAllFilesExecutable(binDir, report)
+
+	usrBinDir := filepath.Join(box64Dir, "usr", "bin")
+	ensureDirTraversalPerm(usrBinDir, report)
+	ensureAllFilesExecutable(usrBinDir, report)
 
 	libDir := filepath.Join(box64Dir, "lib")
 	ensureDirTraversalPerm(libDir, report)
@@ -148,6 +165,19 @@ func prepareBox64Tree(box64Dir string, report *RuntimeExecPrepReport) {
 		if isSharedLibName(lower) || lower == "box64" || isELFFile(full) {
 			ensureSingleFileExecutable(full, report)
 		}
+	}
+
+	if resolvedBox64 := resolveExecutableCandidate(
+		[]string{
+			filepath.Join(box64Dir, "box64"),
+			filepath.Join(binDir, "box64"),
+			filepath.Join(usrBinDir, "box64"),
+		},
+		box64Dir,
+		"box64",
+	); resolvedBox64 != "" {
+		report.Box64BinaryPath = resolvedBox64
+		ensureSingleFileExecutable(resolvedBox64, report)
 	}
 }
 
@@ -172,7 +202,7 @@ func materializeWineBinaryIfNeeded(binDir, unixLibDir string, report *RuntimeExe
 	var srcPath, relTarget string
 	if info, err := os.Stat(unixWine); err == nil && !info.IsDir() {
 		srcPath = unixWine
-		relTarget = filepath.Join("..", "lib", "wine", "aarch64-unix", "wine")
+		relTarget = filepath.Join("..", "lib", "wine", filepath.Base(unixLibDir), "wine")
 	} else if info, err := os.Stat(binWine64); err == nil && !info.IsDir() {
 		srcPath = binWine64
 		relTarget = "wine64"
@@ -351,6 +381,30 @@ func isELFFile(path string) bool {
 		return false
 	}
 	return magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F'
+}
+
+// isX86_64ELF reports whether path (following symlinks) is a little-endian ELF64 x86_64 binary (EM_X86_64 = 62).
+func isX86_64ELF(path string) bool {
+	cleaned := strings.TrimSpace(path)
+	if cleaned == "" {
+		return false
+	}
+	f, err := os.Open(cleaned)
+	if err != nil {
+		return false
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	var hdr [20]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return false
+	}
+	if hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F' {
+		return false
+	}
+	// EI_CLASS=2 (ELFCLASS64), EI_DATA=1 (ELFDATA2LSB), e_machine at bytes 18..19 = 62 (0x3e).
+	return hdr[4] == 2 && hdr[5] == 1 && hdr[18] == 0x3e && hdr[19] == 0x00
 }
 
 // EnsureWritableTempDir ensures candidate exists and is writable by the current process;

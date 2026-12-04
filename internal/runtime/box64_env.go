@@ -312,9 +312,12 @@ func PrepareBox64Launch(opts Box64EnvOptions) (*Box64LaunchPrep, error) {
 	if err != nil {
 		return nil, err
 	}
-	wlChanged, err := EnsureWaylandDriverRegistry(opts.Session.WinePrefixDir)
-	if err != nil {
-		return nil, err
+	var wlChanged bool
+	if WineHasWaylandDriver(opts.Session.WineRuntimeDir) {
+		wlChanged, err = EnsureWaylandDriverRegistry(opts.Session.WinePrefixDir)
+		if err != nil {
+			return nil, err
+		}
 	}
 	builtEnv, err := BuildBox64Env(opts)
 	if err != nil {
