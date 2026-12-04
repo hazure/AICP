@@ -1,10 +1,20 @@
 {
   "schemaVersion": 1,
   "componentId": "aicp",
+  "componentRole": "non_visual_engine",
   "displayName": "AICP Box64 + Wine 兼容环境",
-  "version": "v0.1.0g",
-  "buildNumber": "16",
+  "version": "v0.1.0h",
+  "buildNumber": "17",
   "translator": "box64",
+  "layerBoundary": {
+    "visualHostRole": "visual_host_ui_and_display",
+    "nonVisualCapabilities": [
+      "box64_translation",
+      "wine_runtime",
+      "component_hash_verify",
+      "layout_declaration"
+    ]
+  },
   "hashPolicy": {
     "verifyOnLaunch": true,
     "requireLayoutFile": true,
@@ -12,16 +22,52 @@
     "mismatchTitle": "组件哈希校验失败",
     "mismatchMessage": "检测到组件文件摘要不匹配或已损坏，已阻止启动，请在「下载」页卸载并重新安装对应组件。"
   },
+  "dependencies": [
+    {
+      "id": "dxvk",
+      "displayName": "DXVK 图形库",
+      "version": "v3.2",
+      "role": "non_visual_graphics_layer",
+      "targetSubdir": "dxvk",
+      "required": false
+    },
+    {
+      "id": "bionic_wine",
+      "displayName": "Wine 运行时",
+      "version": "the412-v19-proton-11.0-3",
+      "role": "non_visual_runtime",
+      "targetSubdir": "bionic_wine",
+      "required": true
+    },
+    {
+      "id": "dac_layer",
+      "displayName": "Native DAC Layer",
+      "version": "r14-b4-ndk-r27c-api28",
+      "role": "display_bridge_layer",
+      "targetSubdir": "dac_layer",
+      "required": false
+    },
+    {
+      "id": "box64",
+      "displayName": "Box64 转译器",
+      "version": "hangover-11.16",
+      "role": "non_visual_translator",
+      "targetSubdir": "box64",
+      "required": true
+    }
+  ],
   "components": [
     {
       "id": "aicp",
       "displayName": "AICP 引擎",
-      "version": "v0.1.0g"
+      "version": "v0.1.0h",
+      "role": "non_visual_engine"
     },
     {
       "id": "dxvk",
       "displayName": "DXVK 图形库",
       "version": "v3.2",
+      "role": "non_visual_graphics_layer",
       "targetSubdir": "dxvk",
       "expectedOutputs": [
         "d3d11.dll",
@@ -40,6 +86,7 @@
       "id": "bionic_wine",
       "displayName": "Wine 运行时",
       "version": "the412-v19-proton-11.0-3",
+      "role": "non_visual_runtime",
       "targetSubdir": "bionic_wine",
       "expectedOutputs": [
         "bin/wine",
@@ -52,6 +99,7 @@
       "id": "dac_layer",
       "displayName": "Native DAC Layer",
       "version": "r14-b4-ndk-r27c-api28",
+      "role": "display_bridge_layer",
       "targetSubdir": "dac_layer",
       "expectedOutputs": [
         "libaicl_dac.so",
@@ -63,6 +111,7 @@
       "id": "box64",
       "displayName": "Box64 转译器",
       "version": "hangover-11.16",
+      "role": "non_visual_translator",
       "targetSubdir": "box64",
       "expectedOutputs": [
         "wowbox64.dll"
@@ -79,7 +128,7 @@
       {
         "key": "aicp",
         "label": "AICP 引擎",
-        "value": "v0.1.0g",
+        "value": "v0.1.0h",
         "icon": "extension"
       },
       {

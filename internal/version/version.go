@@ -5,8 +5,8 @@ import "runtime"
 
 // Build metadata defaults; overridden at build time via -ldflags="-X ...".
 var (
-	Version     = "v0.1.0g"
-	BuildNumber = "16"
+	Version     = "v0.1.0h"
+	BuildNumber = "17"
 	Commit      = "dev"
 )
 

@@ -17,20 +17,50 @@ import (
 // ComponentLayoutSchemaVersion defines the self-describing AICP component layout schema.
 const ComponentLayoutSchemaVersion = 1
 
+// Explicit visual vs. non-visual architecture roles.
+const (
+	RoleNonVisualEngine     = "non_visual_engine"
+	RoleNonVisualRuntime    = "non_visual_runtime"
+	RoleNonVisualTranslator = "non_visual_translator"
+	RoleNonVisualGraphics   = "non_visual_graphics_layer"
+	RoleDisplayBridgeLayer  = "display_bridge_layer"
+	RoleVisualHostUi        = "visual_host_ui_and_display"
+)
+
 // ComponentLayoutDescriptor declares AICP runtime capabilities, concrete pinned versions,
-// hash verification rules, Home status & icon action rail items, and Settings controls
+// visual vs. non-visual layer boundaries, dependency graph, hash verification rules,
+// Home status & icon action rail items, and Settings controls
 // so AICL remains completely decoupled from hardcoded component UI.
 type ComponentLayoutDescriptor struct {
-	SchemaVersion int                   `json:"schemaVersion"`
-	ComponentID   string                `json:"componentId"`
-	DisplayName   string                `json:"displayName"`
-	Version       string                `json:"version"`
-	BuildNumber   string                `json:"buildNumber"`
-	Translator    string                `json:"translator"`
-	HashPolicy    LayoutHashPolicy      `json:"hashPolicy"`
-	Components    []LayoutComponentSpec `json:"components"`
-	Home          LayoutHomeSection     `json:"home"`
-	Settings      LayoutSettingsSection `json:"settings"`
+	SchemaVersion int                    `json:"schemaVersion"`
+	ComponentID   string                 `json:"componentId"`
+	ComponentRole string                 `json:"componentRole,omitempty"`
+	DisplayName   string                 `json:"displayName"`
+	Version       string                 `json:"version"`
+	BuildNumber   string                 `json:"buildNumber"`
+	Translator    string                 `json:"translator"`
+	LayerBoundary *LayoutLayerBoundary   `json:"layerBoundary,omitempty"`
+	HashPolicy    LayoutHashPolicy       `json:"hashPolicy"`
+	Dependencies  []LayoutDependencySpec `json:"dependencies,omitempty"`
+	Components    []LayoutComponentSpec  `json:"components"`
+	Home          LayoutHomeSection      `json:"home"`
+	Settings      LayoutSettingsSection  `json:"settings"`
+}
+
+// LayoutLayerBoundary explicitly separates visual host UI/display concerns from non-visual runtime components.
+type LayoutLayerBoundary struct {
+	VisualHostRole        string   `json:"visualHostRole"`
+	NonVisualCapabilities []string `json:"nonVisualCapabilities"`
+}
+
+// LayoutDependencySpec declares a concrete pinned runtime dependency required by the AICP package.
+type LayoutDependencySpec struct {
+	ID           string `json:"id"`
+	DisplayName  string `json:"displayName"`
+	Version      string `json:"version"`
+	Role         string `json:"role"`
+	TargetSubdir string `json:"targetSubdir,omitempty"`
+	Required     bool   `json:"required"`
 }
 
 // LayoutHashPolicy instructs the host launcher how to handle launch-time hash checks.
@@ -47,6 +77,7 @@ type LayoutComponentSpec struct {
 	ID                 string            `json:"id"`
 	DisplayName        string            `json:"displayName"`
 	Version            string            `json:"version"`
+	Role               string            `json:"role,omitempty"`
 	TargetSubdir       string            `json:"targetSubdir,omitempty"`
 	ExpectedOutputs    []string          `json:"expectedOutputs,omitempty"`
 	ExpectedFileHashes map[string]string `json:"expectedFileHashes,omitempty"`
@@ -138,6 +169,13 @@ func BuildComponentLayoutDescriptor(depsManifestPath string) (ComponentLayoutDes
 		}
 	}
 
+	dependencies := buildLayoutDependenciesFromComponents(components)
+	for _, dep := range dependencies {
+		if strings.TrimSpace(dep.Version) == "" || strings.EqualFold(strings.TrimSpace(dep.Version), "latest") {
+			return ComponentLayoutDescriptor{}, fmt.Errorf("dependency %q declares forbidden version %q", dep.ID, dep.Version)
+		}
+	}
+
 	statusFields := make([]LayoutStatusField, 0, len(components))
 	for _, comp := range components {
 		statusFields = append(statusFields, LayoutStatusField{
@@ -151,10 +189,20 @@ func BuildComponentLayoutDescriptor(depsManifestPath string) (ComponentLayoutDes
 	return ComponentLayoutDescriptor{
 		SchemaVersion: ComponentLayoutSchemaVersion,
 		ComponentID:   "aicp",
+		ComponentRole: RoleNonVisualEngine,
 		DisplayName:   "AICP Box64 + Wine 兼容环境",
 		Version:       ver,
 		BuildNumber:   v.BuildNumber,
 		Translator:    TranslatorBox64,
+		LayerBoundary: &LayoutLayerBoundary{
+			VisualHostRole: RoleVisualHostUi,
+			NonVisualCapabilities: []string{
+				"box64_translation",
+				"wine_runtime",
+				"component_hash_verify",
+				"layout_declaration",
+			},
+		},
 		HashPolicy: LayoutHashPolicy{
 			VerifyOnLaunch:    true,
 			RequireLayoutFile: true,
@@ -162,7 +210,8 @@ func BuildComponentLayoutDescriptor(depsManifestPath string) (ComponentLayoutDes
 			MismatchTitle:     "组件哈希校验失败",
 			MismatchMessage:   "检测到组件文件摘要不匹配或已损坏，已阻止启动，请在「下载」页卸载并重新安装对应组件。",
 		},
-		Components: components,
+		Dependencies: dependencies,
+		Components:   components,
 		Home: LayoutHomeSection{
 			Title:        "Box64 + Wine 微 Windows 环境",
 			Subtitle:     "组件自描述契约 · 独立房间沙盒隔离",
@@ -322,11 +371,13 @@ func defaultLayoutComponents(aicpVer string) []LayoutComponentSpec {
 			ID:          "aicp",
 			DisplayName: "AICP 引擎",
 			Version:     aicpVer,
+			Role:        RoleNonVisualEngine,
 		},
 		{
 			ID:              "bionic_wine",
 			DisplayName:     "Wine 运行时",
 			Version:         "the412-v19-proton-11.0-3",
+			Role:            RoleNonVisualRuntime,
 			TargetSubdir:    "bionic_wine",
 			ExpectedOutputs: []string{"bin/wine", "bin/wineserver"},
 		},
@@ -334,6 +385,7 @@ func defaultLayoutComponents(aicpVer string) []LayoutComponentSpec {
 			ID:              "box64",
 			DisplayName:     "Box64 转译器",
 			Version:         "hangover-11.16",
+			Role:            RoleNonVisualTranslator,
 			TargetSubdir:    "box64",
 			ExpectedOutputs: []string{"wowbox64.dll"},
 			ExpectedFileHashes: map[string]string{
@@ -344,6 +396,7 @@ func defaultLayoutComponents(aicpVer string) []LayoutComponentSpec {
 			ID:              "dxvk",
 			DisplayName:     "DXVK 图形库",
 			Version:         "v3.2",
+			Role:            RoleNonVisualGraphics,
 			TargetSubdir:    "dxvk",
 			ExpectedOutputs: []string{"d3d11.dll", "dxgi.dll", "d3d10core.dll", "d3d9.dll"},
 			ExpectedFileHashes: map[string]string{
@@ -357,6 +410,7 @@ func defaultLayoutComponents(aicpVer string) []LayoutComponentSpec {
 			ID:              "dac_layer",
 			DisplayName:     "Native DAC Layer",
 			Version:         "r14-b4-ndk-r27c-api28",
+			Role:            RoleDisplayBridgeLayer,
 			TargetSubdir:    "dac_layer",
 			ExpectedOutputs: []string{"libaicl_dac.so", "libVkLayer_aicl_dac.so", "VkLayer_aicl_dac.json"},
 		},
@@ -385,6 +439,7 @@ func loadLayoutComponentsFromManifest(manifestPath, aicpVer string) ([]LayoutCom
 		ID:          "aicp",
 		DisplayName: "AICP 引擎",
 		Version:     aicpVer,
+		Role:        RoleNonVisualEngine,
 	}}
 	for _, dep := range doc.Dependencies {
 		switch dep.ID {
@@ -393,6 +448,7 @@ func loadLayoutComponentsFromManifest(manifestPath, aicpVer string) ([]LayoutCom
 				ID:                 dep.ID,
 				DisplayName:        displayNameForComponentID(dep.ID, dep.Name),
 				Version:            strings.TrimSpace(dep.Version),
+				Role:               roleForComponentID(dep.ID),
 				TargetSubdir:       filepath.Base(strings.TrimSpace(dep.TargetDir)),
 				ExpectedOutputs:    dep.ExpectedOutputs,
 				ExpectedFileHashes: dep.ExpectedFileHashes,
@@ -400,6 +456,97 @@ func loadLayoutComponentsFromManifest(manifestPath, aicpVer string) ([]LayoutCom
 		}
 	}
 	return out, nil
+}
+
+func buildLayoutDependenciesFromComponents(components []LayoutComponentSpec) []LayoutDependencySpec {
+	deps := make([]LayoutDependencySpec, 0, len(components))
+	for _, comp := range components {
+		if comp.ID == "aicp" {
+			continue
+		}
+		deps = append(deps, LayoutDependencySpec{
+			ID:           comp.ID,
+			DisplayName:  comp.DisplayName,
+			Version:      comp.Version,
+			Role:         roleForComponentID(comp.ID),
+			TargetSubdir: comp.TargetSubdir,
+			Required:     comp.ID == "bionic_wine" || comp.ID == "box64",
+		})
+	}
+	return deps
+}
+
+func roleForComponentID(id string) string {
+	switch id {
+	case "aicp":
+		return RoleNonVisualEngine
+	case "bionic_wine":
+		return RoleNonVisualRuntime
+	case "box64":
+		return RoleNonVisualTranslator
+	case "dxvk":
+		return RoleNonVisualGraphics
+	case "dac_layer":
+		return RoleDisplayBridgeLayer
+	default:
+		return RoleNonVisualRuntime
+	}
+}
+
+// WriteEngineComponentBundle stages a self-describing non-visual AICP package directory
+// containing `layout.json`, optional runtime binary (`libaicr.so`), and streaming `SHA256SUMS.txt`.
+func WriteEngineComponentBundle(outDir, binaryPath, depsManifestPath string) (ComponentLayoutDescriptor, error) {
+	cleanDir := strings.TrimSpace(outDir)
+	if cleanDir == "" {
+		return ComponentLayoutDescriptor{}, errors.New("engine bundle output directory is required")
+	}
+	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+		return ComponentLayoutDescriptor{}, fmt.Errorf("create bundle dir: %w", err)
+	}
+	desc, err := BuildComponentLayoutDescriptor(depsManifestPath)
+	if err != nil {
+		return ComponentLayoutDescriptor{}, err
+	}
+	layoutPath := filepath.Join(cleanDir, "layout.json")
+	if err := WriteComponentLayoutAtomic(layoutPath, desc); err != nil {
+		return ComponentLayoutDescriptor{}, err
+	}
+	sumLines := make([]string, 0, 2)
+	layoutSha, err := streamFileSHA256(layoutPath)
+	if err != nil {
+		return ComponentLayoutDescriptor{}, err
+	}
+	sumLines = append(sumLines, fmt.Sprintf("%s  layout.json", layoutSha))
+
+	if cleanBin := strings.TrimSpace(binaryPath); cleanBin != "" {
+		baseName := filepath.Base(cleanBin)
+		destBin := filepath.Join(cleanDir, baseName)
+		if _, _, err := storage.WriteFileAtomicStream(destBin, 0o755, func(w io.Writer) error {
+			src, openErr := os.Open(cleanBin)
+			if openErr != nil {
+				return openErr
+			}
+			defer src.Close()
+			_, copyErr := io.Copy(w, src)
+			return copyErr
+		}); err != nil {
+			return ComponentLayoutDescriptor{}, fmt.Errorf("stage engine binary %s: %w", baseName, err)
+		}
+		binSha, err := streamFileSHA256(destBin)
+		if err != nil {
+			return ComponentLayoutDescriptor{}, err
+		}
+		sumLines = append(sumLines, fmt.Sprintf("%s  %s", binSha, baseName))
+	}
+
+	sumsPayload := strings.Join(sumLines, "\n") + "\n"
+	if _, _, err := storage.WriteFileAtomicStream(filepath.Join(cleanDir, "SHA256SUMS.txt"), 0o644, func(w io.Writer) error {
+		_, writeErr := io.Copy(w, strings.NewReader(sumsPayload))
+		return writeErr
+	}); err != nil {
+		return ComponentLayoutDescriptor{}, fmt.Errorf("write SHA256SUMS.txt: %w", err)
+	}
+	return desc, nil
 }
 
 func displayNameForComponentID(id, fallback string) string {

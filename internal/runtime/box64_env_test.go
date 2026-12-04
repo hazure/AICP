@@ -403,4 +403,33 @@ func TestBuildAndWriteComponentLayoutDescriptor(t *testing.T) {
 	if decoded.ComponentID != "aicp" || len(decoded.Components) != len(desc.Components) {
 		t.Fatalf("roundtrip mismatch: %+v", decoded)
 	}
+	if decoded.ComponentRole != RoleNonVisualEngine || decoded.LayerBoundary == nil || decoded.LayerBoundary.VisualHostRole != RoleVisualHostUi {
+		t.Fatalf("expected explicit visual/non-visual layer separation, got role=%q boundary=%+v", decoded.ComponentRole, decoded.LayerBoundary)
+	}
+	if len(decoded.Dependencies) < 2 {
+		t.Fatalf("expected concrete runtime dependencies in descriptor, got %+v", decoded.Dependencies)
+	}
+	for _, dep := range decoded.Dependencies {
+		if strings.EqualFold(dep.Version, "latest") || strings.TrimSpace(dep.Version) == "" {
+			t.Fatalf("dependency %q must use concrete version, got %q", dep.ID, dep.Version)
+		}
+	}
+
+	fakeBin := filepath.Join(t.TempDir(), "libaicr.so")
+	if err := os.WriteFile(fakeBin, []byte("ELF-aicr-stub"), 0o755); err != nil {
+		t.Fatalf("write stub binary: %v", err)
+	}
+	bundleDir := filepath.Join(t.TempDir(), "aicp_bundle")
+	bundled, err := WriteEngineComponentBundle(bundleDir, fakeBin, manifestPath)
+	if err != nil {
+		t.Fatalf("WriteEngineComponentBundle failed: %v", err)
+	}
+	if bundled.ComponentRole != RoleNonVisualEngine {
+		t.Fatalf("unexpected bundle role: %q", bundled.ComponentRole)
+	}
+	for _, expected := range []string{"layout.json", "libaicr.so", "SHA256SUMS.txt"} {
+		if _, statErr := os.Stat(filepath.Join(bundleDir, expected)); statErr != nil {
+			t.Fatalf("missing staged file %s: %v", expected, statErr)
+		}
+	}
 }

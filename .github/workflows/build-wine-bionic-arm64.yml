@@ -70,11 +70,14 @@ jobs:
           fi
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "${GITHUB_ENV}"
 
-      - name: Build libaicr.so (CGO_ENABLED=0 arm64)
+      - name: Build libaicr.so and self-describing aicp-engine-arm64.tar.gz package
         run: |
-          mkdir -p dist/artifacts
+          mkdir -p dist/artifacts dist/aicp_engine
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/artifacts/libaicr.so ./cmd/aicr
           file dist/artifacts/libaicr.so
+          cp dist/artifacts/libaicr.so dist/aicp_engine/libaicr.so
+          go run ./cmd/aicp layout --json --manifest configs/deps_manifest.json --out dist/aicp_engine/layout.json >/dev/null
+          tar -czf dist/artifacts/aicp-engine-arm64.tar.gz -C dist/aicp_engine libaicr.so layout.json
 
       - name: Build libaicl_dac.so and package aicl-dac-arm64.tar.gz
         run: |
@@ -190,7 +193,7 @@ jobs:
         run: |
           (
             cd dist/artifacts
-            sha256sum libaicr.so aicl-dac-arm64.tar.gz wine-bionic-arm64.tar.gz > SHA256SUMS.txt
+            sha256sum libaicr.so aicp-engine-arm64.tar.gz aicl-dac-arm64.tar.gz wine-bionic-arm64.tar.gz > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
           python3 - <<'PY'
@@ -202,6 +205,7 @@ jobs:
               return {"archiveName": fname, "sha256": h, "sizeBytes": p.stat().st_size}
           snippet = {
               "aicr": meta("libaicr.so"),
+              "aicp_engine": meta("aicp-engine-arm64.tar.gz"),
               "dac_layer": meta("aicl-dac-arm64.tar.gz"),
               "bionic_wine": {**meta("wine-bionic-arm64.tar.gz"), "version": os.environ.get("WINE_SOURCE_REF", "wine-11.16")},
           }
@@ -216,6 +220,7 @@ jobs:
           name: aicp-bionic-arm64-bundle
           path: |
             dist/artifacts/libaicr.so
+            dist/artifacts/aicp-engine-arm64.tar.gz
             dist/artifacts/aicl-dac-arm64.tar.gz
             dist/artifacts/wine-bionic-arm64.tar.gz
             dist/artifacts/SHA256SUMS.txt
