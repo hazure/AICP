@@ -21,6 +21,9 @@ import (
 // DefaultWaylandDisplayName is the default Wayland socket name exposed to Bionic Wine.
 const DefaultWaylandDisplayName = "wayland-0"
 
+// maxUnixSocketPathLen matches Linux's 108-byte sockaddr_un.sun_path limit minus NUL terminator.
+const maxUnixSocketPathLen = 107
+
 // WaylandButtonLeft is the Linux input event code for the primary mouse button (BTN_LEFT).
 const WaylandButtonLeft uint32 = 0x110
 
@@ -134,7 +137,13 @@ func StartWaylandStub(ctx context.Context, runtimeDir, displayName string, width
 	if err := os.MkdirAll(cleanedDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create wayland runtime dir: %w", err)
 	}
+	if err := os.Chmod(cleanedDir, 0o700); err != nil {
+		return nil, fmt.Errorf("chmod wayland runtime dir 0700: %w", err)
+	}
 	sockPath := filepath.Join(cleanedDir, displayName)
+	if len(sockPath) > maxUnixSocketPathLen {
+		return nil, fmt.Errorf("wayland socket path exceeds unix sun_path limit (%d > %d): %s", len(sockPath), maxUnixSocketPathLen, sockPath)
+	}
 	if err := os.Remove(sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("remove stale wayland socket: %w", err)
 	}
@@ -144,7 +153,9 @@ func StartWaylandStub(ctx context.Context, runtimeDir, displayName string, width
 	if err != nil {
 		return nil, fmt.Errorf("listen wayland socket %s: %w", sockPath, err)
 	}
-	_ = os.Chmod(sockPath, 0o600)
+	if chmodErr := os.Chmod(sockPath, 0o600); chmodErr != nil && onErr != nil {
+		onErr(fmt.Errorf("chmod wayland socket 0600 %s: %w", sockPath, chmodErr))
+	}
 
 	stub := &WaylandStub{
 		runtimeDir: cleanedDir,

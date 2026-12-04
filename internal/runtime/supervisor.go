@@ -235,9 +235,21 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 		return false, nil
 	}
 
-	wineBin := filepath.Join(cfg.WineRuntimeDir, "bin", "wine")
+	execPrep := PrepareRuntimeExecutables(cfg)
+	for _, w := range execPrep.Warnings {
+		s.logf("[BIONIC][EXEC_PREP][WARN] %s", w)
+	}
+	wineBin := execPrep.WineLoaderPath
+	if strings.TrimSpace(wineBin) == "" {
+		wineBin = filepath.Join(cfg.WineRuntimeDir, "bin", "wine")
+	}
 	bootEnv := AppendWinebootDebugChannels(env)
-	bootEnv = append(bootEnv, "WINEDLLOVERRIDES=mscoree,mshtml=d")
+	bootEnv = upsertEnvVar(bootEnv, "WINEDLLOVERRIDES", "mscoree,mshtml=d")
+	if tmpDir := extractEnvValue(bootEnv, "TMPDIR"); tmpDir != "" {
+		if resolvedTmp, fallbackUsed, tmpErr := EnsureWritableTempDir(tmpDir, filepath.Join(cfg.WinePrefixDir, "tmp")); tmpErr == nil && fallbackUsed {
+			bootEnv = upsertEnvVar(bootEnv, "TMPDIR", resolvedTmp)
+		}
+	}
 
 	outR, outW := io.Pipe()
 	errR, errW := io.Pipe()
@@ -265,6 +277,12 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 		_ = outW.Close()
 		_ = errW.Close()
 		streamWG.Wait()
+		if diag := DiagnoseExecError(wineBin, err); diag != "" {
+			s.logf("[BIONIC][EXEC_DIAG] %s", diag)
+			if errors.Is(err, os.ErrPermission) {
+				return false, fmt.Errorf("start wineboot -u (%s): %w", diag, err)
+			}
+		}
 		return false, fmt.Errorf("start wineboot -u: %w", err)
 	}
 
@@ -575,6 +593,13 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		s.logf("[VERIFY] checked=%d sources=%s", verifyReport.VerifiedCount, strings.Join(verifyReport.Sources, ","))
 	}
 
+	execPrep := PrepareRuntimeExecutables(cfg)
+	s.logf("[BIONIC][EXEC_PREP] wineBin=%s wineserverBin=%s chmodFixed=%d repairedSymlinks=%d",
+		execPrep.WineLoaderPath, execPrep.WineServerPath, execPrep.ChmodFixedCount, len(execPrep.RepairedSymlinks))
+	for _, w := range execPrep.Warnings {
+		s.logf("[BIONIC][EXEC_PREP][WARN] %s", w)
+	}
+
 	ipcCtx, ipcCancel := context.WithCancel(ctx)
 	defer ipcCancel()
 
@@ -596,15 +621,17 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 			return nil, fmt.Errorf("ensure wineprefix layout: %w", err)
 		}
 		candidateShimDir := filepath.Join(cfg.WinePrefixDir, ".aicl_vulkan_shim")
-		if _, shimErr := EnsureVulkanShimDir(candidateShimDir, DefaultAndroidVulkanLoaderPath); shimErr != nil {
+		vulkanTarget := strings.TrimSpace(gpu.SystemVulkanLib)
+		if vulkanTarget == "" {
+			vulkanTarget = DefaultAndroidVulkanLoaderPath
+		}
+		if _, shimErr := EnsureVulkanShimDir(candidateShimDir, vulkanTarget); shimErr != nil {
 			s.logf("[WARN] failed preparing vulkan shim dir %s: %v", candidateShimDir, shimErr)
 		} else {
 			vulkanShimDir = candidateShimDir
 		}
-		candidateXdg := filepath.Join(cfg.WinePrefixDir, ".xdg_runtime")
-		wlStub, wlErr := StartWaylandStub(ipcCtx, candidateXdg, DefaultWaylandDisplayName, logicalW, logicalH, func(e error) {
-			s.logf("[WAYLAND_STUB][WARN] %v", e)
-		})
+
+		wlStub, resolvedXdg, wlErr := s.startWaylandStubWithFallback(ipcCtx, cfg, logicalW, logicalH)
 		if wlErr != nil {
 			s.logf("[WAYLAND_STUB][WARN] failed starting headless wayland stub: %v", wlErr)
 		} else {
@@ -612,7 +639,7 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 			wlStub.SetLogger(func(msg string) {
 				s.logf("%s", msg)
 			})
-			xdgRuntimeDir = candidateXdg
+			xdgRuntimeDir = resolvedXdg
 			waylandDisplay = DefaultWaylandDisplayName
 			s.logf("[WAYLAND_STUB] listening on %s (%dx%d)", wlStub.SocketPath(), logicalW, logicalH)
 			defer func() {
@@ -650,6 +677,8 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		WaylandDisplay: waylandDisplay,
 		SelfLibDir:     selfLibDir,
 		ExtraLibsDir:   extraLibsDir,
+		WineLoaderPath: execPrep.WineLoaderPath,
+		WineServerPath: execPrep.WineServerPath,
 		Box64Dir:       cfg.Box64Dir,
 	})
 	if err != nil {
@@ -766,10 +795,15 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	if err := os.MkdirAll(cfg.WinePrefixDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create wine prefix dir: %w", err)
 	}
-	if tmpDir := strings.TrimSpace(builtEnv.EnvMap["TMPDIR"]); tmpDir != "" {
-		if err := os.MkdirAll(tmpDir, 0o755); err != nil {
-			return nil, fmt.Errorf("create runtime tmp dir: %w", err)
-		}
+	fallbackTmp := filepath.Join(cfg.WinePrefixDir, "tmp")
+	resolvedTmp, usedFallbackTmp, tmpErr := EnsureWritableTempDir(builtEnv.EnvMap["TMPDIR"], fallbackTmp)
+	if tmpErr != nil {
+		return nil, fmt.Errorf("prepare runtime tmp dir: %w", tmpErr)
+	}
+	if usedFallbackTmp || builtEnv.EnvMap["TMPDIR"] != resolvedTmp {
+		s.logf("[BIONIC][TMPDIR] fallback from %q to writable sandbox dir %s", builtEnv.EnvMap["TMPDIR"], resolvedTmp)
+		builtEnv.EnvMap["TMPDIR"] = resolvedTmp
+		builtEnv.EnvSlice = upsertEnvVar(builtEnv.EnvSlice, "TMPDIR", resolvedTmp)
 	}
 
 	s.wineserverPID.Store(0)
@@ -793,7 +827,10 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	s.setActiveQueueTrace(queueTrace)
 	defer s.setActiveQueueTrace(nil)
 
-	wineserverBin := filepath.Join(cfg.WineRuntimeDir, "bin", "wineserver")
+	wineserverBin := execPrep.WineServerPath
+	if strings.TrimSpace(wineserverBin) == "" {
+		wineserverBin = filepath.Join(cfg.WineRuntimeDir, "bin", "wineserver")
+	}
 	s.cleanupStaleWineserver(ctx, wineserverBin, cfg.WinePrefixDir, builtEnv.EnvSlice)
 	s.cleanupStaleWineTmpDirs(builtEnv.EnvMap["TMPDIR"])
 	wsOutR, wsOutW := io.Pipe()
@@ -815,6 +852,12 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		_ = wsOutW.Close()
 		_ = wsErrW.Close()
 		wsStreamWG.Wait()
+		if diag := DiagnoseExecError(wineserverBin, err); diag != "" {
+			s.logf("[BIONIC][EXEC_DIAG] %s", diag)
+			if errors.Is(err, os.ErrPermission) {
+				return nil, fmt.Errorf("start wineserver (%s): %w", diag, err)
+			}
+		}
 		return nil, fmt.Errorf("start wineserver: %w", err)
 	}
 	if wsProc.PID() > 0 {
@@ -883,7 +926,21 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		peReport.HasDoorstopIni,
 		peReport.HasBepInExDir)
 
-	wineBin := filepath.Join(cfg.WineRuntimeDir, "bin", "wine")
+	wineBin := execPrep.WineLoaderPath
+	if strings.TrimSpace(wineBin) == "" {
+		wineBin = filepath.Join(cfg.WineRuntimeDir, "bin", "wine")
+	}
+	gameWorkDir := strings.TrimSpace(cfg.GameRootDir)
+	if gameWorkDir == "" && filepath.IsAbs(cfg.ExecutablePath) {
+		candidateDir := filepath.Dir(cfg.ExecutablePath)
+		if dirExists(candidateDir) {
+			gameWorkDir = candidateDir
+		}
+	}
+	gameArgs := make([]string, 0, 1+len(cfg.GameArgs))
+	gameArgs = append(gameArgs, cfg.ExecutablePath)
+	gameArgs = append(gameArgs, cfg.GameArgs...)
+
 	gameOutR, gameOutW := io.Pipe()
 	gameErrR, gameErrW := io.Pipe()
 	var gameStreamWG sync.WaitGroup
@@ -893,8 +950,8 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 
 	gameProc, err := s.Runner.Start(ctx, CommandSpec{
 		Path:   wineBin,
-		Args:   []string{cfg.ExecutablePath},
-		Dir:    cfg.GameRootDir,
+		Args:   gameArgs,
+		Dir:    gameWorkDir,
 		Env:    builtEnv.EnvSlice,
 		Stdout: gameOutW,
 		Stderr: gameErrW,
@@ -903,6 +960,12 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		_ = gameOutW.Close()
 		_ = gameErrW.Close()
 		gameStreamWG.Wait()
+		if diag := DiagnoseExecError(wineBin, err); diag != "" {
+			s.logf("[BIONIC][EXEC_DIAG] %s", diag)
+			if errors.Is(err, os.ErrPermission) {
+				return nil, fmt.Errorf("start game process (%s): %w", diag, err)
+			}
+		}
 		return nil, fmt.Errorf("start game process: %w", err)
 	}
 
@@ -1150,6 +1213,52 @@ func (s *Supervisor) triggerServerQueueFDDiag(sourceTag string) {
 				sourceTag, wsInfo.PID, wsInfo.OpenFDs, wsInfo.MaxOpenFiles)
 		}
 	})
+}
+
+func (s *Supervisor) startWaylandStubWithFallback(
+	ctx context.Context,
+	cfg SessionConfig,
+	logicalW, logicalH int,
+) (*WaylandStub, string, error) {
+	candidates := make([]string, 0, 4)
+	if strings.TrimSpace(cfg.WinePrefixDir) != "" {
+		candidates = append(candidates, filepath.Join(filepath.Clean(cfg.WinePrefixDir), ".xdg_runtime"))
+	}
+	if strings.TrimSpace(cfg.DisplaySocketPath) != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(filepath.Clean(cfg.DisplaySocketPath)), "wl"))
+	}
+	if strings.TrimSpace(cfg.WinePrefixDir) != "" {
+		parent := filepath.Dir(filepath.Clean(cfg.WinePrefixDir))
+		if parent != "" && parent != "." && parent != string(filepath.Separator) {
+			candidates = append(candidates, filepath.Join(parent, ".wl"))
+		}
+	}
+	candidates = dedupePreserveOrder(candidates)
+
+	var lastErr error
+	for _, dir := range candidates {
+		stub, err := StartWaylandStub(ctx, dir, DefaultWaylandDisplayName, logicalW, logicalH, func(e error) {
+			s.logf("[WAYLAND_STUB][WARN] %v", e)
+		})
+		if err == nil {
+			return stub, dir, nil
+		}
+		lastErr = err
+	}
+	return nil, "", lastErr
+}
+
+func upsertEnvVar(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out, prefix+value)
+	return out
 }
 
 func (s *Supervisor) logf(format string, args ...any) {

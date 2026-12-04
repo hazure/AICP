@@ -21,6 +21,8 @@ type BionicEnvOptions struct {
 	WaylandDisplay string
 	SelfLibDir     string
 	ExtraLibsDir   string
+	WineLoaderPath string
+	WineServerPath string
 }
 
 // DefaultAndroidVulkanLoaderPath is the Android Bionic system Vulkan loader library path.
@@ -39,6 +41,9 @@ func EnsureVulkanShimDir(shimDir, targetLib string) (string, error) {
 	}
 	if err := os.MkdirAll(cleanedDir, 0o755); err != nil {
 		return "", fmt.Errorf("create vulkan shim dir: %w", err)
+	}
+	if chmodErr := os.Chmod(cleanedDir, 0o755); chmodErr != nil {
+		return "", fmt.Errorf("chmod vulkan shim dir: %w", chmodErr)
 	}
 	linkPath := filepath.Join(cleanedDir, "libvulkan.so.1")
 	if info, err := os.Lstat(linkPath); err == nil {
@@ -109,11 +114,21 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 	wineDllAarch64 := filepath.Join(wineLibDir, "wine", "aarch64-windows")
 	wineDllBase := filepath.Join(wineLibDir, "wine")
 
-	ldPrefixes := make([]string, 0, 5)
+	useDACLayer := strings.EqualFold(strings.TrimSpace(opts.Session.DisplayBackend), DisplayBackendAHBDAC) &&
+		strings.TrimSpace(opts.Session.DACLayerDir) != ""
+	var dacLayerDir string
+	if useDACLayer {
+		dacLayerDir = filepath.Clean(opts.Session.DACLayerDir)
+	}
+
+	ldPrefixes := make([]string, 0, 6)
 	if shimDir := strings.TrimSpace(opts.VulkanShimDir); shimDir != "" {
 		ldPrefixes = append(ldPrefixes, filepath.Clean(shimDir))
 	}
 	ldPrefixes = append(ldPrefixes, wineLibDir, wineUnixLibDir)
+	if dacLayerDir != "" {
+		ldPrefixes = append(ldPrefixes, dacLayerDir)
+	}
 	if selfDir := strings.TrimSpace(opts.SelfLibDir); selfDir != "" {
 		ldPrefixes = append(ldPrefixes, filepath.Clean(selfDir))
 	}
@@ -125,10 +140,32 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 		ldPrefixes = append(ldPrefixes, filepath.Clean(extraLibsDir))
 	}
 
+	wineLoader := strings.TrimSpace(opts.WineLoaderPath)
+	if wineLoader == "" {
+		wineLoader = filepath.Join(wineBinDir, "wine")
+	} else {
+		wineLoader = filepath.Clean(wineLoader)
+	}
+	wineServer := strings.TrimSpace(opts.WineServerPath)
+	if wineServer == "" {
+		wineServer = filepath.Join(wineBinDir, "wineserver")
+	} else {
+		wineServer = filepath.Clean(wineServer)
+	}
+
+	dllPaths := []string{wineDllAarch64}
+	for _, optionalArch := range []string{"x86_64-windows", "i386-windows"} {
+		candidate := filepath.Join(wineDllBase, optionalArch)
+		if dirExists(candidate) {
+			dllPaths = append(dllPaths, candidate)
+		}
+	}
+	dllPaths = append(dllPaths, wineUnixLibDir, wineDllBase)
+
 	env["WINEPREFIX"] = prefixDir
-	env["WINELOADER"] = filepath.Join(wineBinDir, "wine")
-	env["WINESERVER"] = filepath.Join(wineBinDir, "wineserver")
-	env["WINEDLLPATH"] = strings.Join([]string{wineDllAarch64, wineDllBase}, string(os.PathListSeparator))
+	env["WINELOADER"] = wineLoader
+	env["WINESERVER"] = wineServer
+	env["WINEDLLPATH"] = prependUniquePaths(dllPaths, "")
 	env["WINEDATADIR"] = wineShareDir
 	env["WINEDLLOVERRIDES"] = "d3d11,dxgi=n,b;winepulse.drv,winealsa.drv=b"
 
@@ -166,11 +203,13 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 	case GpuDriverBionicTurnip, GpuDriverLavapipe:
 		if opts.GPU.ICDPath != "" {
 			env["VK_ICD_FILENAMES"] = opts.GPU.ICDPath
+			env["VK_DRIVER_FILES"] = opts.GPU.ICDPath
 		} else {
 			warnings = append(warnings, fmt.Sprintf("gpu driver %s selected without explicit ICD path", opts.GPU.DriverKind))
 		}
 	case GpuDriverAndroidSystemVulkan:
 		delete(env, "VK_ICD_FILENAMES")
+		delete(env, "VK_DRIVER_FILES")
 	}
 
 	if dxvkHUD := strings.TrimSpace(opts.DXVKHUD); dxvkHUD != "" {
@@ -198,12 +237,11 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 	if opts.Session.Height > 0 {
 		env[EnvDACHeight] = strconv.Itoa(opts.Session.Height)
 	}
-	if strings.EqualFold(strings.TrimSpace(opts.Session.DisplayBackend), DisplayBackendAHBDAC) &&
-		strings.TrimSpace(opts.Session.DACLayerDir) != "" {
-		layerDir := filepath.Clean(opts.Session.DACLayerDir)
+	if useDACLayer {
 		env[EnvDACEnable] = "1"
 		env[EnvVKInstanceLayers] = prependUniquePaths([]string{DefaultDACLayerName}, env[EnvVKInstanceLayers])
-		env[EnvVKLayerPath] = prependUniquePaths([]string{layerDir}, env[EnvVKLayerPath])
+		env[EnvVKLayerPath] = prependUniquePaths([]string{dacLayerDir}, env[EnvVKLayerPath])
+		env["VK_ADD_LAYER_PATH"] = prependUniquePaths([]string{dacLayerDir}, env["VK_ADD_LAYER_PATH"])
 	}
 
 	for k, v := range opts.Session.ExtraEnv {

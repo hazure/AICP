@@ -70,6 +70,7 @@ type SessionConfig struct {
 	WinePrefixDir         string            `json:"winePrefixDir"`
 	GameRootDir           string            `json:"gameRootDir,omitempty"`
 	ExecutablePath        string            `json:"executablePath,omitempty"`
+	GameArgs              []string          `json:"gameArgs,omitempty"`
 	DXVKDir               string            `json:"dxvkDir,omitempty"`
 	DXVKDLLs              []string          `json:"dxvkDlls,omitempty"`
 	Translator            string            `json:"translator,omitempty"`

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -177,12 +178,34 @@ func runInit(
 		probe = runtime.OSProbe{LookupEnv: lookupEnv}
 	}
 	gpu := runtime.ProbeGPU(probe, runtime.DefaultGpuProbeOptions(cfg.WineRuntimeDir))
+	execPrep := runtime.PrepareRuntimeExecutables(cfg)
+	var vulkanShimDir string
+	if strings.TrimSpace(cfg.WinePrefixDir) != "" {
+		candidateShim := filepath.Join(cfg.WinePrefixDir, ".aicl_vulkan_shim")
+		targetLib := strings.TrimSpace(gpu.SystemVulkanLib)
+		if targetLib == "" {
+			targetLib = runtime.DefaultAndroidVulkanLoaderPath
+		}
+		if _, shimErr := runtime.EnsureVulkanShimDir(candidateShim, targetLib); shimErr != nil {
+			emitter.Logf("[WARN] failed preparing vulkan shim dir %s: %v", candidateShim, shimErr)
+		} else {
+			vulkanShimDir = candidateShim
+		}
+	}
+	var selfLibDir string
+	if exePath, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exePath) != "" {
+		selfLibDir = filepath.Dir(exePath)
+	}
 	baseEnvMap := collectBaseEnv(lookupEnv)
 	builtEnv, err := runtime.BuildBox64Env(runtime.Box64EnvOptions{
-		Session:  cfg,
-		GPU:      gpu,
-		BaseEnv:  baseEnvMap,
-		Box64Dir: cfg.Box64Dir,
+		Session:        cfg,
+		GPU:            gpu,
+		BaseEnv:        baseEnvMap,
+		VulkanShimDir:  vulkanShimDir,
+		SelfLibDir:     selfLibDir,
+		WineLoaderPath: execPrep.WineLoaderPath,
+		WineServerPath: execPrep.WineServerPath,
+		Box64Dir:       cfg.Box64Dir,
 	})
 	if err != nil {
 		_ = emitter.EmitError("init", "ENV_BUILD_FAILED", err.Error(), "", nil)

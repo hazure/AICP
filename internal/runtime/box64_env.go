@@ -45,6 +45,8 @@ type Box64EnvOptions struct {
 	WaylandDisplay string
 	SelfLibDir     string
 	ExtraLibsDir   string
+	WineLoaderPath string
+	WineServerPath string
 	Box64Dir       string
 	Box64Overrides map[string]string
 }
@@ -87,6 +89,8 @@ func BuildBox64Env(opts Box64EnvOptions) (*BuiltBionicEnv, error) {
 		WaylandDisplay: opts.WaylandDisplay,
 		SelfLibDir:     opts.SelfLibDir,
 		ExtraLibsDir:   opts.ExtraLibsDir,
+		WineLoaderPath: opts.WineLoaderPath,
+		WineServerPath: opts.WineServerPath,
 	})
 	if err != nil {
 		return nil, err
@@ -113,19 +117,28 @@ func BuildBox64Env(opts Box64EnvOptions) (*BuiltBionicEnv, error) {
 	if box64Dir == "" {
 		box64Dir = strings.TrimSpace(opts.Session.Box64Dir)
 	}
+	if box64Dir == "" && opts.Session.ExtraEnv != nil {
+		box64Dir = strings.TrimSpace(opts.Session.ExtraEnv[EnvBox64Dir])
+	}
+	if box64Dir == "" && opts.BaseEnv != nil {
+		box64Dir = strings.TrimSpace(opts.BaseEnv[EnvBox64Dir])
+	}
 	if box64Dir != "" {
 		cleanedBox64 := filepath.Clean(box64Dir)
 		pathCandidates := []string{cleanedBox64}
 		if binSub := filepath.Join(cleanedBox64, "bin"); dirExists(binSub) {
 			pathCandidates = append(pathCandidates, binSub)
 		}
-		env["PATH"] = prependUniquePaths(pathCandidates, env["PATH"])
+		// Keep Wine's bin directory first in PATH while exposing Box64 executables.
+		env["PATH"] = prependUniquePaths(nil, env["PATH"]+string(os.PathListSeparator)+strings.Join(pathCandidates, string(os.PathListSeparator)))
 
 		ldCandidates := []string{cleanedBox64}
 		if libSub := filepath.Join(cleanedBox64, "lib"); dirExists(libSub) {
 			ldCandidates = append(ldCandidates, libSub)
 		}
-		env["LD_LIBRARY_PATH"] = prependUniquePaths(ldCandidates, env["LD_LIBRARY_PATH"])
+		// Keep VulkanShimDir + Wine lib dirs ahead of Box64 in LD_LIBRARY_PATH, while
+		// prioritizing Box64 directories inside BOX64_LD_LIBRARY_PATH.
+		env["LD_LIBRARY_PATH"] = prependUniquePaths(nil, env["LD_LIBRARY_PATH"]+string(os.PathListSeparator)+strings.Join(ldCandidates, string(os.PathListSeparator)))
 		env["BOX64_LD_LIBRARY_PATH"] = prependUniquePaths(ldCandidates, env["BOX64_LD_LIBRARY_PATH"])
 	}
 
@@ -163,6 +176,19 @@ func BuildBox64Env(opts Box64EnvOptions) (*BuiltBionicEnv, error) {
 			continue
 		}
 		env[trimmedKey] = v
+	}
+
+	// Bridge legacy layout setting aliases (BOX64_BIGBLOCK / BOX64_STRONGMEM) to canonical
+	// Box64 dynarec variables when canonical keys were not explicitly overridden in ExtraEnv.
+	if v, ok := lookupExtraEnvCaseInsensitive(opts.Session.ExtraEnv, "BOX64_BIGBLOCK"); ok &&
+		strings.TrimSpace(v) != "" &&
+		!hasExtraEnvKey(opts.Session.ExtraEnv, "BOX64_DYNAREC_BIGBLOCK") {
+		env["BOX64_DYNAREC_BIGBLOCK"] = strings.TrimSpace(v)
+	}
+	if v, ok := lookupExtraEnvCaseInsensitive(opts.Session.ExtraEnv, "BOX64_STRONGMEM"); ok &&
+		strings.TrimSpace(v) != "" &&
+		!hasExtraEnvKey(opts.Session.ExtraEnv, "BOX64_DYNAREC_STRONGMEM") {
+		env["BOX64_DYNAREC_STRONGMEM"] = strings.TrimSpace(v)
 	}
 
 	slice := make([]string, 0, len(env))
@@ -244,6 +270,13 @@ func PrepareBox64Launch(opts Box64EnvOptions) (*Box64LaunchPrep, error) {
 	if err := EnsureWinePrefixLayout(opts.Session.WinePrefixDir); err != nil {
 		return nil, err
 	}
+	prepExec := PrepareRuntimeExecutables(opts.Session)
+	if strings.TrimSpace(opts.WineLoaderPath) == "" && prepExec.WineLoaderPath != "" {
+		opts.WineLoaderPath = prepExec.WineLoaderPath
+	}
+	if strings.TrimSpace(opts.WineServerPath) == "" && prepExec.WineServerPath != "" {
+		opts.WineServerPath = prepExec.WineServerPath
+	}
 	box64Dir := strings.TrimSpace(opts.Box64Dir)
 	if box64Dir == "" {
 		box64Dir = strings.TrimSpace(opts.Session.Box64Dir)
@@ -273,15 +306,20 @@ func PrepareBox64Launch(opts Box64EnvOptions) (*Box64LaunchPrep, error) {
 }
 
 func hasExtraEnvKey(extra map[string]string, target string) bool {
+	_, ok := lookupExtraEnvCaseInsensitive(extra, target)
+	return ok
+}
+
+func lookupExtraEnvCaseInsensitive(extra map[string]string, target string) (string, bool) {
 	if len(extra) == 0 {
-		return false
+		return "", false
 	}
-	for k := range extra {
+	for k, v := range extra {
 		if strings.EqualFold(strings.TrimSpace(k), target) {
-			return true
+			return v, true
 		}
 	}
-	return false
+	return "", false
 }
 
 func dirExists(path string) bool {

@@ -256,7 +256,7 @@ func BuildComponentLayoutDescriptor(depsManifestPath string) (ComponentLayoutDes
 							Title:        "大代码块合并",
 							Description:  "提升连续指令块译码吞吐",
 							Icon:         "tune",
-							EnvKey:       "BOX64_BIGBLOCK",
+							EnvKey:       "BOX64_DYNAREC_BIGBLOCK",
 							DefaultValue: "1",
 						},
 						{
@@ -274,7 +274,7 @@ func BuildComponentLayoutDescriptor(depsManifestPath string) (ComponentLayoutDes
 							Title:        "内存模型严格度",
 							Description:  "控制多线程同步严格度（推荐 1）",
 							Icon:         "memory",
-							EnvKey:       "BOX64_STRONGMEM",
+							EnvKey:       "BOX64_DYNAREC_STRONGMEM",
 							DefaultValue: "1",
 							Options:      []string{"0", "1", "2"},
 						},

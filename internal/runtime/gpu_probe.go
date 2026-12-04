@@ -69,10 +69,12 @@ func DefaultGpuProbeOptions(runtimeDir string) GpuProbeOptions {
 		turnipICDs = append(turnipICDs,
 			filepath.Join(runtimeDir, "vulkan", "icd.d", "freedreno_icd.aarch64.json"),
 			filepath.Join(runtimeDir, "share", "vulkan", "icd.d", "freedreno_icd.aarch64.json"),
+			filepath.Join(runtimeDir, "etc", "vulkan", "icd.d", "freedreno_icd.aarch64.json"),
 		)
 		lavapipeICDs = append(lavapipeICDs,
 			filepath.Join(runtimeDir, "vulkan", "icd.d", "lvp_icd.aarch64.json"),
 			filepath.Join(runtimeDir, "share", "vulkan", "icd.d", "lvp_icd.aarch64.json"),
+			filepath.Join(runtimeDir, "etc", "vulkan", "icd.d", "lvp_icd.aarch64.json"),
 		)
 	}
 	return GpuProbeOptions{
