@@ -54,13 +54,13 @@
       "tolerant": true,
       "targetDir": "deps/mini-libs",
       "archiveName": "mini-libs.tar.gz",
-      "url": "https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/mini-libs.tar.gz",
+      "url": "https://github.com/hazure/AICP/releases/download/v0.1.0i-r15-a807a90/mini-libs.tar.gz",
       "mirrors": [
-        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/mini-libs.tar.gz",
-        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/wine-arm64-hangover-11.16/mini-libs.tar.gz"
+        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/v0.1.0i-r15-a807a90/mini-libs.tar.gz",
+        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/v0.1.0i-r15-a807a90/mini-libs.tar.gz"
       ],
-      "sha256": "de81afbdff502ee89568370aa7e35a849455b154a9151e4f4e82a38d78eff41f",
-      "sizeBytes": 67379128,
+      "sha256": "23c2cb788d4b0e037c54d2888311876a9cc2fa197e8b46fa1c895d8935e2a449",
+      "sizeBytes": 5111320,
       "expectedSha256Status": "verified_published_release",
       "expectedOutputs": [
         "lib/ld-linux-aarch64.so.1",
@@ -71,7 +71,7 @@
         "lib/libvulkan_freedreno.so",
         "bin/Xvfb"
       ],
-      "notes": "Aligned with AICL bundled mini-libs.tar.gz (r8h28-turnip-lvp-vulkan-trixie): Debian Trixie Turnip/Lavapipe Vulkan ICDs, Xvfb, and core shared libraries."
+      "notes": "Aligned with AICL bundled mini-libs.tar.gz (r8h28-turnip-lvp-vulkan-trixie) and migrated to release v0.1.0i-r15-a807a90."
     },
     {
       "id": "bionic_wine",
@@ -82,14 +82,14 @@
       "tolerant": true,
       "targetDir": "deps/bionic_wine",
       "archiveName": "wine-bionic-arm64.tar.gz",
-      "url": "https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/wine-bionic-arm64.tar.gz",
+      "url": "https://github.com/hazure/AICP/releases/download/v0.1.0i-r15-a807a90/wine-bionic-arm64.tar.gz",
       "mirrors": [
-        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/wine-bionic-arm64.tar.gz",
-        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/wine-bionic-arm64.tar.gz"
+        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/v0.1.0i-r15-a807a90/wine-bionic-arm64.tar.gz",
+        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/v0.1.0i-r15-a807a90/wine-bionic-arm64.tar.gz"
       ],
       "sha256": "09aa17c8af4198be486d1a8fa70cd99d98245c7b095947cd8c9ebf1733dbeba1",
       "sizeBytes": 184451793,
-      "expectedSha256Status": "verified_published_prerelease",
+      "expectedSha256Status": "verified_published_release",
       "expectedOutputs": [
         "bin/wine",
         "bin/wineserver",
@@ -100,15 +100,15 @@
         "ciWorkflow": ".github/workflows/build-wine-bionic-arm64.yml",
         "ciRunUrl": "https://github.com/hazure/AICP/actions/runs/47043381881",
         "ciArtifactName": "aicp-bionic-arm64-bundle",
-        "releaseTag": "wine-bionic-arm64-the412-v19-r14",
-        "releaseUrl": "https://github.com/hazure/AICP/releases/tag/wine-bionic-arm64-the412-v19-r14",
+        "releaseTag": "v0.1.0i-r15-a807a90",
+        "releaseUrl": "https://github.com/hazure/AICP/releases/tag/v0.1.0i-r15-a807a90",
         "upstreamUrl": "https://github.com/The412Banner/winlator-contents/releases/download/bionic-layers-20261129-v19/proton-11.0-3-arm64ec.wcp",
         "upstreamSha256": "bebf3122330d0df9ab98da3b9c79a9a5ac6af186e3e34f2fbc6e9f68eb4b0e04",
         "upstreamSizeBytes": 117664240,
         "elfInterpreterVerified": "/system/bin/linker64",
         "ndkVersion": "r27c"
       },
-      "notes": "Verified pure Android Bionic ARM64EC Wine runtime (The412Banner v19 with 39-bit Android kernel ARM64EC fix) repacked to root layout via CI run 47043381881 and published as Pre-Release wine-bionic-arm64-the412-v19-r14."
+      "notes": "Verified pure Android Bionic ARM64EC Wine runtime (The412Banner v19 with 39-bit Android kernel ARM64EC fix) repacked to root layout via CI run 47043381881 and published under release v0.1.0i-r15-a807a90."
     },
     {
       "id": "dac_layer",
@@ -119,14 +119,14 @@
       "tolerant": true,
       "targetDir": "deps/dac_layer",
       "archiveName": "aicl-dac-arm64.tar.gz",
-      "url": "https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/aicl-dac-arm64.tar.gz",
+      "url": "https://github.com/hazure/AICP/releases/download/v0.1.0i-r15-a807a90/aicl-dac-arm64.tar.gz",
       "mirrors": [
-        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/aicl-dac-arm64.tar.gz",
-        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/wine-bionic-arm64-the412-v19-r14/aicl-dac-arm64.tar.gz"
+        "https://ghfast.top/https://github.com/hazure/AICP/releases/download/v0.1.0i-r15-a807a90/aicl-dac-arm64.tar.gz",
+        "https://gh-proxy.com/https://github.com/hazure/AICP/releases/download/v0.1.0i-r15-a807a90/aicl-dac-arm64.tar.gz"
       ],
       "sha256": "3fc5f15fd7879cbf5bdbe07d219d91cccc89b1d1b929bb6dcdbb0285a313e8e0",
       "sizeBytes": 11296,
-      "expectedSha256Status": "verified_published_prerelease",
+      "expectedSha256Status": "verified_published_release",
       "extractBasenames": [
         "libaicl_dac.so",
         "libVkLayer_aicl_dac.so",
@@ -141,12 +141,12 @@
         "ciWorkflow": ".github/workflows/build-wine-bionic-arm64.yml",
         "ciRunUrl": "https://github.com/hazure/AICP/actions/runs/47043381881",
         "ciArtifactName": "aicp-bionic-arm64-bundle",
-        "releaseTag": "wine-bionic-arm64-the412-v19-r14",
-        "releaseUrl": "https://github.com/hazure/AICP/releases/tag/wine-bionic-arm64-the412-v19-r14",
+        "releaseTag": "v0.1.0i-r15-a807a90",
+        "releaseUrl": "https://github.com/hazure/AICP/releases/tag/v0.1.0i-r15-a807a90",
         "ndkVersion": "r27c",
         "apiLevel": 28
       },
-      "notes": "Verified Android NDK r27c API 28 Vulkan Implicit Layer archive built via CI run 47043381881 and published as Pre-Release wine-bionic-arm64-the412-v19-r14."
+      "notes": "Verified Android NDK r27c API 28 Vulkan Implicit Layer archive built via CI run 47043381881 and published under release v0.1.0i-r15-a807a90."
     },
     {
       "id": "box64",
