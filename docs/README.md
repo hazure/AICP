@@ -33,7 +33,7 @@
   - [动态哈希散列表同步](bypass/hash-sync.md)：基于 Go 引擎（`internal/compat` 与 `internal/modules/shasync`）并行原子同步 `_sha.txt`，恢复原生校验器合规状态。
 - **架构、性能与运行环境指南**：
   - [Go 微内核架构设计](ARCHITECTURE.md)：分层架构、插件注册表、拓扑调度与 `--json` / `[PROGRESS]` 契约。
-  - [FEX + Wine + DXVK 依赖与调度指南](FEX_DEPENDENCIES.md)：ARM64 运行时依赖清单、手动 CI 构建与环境变量注入说明。
+  - Box64 + Wine + DXVK 运行时依赖清单：详见 `configs/deps_manifest.json` 与 `.github/workflows/build-wine-bionic-arm64.yml`。
   - [v8 性能基准与压测报告](perf/r4-v8-benchmark.md)：`sync.Pool` 流式 I/O、并发加速与交叉编译产物体积基准数据。
   - [多编译器构建指南](guide/compiler.md)：提供 Clang、GCC 与 MSVC 三套原生启动桩编译流水线。
 - **法律声明与维护者原则**：

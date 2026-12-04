@@ -7,7 +7,6 @@ REPO_ROOT="${AICP_REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd -P)}"
 MANIFEST_PATH="${AICP_DEPS_MANIFEST:-${REPO_ROOT}/configs/deps_manifest.json}"
 
 ONLY_FILTER=""
-DOWNLOAD_ROOTFS="0"
 DRY_RUN="0"
 JSON_MODE="0"
 MIRROR_PREFIX="${AICP_GITHUB_MIRROR:-}"
@@ -18,11 +17,10 @@ usage() {
 Usage: scripts/fetch_deps.sh [options]
 
 Options:
-  --only <ids>         Comma-separated dependency IDs to process (e.g. dxvk,wine,fex)
+  --only <ids>         Comma-separated dependency IDs to process (e.g. dxvk,bionic_wine,box64)
   --manifest <path>    Override path to deps_manifest.json
   --mirror <prefix>    Prepend a GitHub download mirror prefix (e.g. https://ghfast.top/)
   --mirror-first       Try mirror URLs before official URL
-  --download-rootfs    Opt in to downloading the large FEX Linux SquashFS rootfs
   --dry-run            Validate manifest and show planned actions without downloading
   --json               Emit single-line structured JSON summary to stdout (logs stay on stderr)
   -h, --help           Show this help message
@@ -48,10 +46,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --mirror-first)
       MIRROR_FIRST="1"
-      shift
-      ;;
-    --download-rootfs)
-      DOWNLOAD_ROOTFS="1"
       shift
       ;;
     --dry-run)
@@ -89,7 +83,6 @@ fi
 export AICP_FETCH_REPO_ROOT="$REPO_ROOT"
 export AICP_FETCH_MANIFEST="$MANIFEST_PATH"
 export AICP_FETCH_ONLY="$ONLY_FILTER"
-export AICP_FETCH_ROOTFS="$DOWNLOAD_ROOTFS"
 export AICP_FETCH_DRY_RUN="$DRY_RUN"
 export AICP_FETCH_JSON="$JSON_MODE"
 export AICP_FETCH_MIRROR_PREFIX="$MIRROR_PREFIX"
@@ -425,7 +418,6 @@ def main() -> int:
     manifest_path = pathlib.Path(os.environ["AICP_FETCH_MANIFEST"]).resolve()
     only_raw = os.environ.get("AICP_FETCH_ONLY", "").strip()
     only_ids = {x.strip() for x in only_raw.split(",") if x.strip()} if only_raw else set()
-    download_rootfs = os.environ.get("AICP_FETCH_ROOTFS", "0") == "1"
     dry_run = os.environ.get("AICP_FETCH_DRY_RUN", "0") == "1"
     json_mode = os.environ.get("AICP_FETCH_JSON", "0") == "1"
     mirror_prefix = os.environ.get("AICP_FETCH_MIRROR_PREFIX", "").strip()
@@ -454,7 +446,7 @@ def main() -> int:
         archive_path = (target_dir / archive_name) if dep.get("kind") == "metadata_index" else (cache_dir / archive_name)
 
         already_ok, existing_files = verify_existing_outputs(dep, target_dir, archive_path, repo_root)
-        if already_ok and not (dep_id == "fex" and download_rootfs):
+        if already_ok:
             log_info(f"[{dep_id}] Already verified on disk; skipping download (idempotent)")
             results.append({
                 "id": dep_id,
@@ -581,26 +573,6 @@ def main() -> int:
                 "sizeBytes": archive_path.stat().st_size,
                 "sha256": archive_sha,
             }]
-            if dep_id == "fex" and download_rootfs:
-                large = dep.get("optionalLargeAsset", {})
-                if large.get("url"):
-                    large_dest = target_dir / large["archiveName"]
-                    l_urls = build_candidate_urls(large["url"], [], mirror_prefix, mirror_first)
-                    l_ok, l_url, l_err = download_with_fallback(l_urls, large_dest, "", connect_timeout, max(max_time, 600), retries)
-                    if l_ok:
-                        entry_res["largeRootfs"] = {
-                            "status": "fetched",
-                            "file": str(large_dest.relative_to(repo_root)),
-                            "sizeBytes": large_dest.stat().st_size,
-                            "sha256": sha256_file(large_dest),
-                            "usedUrl": l_url,
-                        }
-                    else:
-                        log_warn(f"[{dep_id}] Optional large rootfs deferred: {l_err}")
-                        entry_res["largeRootfs"] = {"status": "tolerant_deferred", "error": l_err}
-            elif dep_id == "fex":
-                log_info("[fex] RootFS metadata index cached; skipping ~501 MiB Ubuntu_24_04.sqsh download unless --download-rootfs is passed")
-                entry_res["largeRootfs"] = {"status": "skipped_opt_in", "archiveName": dep.get("optionalLargeAsset", {}).get("archiveName", "")}
 
         results.append(entry_res)
 

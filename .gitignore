@@ -32,7 +32,7 @@ coverage.out
 AGENTS/
 .agents/
 
-# External FEX / Wine / Proton / DXVK runtime dependencies (never commit binaries)
+# External Box64 / Wine / Proton / DXVK runtime dependencies (never commit binaries)
 deps/**
 !deps/
 !deps/*/

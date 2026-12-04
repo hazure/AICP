@@ -174,7 +174,7 @@ var crashLogcatKeywords = []string{
 	"#04",
 	"pc ",
 	"ntdll",
-	"fex",
+	"box64",
 	"wine",
 	"DEBUG",
 }

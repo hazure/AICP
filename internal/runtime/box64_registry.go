@@ -9,10 +9,7 @@ import (
 )
 
 const (
-	fexRegSectionAMD64        = `Software\\Microsoft\\Wow64\\amd64`
-	fexRegSectionX86          = `Software\\Microsoft\\Wow64\\x86`
-	fexDefaultAMD64DLL        = "libarm64ecfex.dll"
-	fexDefaultX86DLL          = "libwow64fex.dll"
+	wow64RegSectionX86        = `Software\\Microsoft\\Wow64\\x86`
 	box64DefaultX86DLL        = "wowbox64.dll"
 	waylandRegSectionDrivers  = `Software\\Wine\\Drivers`
 	waylandRegKeyGraphics     = "Graphics"
@@ -20,22 +17,10 @@ const (
 	wineRegFileHeaderVersion2 = "WINE REGISTRY Version 2"
 )
 
-// EnsureFEXRegistry idempotently ensures `<winePrefix>/system.reg` declares the
-// ARM64EC (`amd64`) and WoW64 (`x86`) FEX emulator DLL defaults under
-// `[Software\\Microsoft\\Wow64\\amd64]` and `[Software\\Microsoft\\Wow64\\x86]`.
-// Existing file formatting (LF vs CRLF) and permissions are preserved via atomic write.
-func EnsureFEXRegistry(winePrefix string) (bool, error) {
-	return ensureWow64Registry(winePrefix, fexDefaultAMD64DLL, fexDefaultX86DLL, ".fex.tmp")
-}
-
 // EnsureBox64Registry idempotently ensures `<winePrefix>/system.reg` declares
-// `wowbox64.dll` under `[Software\\Microsoft\\Wow64\\x86]` (preserving ARM64EC
-// `libarm64ecfex.dll` under `amd64`). Existing formatting and permissions are preserved atomically.
+// `wowbox64.dll` under `[Software\\Microsoft\\Wow64\\x86]`.
+// Existing formatting (LF vs CRLF) and permissions are preserved via atomic write.
 func EnsureBox64Registry(winePrefix string) (bool, error) {
-	return ensureWow64Registry(winePrefix, fexDefaultAMD64DLL, box64DefaultX86DLL, ".box64.tmp")
-}
-
-func ensureWow64Registry(winePrefix, amd64DLL, x86DLL, tmpSuffix string) (bool, error) {
 	cleaned := strings.TrimSpace(winePrefix)
 	if cleaned == "" {
 		return false, errors.New("winePrefix is required")
@@ -65,10 +50,8 @@ func ensureWow64Registry(winePrefix, amd64DLL, x86DLL, tmpSuffix string) (bool, 
 	normalized := strings.ReplaceAll(origContent, "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
 
-	var changed1, changed2 bool
-	lines, changed1 = upsertWineRegDefaultValue(lines, fexRegSectionAMD64, amd64DLL)
-	lines, changed2 = upsertWineRegDefaultValue(lines, fexRegSectionX86, x86DLL)
-	if !changed1 && !changed2 {
+	lines, changed := upsertWineRegDefaultValue(lines, wow64RegSectionX86, box64DefaultX86DLL)
+	if !changed {
 		return false, nil
 	}
 
@@ -77,7 +60,7 @@ func ensureWow64Registry(winePrefix, amd64DLL, x86DLL, tmpSuffix string) (bool, 
 		out += lineEnding
 	}
 
-	tmpPath := regPath + tmpSuffix
+	tmpPath := regPath + ".box64.tmp"
 	if err := os.WriteFile(tmpPath, []byte(out), info.Mode().Perm()); err != nil {
 		return false, fmt.Errorf("write temp system.reg: %w", err)
 	}

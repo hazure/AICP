@@ -24,7 +24,7 @@ on:
         required: false
         default: "wine-11.16"
       enable_arm64ec:
-        description: "Enable ARM64EC / WoW64 FEX module support"
+        description: "Enable ARM64EC / WoW64 Box64 module support"
         required: false
         default: "true"
 

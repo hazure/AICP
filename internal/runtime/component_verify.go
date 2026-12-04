@@ -220,8 +220,6 @@ func baseDirsForComponentID(id string, cfg SessionConfig) []string {
 		return nonEmptyDirs(cfg.WineRuntimeDir)
 	case "dac_layer", "dac":
 		return nonEmptyDirs(cfg.DACLayerDir)
-	case "fex", "wine-fex-dlls":
-		return nonEmptyDirs(cfg.FEXRootFS)
 	case "game":
 		return nonEmptyDirs(cfg.GameRootDir)
 	default:

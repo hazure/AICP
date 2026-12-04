@@ -12,31 +12,31 @@ import (
 )
 
 const (
-	// DefaultDepsRoot is the relative dependency root containing fex/, wine/, and dxvk/.
+	// DefaultDepsRoot is the relative dependency root containing box64/, bionic_wine/, and dxvk/.
 	DefaultDepsRoot = "deps"
 	// DefaultDXVKSubDir is the soft-coded template pointing at extracted DXVK DLLs.
 	DefaultDXVKSubDir = "${DEPS_ROOT}/dxvk"
 )
 
 var (
-	// ErrMissingFEXRootFS indicates FEX_ROOTFS was not configured when path readiness validation is requested.
-	ErrMissingFEXRootFS = errors.New("FEX_ROOTFS is not configured")
-	// ErrFEXRootFSNotFound indicates the resolved FEX_ROOTFS target does not exist on disk.
-	ErrFEXRootFSNotFound = errors.New("FEX_ROOTFS path not found")
+	// ErrMissingBox64Dir indicates BOX64_DIR was not configured when path readiness validation is requested.
+	ErrMissingBox64Dir = errors.New("BOX64_DIR is not configured")
+	// ErrBox64DirNotFound indicates the resolved BOX64_DIR target does not exist on disk.
+	ErrBox64DirNotFound = errors.New("BOX64_DIR path not found")
 )
 
-// RuntimeEnvConfig declares soft-coded FEX-Emu, Wine/Proton, and DXVK environment settings.
+// RuntimeEnvConfig declares soft-coded Box64, Wine/Proton, and DXVK environment settings.
 // Relative paths resolve against BaseDir (or stay relative to repo/app root when BaseDir is empty),
 // avoiding hardcoded host paths across Termux ARM64 and Wine/Windows builds.
 type RuntimeEnvConfig struct {
-	BaseDir                string            `json:"baseDir,omitempty"`
-	DepsRoot               string            `json:"depsRoot,omitempty"`
-	FEXRootFS              string            `json:"fexRootfs,omitempty"`
-	FEXX87ReducedPrecision *bool             `json:"fexX87ReducedPrecision,omitempty"`
-	WinePrefix             string            `json:"winePrefix,omitempty"`
-	WineDLLOverrides       string            `json:"wineDllOverrides,omitempty"`
-	DXVKDir                string            `json:"dxvkDir,omitempty"`
-	Env                    map[string]string `json:"env,omitempty"`
+	BaseDir          string            `json:"baseDir,omitempty"`
+	DepsRoot         string            `json:"depsRoot,omitempty"`
+	Box64Dir         string            `json:"box64Dir,omitempty"`
+	Box64Dynarec     *bool             `json:"box64Dynarec,omitempty"`
+	WinePrefix       string            `json:"winePrefix,omitempty"`
+	WineDLLOverrides string            `json:"wineDllOverrides,omitempty"`
+	DXVKDir          string            `json:"dxvkDir,omitempty"`
+	Env              map[string]string `json:"env,omitempty"`
 }
 
 // BuildEnvOptions customizes template expansion, path validation, and parent environment merging.
@@ -56,7 +56,7 @@ type ReadinessCheck struct {
 	Detail string `json:"detail,omitempty"`
 }
 
-// RuntimeReadinessReport summarizes resolved FEX/Wine/DXVK paths and on-disk availability.
+// RuntimeReadinessReport summarizes resolved Box64/Wine/DXVK paths and on-disk availability.
 type RuntimeReadinessReport struct {
 	Ready       bool              `json:"ready"`
 	Checks      []ReadinessCheck  `json:"checks"`
@@ -73,14 +73,14 @@ func DefaultRuntimeEnvConfig() RuntimeEnvConfig {
 	}
 }
 
-// BuildEnv resolves declared FEX/Wine/DXVK configuration into sorted `KEY=VALUE` pairs.
+// BuildEnv resolves declared Box64/Wine/DXVK configuration into sorted `KEY=VALUE` pairs.
 // Missing optional files on disk do not error unless ValidatePaths is enabled via BuildEnvWithOptions.
 func (r RuntimeEnvConfig) BuildEnv() ([]string, error) {
 	return r.BuildEnvWithOptions(BuildEnvOptions{})
 }
 
 // BuildEnvWithOptions resolves path templates, merges optional parent environment slices,
-// and optionally enforces that FEX_ROOTFS and referenced runtime directories exist on disk.
+// and optionally enforces that BOX64_DIR and referenced runtime directories exist on disk.
 func (r RuntimeEnvConfig) BuildEnvWithOptions(opts BuildEnvOptions) ([]string, error) {
 	resolvedMap, _, err := r.resolveAll(opts)
 	if err != nil {
@@ -121,13 +121,13 @@ func (r RuntimeEnvConfig) ValidateReadiness(opts BuildEnvOptions) (RuntimeReadin
 	var missing []string
 	for _, p := range paths {
 		if strings.TrimSpace(p.Path) == "" {
-			if p.Key == "FEX_ROOTFS" {
+			if p.Key == "BOX64_DIR" {
 				missing = append(missing, p.Key)
 				checks = append(checks, ReadinessCheck{
 					Key:    p.Key,
 					Path:   "",
 					Exists: false,
-					Detail: ErrMissingFEXRootFS.Error(),
+					Detail: ErrMissingBox64Dir.Error(),
 				})
 			}
 			continue
@@ -200,18 +200,18 @@ func (r RuntimeEnvConfig) resolveAll(opts BuildEnvOptions) (map[string]string, [
 		return nil, nil, err
 	}
 	if opts.ValidatePaths {
-		fexPath := strings.TrimSpace(resolvedMap["FEX_ROOTFS"])
-		if fexPath == "" {
-			return nil, nil, ErrMissingFEXRootFS
+		box64Path := strings.TrimSpace(resolvedMap["BOX64_DIR"])
+		if box64Path == "" {
+			return nil, nil, ErrMissingBox64Dir
 		}
-		if _, statErr := os.Stat(fexPath); statErr != nil {
+		if _, statErr := os.Stat(box64Path); statErr != nil {
 			if errors.Is(statErr, os.ErrNotExist) {
-				return nil, nil, fmt.Errorf("%w: %q", ErrFEXRootFSNotFound, fexPath)
+				return nil, nil, fmt.Errorf("%w: %q", ErrBox64DirNotFound, box64Path)
 			}
-			return nil, nil, fmt.Errorf("stat FEX_ROOTFS %q: %w", fexPath, statErr)
+			return nil, nil, fmt.Errorf("stat BOX64_DIR %q: %w", box64Path, statErr)
 		}
 		for _, p := range probes {
-			if !p.Required || p.Key == "FEX_ROOTFS" || strings.TrimSpace(p.Path) == "" {
+			if !p.Required || p.Key == "BOX64_DIR" || strings.TrimSpace(p.Path) == "" {
 				continue
 			}
 			if _, statErr := os.Stat(p.Path); statErr != nil {
@@ -268,22 +268,22 @@ func (r RuntimeEnvConfig) resolvePathsOnly(opts BuildEnvOptions) (map[string]str
 		{Key: "DXVK_DIR", Path: dxvkDir, Required: strings.Contains(strings.ToLower(r.WineDLLOverrides), "d3d11") || strings.Contains(strings.ToLower(r.WineDLLOverrides), "dxgi")},
 	}
 
-	var fexRootFS string
-	if strings.TrimSpace(r.FEXRootFS) != "" {
-		fexRootFS, err = resolveRuntimePath(baseDir, r.FEXRootFS, vars)
+	var box64Dir string
+	if strings.TrimSpace(r.Box64Dir) != "" {
+		box64Dir, err = resolveRuntimePath(baseDir, r.Box64Dir, vars)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolve FEX_ROOTFS: %w", err)
+			return nil, nil, fmt.Errorf("resolve BOX64_DIR: %w", err)
 		}
-		vars["FEX_ROOTFS"] = fexRootFS
-		resolved["FEX_ROOTFS"] = fexRootFS
+		vars["BOX64_DIR"] = box64Dir
+		resolved["BOX64_DIR"] = box64Dir
 	}
-	probes = append(probes, pathProbe{Key: "FEX_ROOTFS", Path: fexRootFS, Required: true})
+	probes = append(probes, pathProbe{Key: "BOX64_DIR", Path: box64Dir, Required: true})
 
-	if r.FEXX87ReducedPrecision != nil {
-		if *r.FEXX87ReducedPrecision {
-			resolved["FEX_X87REDUCEDPRECISION"] = "1"
+	if r.Box64Dynarec != nil {
+		if *r.Box64Dynarec {
+			resolved["BOX64_DYNAREC"] = "1"
 		} else {
-			resolved["FEX_X87REDUCEDPRECISION"] = "0"
+			resolved["BOX64_DYNAREC"] = "0"
 		}
 	}
 
@@ -343,7 +343,7 @@ func appendOrReplaceProbe(probes []pathProbe, key, pathVal string) []pathProbe {
 			return probes
 		}
 	}
-	return append(probes, pathProbe{Key: key, Path: pathVal, Required: strings.EqualFold(key, "FEX_ROOTFS")})
+	return append(probes, pathProbe{Key: key, Path: pathVal, Required: strings.EqualFold(key, "BOX64_DIR")})
 }
 
 func resolveRuntimePath(baseDir, raw string, vars map[string]string) (string, error) {
@@ -402,7 +402,7 @@ func expandTemplateVars(raw string, vars map[string]string) (string, error) {
 
 func isPathRuntimeEnvKey(key string) bool {
 	switch strings.ToUpper(strings.TrimSpace(key)) {
-	case "FEX_ROOTFS", "WINEPREFIX", "WINE_ROOT", "PROTON_PATH", "DXVK_STATE_CACHE_PATH", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME":
+	case "BOX64_DIR", "AICR_BOX64_DIR", "WINEPREFIX", "WINE_ROOT", "PROTON_PATH", "DXVK_STATE_CACHE_PATH", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME":
 		return true
 	default:
 		return false
@@ -416,12 +416,12 @@ func mergeRuntimeEnvConfig(dst *RuntimeEnvConfig, src RuntimeEnvConfig) {
 	if strings.TrimSpace(src.DepsRoot) != "" {
 		dst.DepsRoot = strings.TrimSpace(src.DepsRoot)
 	}
-	if strings.TrimSpace(src.FEXRootFS) != "" {
-		dst.FEXRootFS = strings.TrimSpace(src.FEXRootFS)
+	if strings.TrimSpace(src.Box64Dir) != "" {
+		dst.Box64Dir = strings.TrimSpace(src.Box64Dir)
 	}
-	if src.FEXX87ReducedPrecision != nil {
-		v := *src.FEXX87ReducedPrecision
-		dst.FEXX87ReducedPrecision = &v
+	if src.Box64Dynarec != nil {
+		v := *src.Box64Dynarec
+		dst.Box64Dynarec = &v
 	}
 	if strings.TrimSpace(src.WinePrefix) != "" {
 		dst.WinePrefix = strings.TrimSpace(src.WinePrefix)
@@ -452,15 +452,15 @@ func applyRuntimeEnvOverrides(dst *RuntimeEnvConfig, prefix string, lookup func(
 	applyStr([]string{prefix + "RUNTIME_BASE_DIR"}, &dst.BaseDir)
 	applyStr([]string{prefix + "DEPS_ROOT"}, &dst.DepsRoot)
 	applyStr([]string{prefix + "DXVK_DIR"}, &dst.DXVKDir)
-	applyStr([]string{"FEX_ROOTFS", prefix + "FEX_ROOTFS"}, &dst.FEXRootFS)
+	applyStr([]string{"BOX64_DIR", "AICR_BOX64_DIR", prefix + "BOX64_DIR"}, &dst.Box64Dir)
 	applyStr([]string{"WINEPREFIX", prefix + "WINEPREFIX"}, &dst.WinePrefix)
 	applyStr([]string{"WINEDLLOVERRIDES", prefix + "WINEDLLOVERRIDES"}, &dst.WineDLLOverrides)
 
-	for _, key := range []string{"FEX_X87REDUCEDPRECISION", prefix + "FEX_X87REDUCEDPRECISION"} {
+	for _, key := range []string{"BOX64_DYNAREC", prefix + "BOX64_DYNAREC"} {
 		if raw, ok := lookup(key); ok && strings.TrimSpace(raw) != "" {
 			if parsed, err := parseEnvBool(strings.TrimSpace(raw)); err == nil {
 				v := parsed
-				dst.FEXX87ReducedPrecision = &v
+				dst.Box64Dynarec = &v
 			}
 		}
 	}

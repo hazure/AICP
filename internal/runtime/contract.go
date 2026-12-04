@@ -72,7 +72,6 @@ type SessionConfig struct {
 	ExecutablePath        string            `json:"executablePath,omitempty"`
 	DXVKDir               string            `json:"dxvkDir,omitempty"`
 	DXVKDLLs              []string          `json:"dxvkDlls,omitempty"`
-	FEXRootFS             string            `json:"fexRootfs,omitempty"`
 	Translator            string            `json:"translator,omitempty"`
 	Box64Dir              string            `json:"box64Dir,omitempty"`
 	ComponentManifestPath string            `json:"componentManifestPath,omitempty"`

@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// BionicEnvOptions configures environment construction for Bionic Wine + FEX + DAC.
+// BionicEnvOptions configures environment construction for Bionic Wine + Box64 + DAC.
 type BionicEnvOptions struct {
 	Session        SessionConfig
 	GPU            GpuProbeResult
@@ -67,7 +67,7 @@ type BuiltBionicEnv struct {
 	DisplayCleared bool              `json:"displayCleared"`
 }
 
-// BuildBionicEnv builds a pure Bionic Wine + FEX + DAC environment, completely stripping
+// BuildBionicEnv builds a pure Bionic Wine + Box64 + DAC environment, completely stripping
 // any legacy proot, mini-libs, or glibc variables/path segments.
 func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 	if strings.TrimSpace(opts.Session.WineRuntimeDir) == "" {
@@ -160,13 +160,7 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 		env["WAYLAND_DISPLAY"] = wlDisp
 	}
 
-	env["FEX_TSOENABLED"] = "1"
-	env["FEX_X87REDUCEDPRECISION"] = "1"
-	env["HODLL"] = "libwow64fex.dll"
-	env["HODLL64"] = "libarm64ecfex.dll"
-	if strings.TrimSpace(opts.Session.FEXRootFS) != "" {
-		env["FEX_ROOTFS"] = filepath.Clean(opts.Session.FEXRootFS)
-	}
+	env["HODLL"] = box64DefaultX86DLL
 
 	switch opts.GPU.DriverKind {
 	case GpuDriverBionicTurnip, GpuDriverLavapipe:
@@ -253,11 +247,11 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 
 func isStrippedLegacyEnvKey(key string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(key))
-	if strings.HasPrefix(upper, "PROOT_") {
+	if strings.HasPrefix(upper, "PROOT_") || strings.HasPrefix(upper, "FEX_") {
 		return true
 	}
 	switch upper {
-	case "DISPLAY", "LD_PRELOAD", "GLIBC_TUNABLES", "GCONV_PATH", "FEX_ROOTFS":
+	case "DISPLAY", "LD_PRELOAD", "GLIBC_TUNABLES", "GCONV_PATH", "HODLL64":
 		return true
 	default:
 		return false

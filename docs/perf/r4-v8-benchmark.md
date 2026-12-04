@@ -56,10 +56,10 @@ go test -run='^$' -bench=. -benchmem ./internal/patcher/...
 1. **构建体积与 `-trimpath` 优化**：
    - `make build` (`CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o aicp ./cmd/aicp`)：`4,063,526 bytes`（`ls -lh`: `3.9M`）
    - `make build-windows` (`GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o aicp.exe ./cmd/aicp`)：`4,018,176 bytes`（`ls -lh`: `3.9M`，约 `3.83 MiB`）
-   - 经全仓库审计（`grep -rn "func init()" cmd internal`），`cmd` 与 `internal` 维持 **0 个 `func init()`**，消除进程启动期无关静态分配，有利于降低 FEX + Wine 翻译层冷启动开销；`-trimpath` 同步移除构建机宿主机目录前缀泄露，体积与可复现性达到最佳平衡。
+   - 经全仓库审计（`grep -rn "func init()" cmd internal`），`cmd` 与 `internal` 维持 **0 个 `func init()`**，消除进程启动期无关静态分配，有利于降低 Box64 + Wine 翻译层冷启动开销；`-trimpath` 同步移除构建机宿主机目录前缀泄露，体积与可复现性达到最佳平衡。
 2. **UPX 压缩评估**：
    - `Makefile` 已提供可选 `make build-windows-upx` 目标（检测到 `upx` 时执行 `upx --best --lzma aicp.exe`，未安装时优雅保留标准 stripped 产物）。
-   - 当前 Termux宿主机环境未安装 `upx`（`upx not installed`）。同时工程评估结论：**不建议对交付 AICL 的默认 `aicp.exe` 强制启用 UPX**——在 Android `FEX + Wine` 下，UPX 运行时自解压会显著抬高动态页重分配与指令缓存热身耗时，甚至触发 Wine / 安全策略告警，收益低于原生仅保留 `-trimpath -ldflags="-s -w"` 的 `3.83 MiB` 无加壳镜像。
+   - 当前 Termux宿主机环境未安装 `upx`（`upx not installed`）。同时工程评估结论：**不建议对交付 AICL 的默认 `aicp.exe` 强制启用 UPX**——在 Android `Box64 + Wine` 下，UPX 运行时自解压会显著抬高动态页重分配与指令缓存热身耗时，甚至触发 Wine / 安全策略告警，收益低于原生仅保留 `-trimpath -ldflags="-s -w"` 的 `3.83 MiB` 无加壳镜像。
 3. **竞态检测 (`go test -race`) 说明**：
    - 当前 Termux 本机为 `android/arm64`，Go 工具链原生不支持 Android Bionic 下的 ThreadSanitizer（`go test -race` 返回 `-race is not supported on android/arm64`；强制使用 `GOOS=linux` 搭配 Android NDK/Termux clang 交叉链接会缺少 GNU `__errno_location` 符号）。
    - 为保证并发核心（`BufferPool` 原子初始化、`ProgressReporter` 互斥状态机、`CorePipeline` 同目标分桶 + 事务锁、`evaluateSHATasksParallel` 槽位独立写入 + `context.WithCancel`）在标准环境中开箱即测，`Makefile` 已固化 `make test-race`（`go test -race -count=1 ./...`），建议在 x86_64/arm64 Linux CI 或桌面开发环境直接执行该目标完成 TSan 全量竞态扫描。

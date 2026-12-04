@@ -1,5 +1,5 @@
 // Package perf provides zero-overhead buffer pooling and throttled stderr progress
-// reporting tailored for FEX + Wine I/O optimization and AICL UI progress integration.
+// reporting tailored for Box64 + Wine I/O optimization and AICL UI progress integration.
 package perf
 
 import (

@@ -17,8 +17,8 @@ func TestRuntimeEnvDefaultsContainNoHardcodedHostPaths(t *testing.T) {
 	if cfg.Runtime.DepsRoot != "deps" {
 		t.Fatalf("expected default DepsRoot=deps, got %q", cfg.Runtime.DepsRoot)
 	}
-	if cfg.Runtime.FEXRootFS != "" {
-		t.Fatalf("expected unset default FEXRootFS, got %q", cfg.Runtime.FEXRootFS)
+	if cfg.Runtime.Box64Dir != "" {
+		t.Fatalf("expected unset default Box64Dir, got %q", cfg.Runtime.Box64Dir)
 	}
 	env, err := cfg.BuildRuntimeEnv(config.BuildEnvOptions{})
 	if err != nil {
@@ -42,12 +42,12 @@ func TestRuntimeEnvConfigMergeEnvOverridesAndTemplates(t *testing.T) {
   "runtime": {
     "baseDir": "",
     "depsRoot": "deps",
-    "fexRootfs": "${DEPS_ROOT}/fex/wine-rootfs.sqsh",
-    "fexX87ReducedPrecision": false,
-    "winePrefix": "${DEPS_ROOT}/wine/prefix",
+    "box64Dir": "${DEPS_ROOT}/box64",
+    "box64Dynarec": false,
+    "winePrefix": "${DEPS_ROOT}/bionic_wine/prefix",
     "wineDllOverrides": "d3d11=n",
     "env": {
-      "FEX_TSOENABLED": "0",
+      "BOX64_LOG": "0",
       "DXVK_HUD": "compiler",
       "DXVK_STATE_CACHE_PATH": "${DXVK_DIR}/cache",
       "DXVK_LOG_PATH": "none"
@@ -59,10 +59,10 @@ func TestRuntimeEnvConfigMergeEnvOverridesAndTemplates(t *testing.T) {
 	}
 
 	envOverrides := map[string]string{
-		"AICP_RUNTIME_BASE_DIR":   tmpDir,
-		"FEX_X87REDUCEDPRECISION": "1",
-		"WINEDLLOVERRIDES":        "d3d11,dxgi=n,b",
-		"FEX_TSOENABLED":          "1",
+		"AICP_RUNTIME_BASE_DIR": tmpDir,
+		"BOX64_DYNAREC":         "1",
+		"WINEDLLOVERRIDES":      "d3d11,dxgi=n,b",
+		"BOX64_LOG":             "1",
 	}
 
 	cfg, warnings, err := config.Load(ctx, config.LoadOptions{
@@ -86,17 +86,17 @@ func TestRuntimeEnvConfigMergeEnvOverridesAndTemplates(t *testing.T) {
 		t.Fatalf("BuildRuntimeEnv failed: %v", err)
 	}
 
-	wantFEX := filepath.Join(tmpDir, "deps", "fex", "wine-rootfs.sqsh")
-	wantPrefix := filepath.Join(tmpDir, "deps", "wine", "prefix")
+	wantBox64 := filepath.Join(tmpDir, "deps", "box64")
+	wantPrefix := filepath.Join(tmpDir, "deps", "bionic_wine", "prefix")
 	wantDXVKCache := filepath.Join(tmpDir, "deps", "dxvk", "cache")
 
 	expected := []string{
+		"BOX64_DIR=" + wantBox64,
+		"BOX64_DYNAREC=1",
+		"BOX64_LOG=1",
 		"DXVK_HUD=compiler",
 		"DXVK_LOG_PATH=none",
 		"DXVK_STATE_CACHE_PATH=" + wantDXVKCache,
-		"FEX_ROOTFS=" + wantFEX,
-		"FEX_TSOENABLED=1",
-		"FEX_X87REDUCEDPRECISION=1",
 		"PATH=/usr/bin",
 		"WINEDLLOVERRIDES=d3d11,dxgi=n,b",
 		"WINEPREFIX=" + wantPrefix,
@@ -115,85 +115,82 @@ func TestRuntimeEnvConfigMergeEnvOverridesAndTemplates(t *testing.T) {
 func TestRuntimeEnvWineBaseResolutionAndTraversalDefense(t *testing.T) {
 	bTrue := true
 	rc := config.RuntimeEnvConfig{
-		BaseDir:                `Z:\opt\aicl`,
-		DepsRoot:               "deps",
-		FEXRootFS:              `${DEPS_ROOT}/fex/wine-rootfs`,
-		FEXX87ReducedPrecision: &bTrue,
-		WineDLLOverrides:       "d3d11,dxgi=n,b",
+		BaseDir:          `Z:\opt\aicl`,
+		DepsRoot:         "deps",
+		Box64Dir:         `${DEPS_ROOT}/box64`,
+		Box64Dynarec:     &bTrue,
+		WineDLLOverrides: "d3d11,dxgi=n,b",
 	}
 	env, err := rc.BuildEnv()
 	if err != nil {
 		t.Fatalf("BuildEnv with Wine BaseDir failed: %v", err)
 	}
-	if !slices.Contains(env, `FEX_ROOTFS=Z:\opt\aicl\deps\fex\wine-rootfs`) {
-		t.Fatalf("unexpected Wine FEX_ROOTFS resolution: %v", env)
+	if !slices.Contains(env, `BOX64_DIR=Z:\opt\aicl\deps\box64`) {
+		t.Fatalf("unexpected Wine BOX64_DIR resolution: %v", env)
 	}
-	if !slices.Contains(env, "FEX_X87REDUCEDPRECISION=1") {
-		t.Fatalf("expected FEX_X87REDUCEDPRECISION=1 in %v", env)
+	if !slices.Contains(env, "BOX64_DYNAREC=1") {
+		t.Fatalf("expected BOX64_DYNAREC=1 in %v", env)
 	}
 
 	bad := config.RuntimeEnvConfig{
-		BaseDir:   `/tmp/base`,
-		DepsRoot:  "deps",
-		FEXRootFS: `../outside-escape`,
+		BaseDir:  `/tmp/base`,
+		DepsRoot: "deps",
+		Box64Dir: `../outside-escape`,
 	}
 	if _, err := bad.BuildEnv(); err == nil {
-		t.Fatalf("expected relative path traversal in FEXRootFS to be rejected")
+		t.Fatalf("expected relative path traversal in Box64Dir to be rejected")
 	}
 
 	unknownVar := config.RuntimeEnvConfig{
-		DepsRoot:  "deps",
-		FEXRootFS: `${NO_SUCH_VAR}/rootfs`,
+		DepsRoot: "deps",
+		Box64Dir: `${NO_SUCH_VAR}/box64`,
 	}
 	if _, err := unknownVar.BuildEnv(); err == nil {
 		t.Fatalf("expected unknown template variable error")
 	}
 }
 
-func TestRuntimeEnvReadinessAndMissingRootFSValidation(t *testing.T) {
+func TestRuntimeEnvReadinessAndMissingBox64Validation(t *testing.T) {
 	base := t.TempDir()
 	rc := config.RuntimeEnvConfig{
 		BaseDir:  base,
 		DepsRoot: "deps",
 	}
 
-	if _, err := rc.BuildEnvWithOptions(config.BuildEnvOptions{ValidatePaths: true}); !errors.Is(err, config.ErrMissingFEXRootFS) {
-		t.Fatalf("expected ErrMissingFEXRootFS, got %v", err)
+	if _, err := rc.BuildEnvWithOptions(config.BuildEnvOptions{ValidatePaths: true}); !errors.Is(err, config.ErrMissingBox64Dir) {
+		t.Fatalf("expected ErrMissingBox64Dir, got %v", err)
 	}
 
-	rc.FEXRootFS = "${DEPS_ROOT}/fex/rootfs.img"
+	rc.Box64Dir = "${DEPS_ROOT}/box64"
 	report, err := rc.ValidateReadiness(config.BuildEnvOptions{})
 	if err != nil {
 		t.Fatalf("ValidateReadiness unexpected error: %v", err)
 	}
-	if report.Ready || !slices.Contains(report.Missing, "FEX_ROOTFS") {
-		t.Fatalf("expected report.Ready=false with FEX_ROOTFS missing, got %+v", report)
+	if report.Ready || !slices.Contains(report.Missing, "BOX64_DIR") {
+		t.Fatalf("expected report.Ready=false with BOX64_DIR missing, got %+v", report)
 	}
-	if _, err := rc.BuildEnvWithOptions(config.BuildEnvOptions{ValidatePaths: true}); !errors.Is(err, config.ErrFEXRootFSNotFound) {
-		t.Fatalf("expected ErrFEXRootFSNotFound, got %v", err)
+	if _, err := rc.BuildEnvWithOptions(config.BuildEnvOptions{ValidatePaths: true}); !errors.Is(err, config.ErrBox64DirNotFound) {
+		t.Fatalf("expected ErrBox64DirNotFound, got %v", err)
 	}
 
-	// Create FEX_ROOTFS file and re-validate.
-	rootfsPath := filepath.Join(base, "deps", "fex", "rootfs.img")
-	if err := os.MkdirAll(filepath.Dir(rootfsPath), 0o755); err != nil {
-		t.Fatalf("MkdirAll rootfs: %v", err)
-	}
-	if err := os.WriteFile(rootfsPath, []byte("synthetic"), 0o644); err != nil {
-		t.Fatalf("WriteFile rootfs: %v", err)
+	// Create BOX64_DIR directory and re-validate.
+	box64Path := filepath.Join(base, "deps", "box64")
+	if err := os.MkdirAll(box64Path, 0o755); err != nil {
+		t.Fatalf("MkdirAll box64: %v", err)
 	}
 	report, err = rc.ValidateReadiness(config.BuildEnvOptions{})
 	if err != nil {
-		t.Fatalf("ValidateReadiness after creating rootfs failed: %v", err)
+		t.Fatalf("ValidateReadiness after creating box64 failed: %v", err)
 	}
-	if slices.Contains(report.Missing, "FEX_ROOTFS") {
-		t.Fatalf("expected FEX_ROOTFS present in readiness report: %+v", report)
+	if slices.Contains(report.Missing, "BOX64_DIR") {
+		t.Fatalf("expected BOX64_DIR present in readiness report: %+v", report)
 	}
 
 	env, err := rc.BuildEnvWithOptions(config.BuildEnvOptions{ValidatePaths: true})
 	if err != nil {
-		t.Fatalf("expected ValidatePaths=true to succeed once FEX_ROOTFS exists, got %v", err)
+		t.Fatalf("expected ValidatePaths=true to succeed once BOX64_DIR exists, got %v", err)
 	}
-	if !slices.Contains(env, "FEX_ROOTFS="+rootfsPath) {
-		t.Fatalf("expected resolved FEX_ROOTFS in %v", env)
+	if !slices.Contains(env, "BOX64_DIR="+box64Path) {
+		t.Fatalf("expected resolved BOX64_DIR in %v", env)
 	}
 }

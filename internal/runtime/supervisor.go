@@ -112,28 +112,7 @@ type DXVKMountReport struct {
 	SysWOW64Dir  string `json:"syswow64Dir,omitempty"`
 }
 
-// FEXMountReport summarizes idempotent ARM64EC/WoW64 FEX DLL and optional unixlib mounting
-// into system32, `<wineDir>/lib/wine/aarch64-windows`, and `<wineDir>/lib/wine/aarch64-unix`.
-type FEXMountReport struct {
-	CopiedCount     int      `json:"copiedCount"`
-	SkippedCount    int      `json:"skippedCount"`
-	MountedDLLs     []string `json:"mountedDlls,omitempty"`
-	MountedUnixLibs []string `json:"mountedUnixLibs,omitempty"`
-	ECSha8          string   `json:"ecSha8,omitempty"`
-	WowSha8         string   `json:"wowSha8,omitempty"`
-	CacheCleared    bool     `json:"cacheCleared,omitempty"`
-	System32Dir     string   `json:"system32Dir"`
-	WineAarch64Dir  string   `json:"wineAarch64Dir,omitempty"`
-	WineUnixDir     string   `json:"wineUnixDir,omitempty"`
-}
-
-// DefaultFEXDLLNames lists the ARM64EC and WoW64 FEX emulator PE DLLs required by Bionic Wine.
-var DefaultFEXDLLNames = []string{"libarm64ecfex.dll", "libwow64fex.dll"}
-
-// DefaultFEXUnixLibNames lists optional Bionic unixlib shared objects paired with FEXCore.
-var DefaultFEXUnixLibNames = []string{"libarm64ecfex.so", "libwow64fex.so"}
-
-// LaunchResult summarizes a completed or stopped Bionic Wine runtime session.
+// LaunchResult summarizes a completed or stopped Bionic Wine + Box64 runtime session.
 type LaunchResult struct {
 	SessionID         string                 `json:"sessionId"`
 	ExitCode          int                    `json:"exitCode"`
@@ -142,7 +121,6 @@ type LaunchResult struct {
 	Translator        string                 `json:"translator,omitempty"`
 	ComponentVerify   *ComponentVerifyReport `json:"componentVerify,omitempty"`
 	DXVK              DXVKMountReport        `json:"dxvk"`
-	FEX               FEXMountReport         `json:"fex,omitempty"`
 	Box64             *Box64MountReport      `json:"box64,omitempty"`
 	DisplaySocketPath string                 `json:"displaySocketPath,omitempty"`
 	InputSocketPath   string                 `json:"inputSocketPath,omitempty"`
@@ -475,122 +453,6 @@ func copyRuntimeFileIfChanged(srcPath, dstDir, name string, mode os.FileMode) (b
 	return true, srcHash, nil
 }
 
-// MountFEXDLLs recursively scans fexDir (root and common subdirs such as
-// `lib/wine/aarch64-windows`, `system32`, `aarch64-unix`, etc.) for `libarm64ecfex.dll`
-// and `libwow64fex.dll` (plus optional `libarm64ecfex.so` / `libwow64fex.so`), comparing
-// both file size and streaming SHA-256 and forcing atomic overwrite whenever mismatched.
-func MountFEXDLLs(fexDir, winePrefixDir, wineRuntimeDir string) (FEXMountReport, error) {
-	system32Dir := filepath.Join(winePrefixDir, "drive_c", "windows", "system32")
-	report := FEXMountReport{System32Dir: system32Dir}
-
-	allWanted := make([]string, 0, len(DefaultFEXDLLNames)+len(DefaultFEXUnixLibNames))
-	allWanted = append(allWanted, DefaultFEXDLLNames...)
-	allWanted = append(allWanted, DefaultFEXUnixLibNames...)
-	matched, err := scanMatchingRuntimeFiles(fexDir, allWanted)
-	if err != nil {
-		return report, err
-	}
-	if len(matched) == 0 {
-		return report, nil
-	}
-
-	if err := os.MkdirAll(system32Dir, 0o755); err != nil {
-		return report, fmt.Errorf("create system32 dir: %w", err)
-	}
-
-	var wineAarch64Dir string
-	var wineUnixDir string
-	if strings.TrimSpace(wineRuntimeDir) != "" {
-		candidateWin := filepath.Join(wineRuntimeDir, "lib", "wine", "aarch64-windows")
-		if mkErr := os.MkdirAll(candidateWin, 0o755); mkErr == nil {
-			wineAarch64Dir = candidateWin
-		}
-		candidateUnix := filepath.Join(wineRuntimeDir, "lib", "wine", "aarch64-unix")
-		if mkErr := os.MkdirAll(candidateUnix, 0o755); mkErr == nil {
-			wineUnixDir = candidateUnix
-		}
-	}
-
-	for _, dllName := range DefaultFEXDLLNames {
-		srcPath, ok := matched[dllName]
-		if !ok {
-			continue
-		}
-		copied, srcHash, copyErr := copyRuntimeFileIfChanged(srcPath, system32Dir, dllName, 0)
-		if copyErr != nil {
-			return report, copyErr
-		}
-		switch strings.ToLower(dllName) {
-		case "libarm64ecfex.dll":
-			report.ECSha8 = shortSHA8(srcHash)
-		case "libwow64fex.dll":
-			report.WowSha8 = shortSHA8(srcHash)
-		}
-		if copied {
-			report.CopiedCount++
-		} else {
-			report.SkippedCount++
-		}
-		report.MountedDLLs = append(report.MountedDLLs, dllName)
-
-		if wineAarch64Dir != "" {
-			copiedWine, _, wineCopyErr := copyRuntimeFileIfChanged(srcPath, wineAarch64Dir, dllName, 0)
-			if wineCopyErr == nil {
-				report.WineAarch64Dir = wineAarch64Dir
-				if copiedWine {
-					report.CopiedCount++
-				} else {
-					report.SkippedCount++
-				}
-			}
-		}
-	}
-
-	if wineUnixDir != "" {
-		for _, soName := range DefaultFEXUnixLibNames {
-			srcPath, ok := matched[soName]
-			if !ok {
-				continue
-			}
-			copiedUnix, _, unixCopyErr := copyRuntimeFileIfChanged(srcPath, wineUnixDir, soName, 0o755)
-			if unixCopyErr != nil {
-				return report, unixCopyErr
-			}
-			report.WineUnixDir = wineUnixDir
-			report.MountedUnixLibs = append(report.MountedUnixLibs, soName)
-			if copiedUnix {
-				report.CopiedCount++
-			} else {
-				report.SkippedCount++
-			}
-		}
-	}
-
-	if report.CopiedCount > 0 {
-		if cleared, _ := cleanFEXCacheDirs(winePrefixDir); cleared > 0 {
-			report.CacheCleared = true
-		}
-	}
-
-	return report, nil
-}
-
-// cleanFEXCacheDirs removes stale FEX JIT code caches under `<prefix>/drive_c/users/*/AppData/Local/fex-emu`.
-func cleanFEXCacheDirs(winePrefixDir string) (int, error) {
-	pattern := filepath.Join(winePrefixDir, "drive_c", "users", "*", "AppData", "Local", "fex-emu")
-	matches, err := filepath.Glob(pattern)
-	if err != nil {
-		return 0, err
-	}
-	cleared := 0
-	for _, match := range matches {
-		if rmErr := os.RemoveAll(match); rmErr == nil {
-			cleared++
-		}
-	}
-	return cleared, nil
-}
-
 // MountDXVK idempotently copies DXVK DLLs into `<prefix>/drive_c/windows/system32`
 // (and optional `<prefix>/drive_c/windows/syswow64` when x32 DLLs exist) using
 // streaming SHA-256 comparison and atomic `.tmp` + rename writes.
@@ -779,32 +641,17 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	}
 
 	translatorMode := ResolveTranslatorMode(cfg, baseEnv)
-	var builtEnv *BuiltBionicEnv
-	var err error
-	if translatorMode == TranslatorBox64 {
-		builtEnv, err = BuildBox64Env(Box64EnvOptions{
-			Session:        cfg,
-			GPU:            gpu,
-			BaseEnv:        baseEnv,
-			VulkanShimDir:  vulkanShimDir,
-			XDGRuntimeDir:  xdgRuntimeDir,
-			WaylandDisplay: waylandDisplay,
-			SelfLibDir:     selfLibDir,
-			ExtraLibsDir:   extraLibsDir,
-			Box64Dir:       cfg.Box64Dir,
-		})
-	} else {
-		builtEnv, err = BuildBionicEnv(BionicEnvOptions{
-			Session:        cfg,
-			GPU:            gpu,
-			BaseEnv:        baseEnv,
-			VulkanShimDir:  vulkanShimDir,
-			XDGRuntimeDir:  xdgRuntimeDir,
-			WaylandDisplay: waylandDisplay,
-			SelfLibDir:     selfLibDir,
-			ExtraLibsDir:   extraLibsDir,
-		})
-	}
+	builtEnv, err := BuildBox64Env(Box64EnvOptions{
+		Session:        cfg,
+		GPU:            gpu,
+		BaseEnv:        baseEnv,
+		VulkanShimDir:  vulkanShimDir,
+		XDGRuntimeDir:  xdgRuntimeDir,
+		WaylandDisplay: waylandDisplay,
+		SelfLibDir:     selfLibDir,
+		ExtraLibsDir:   extraLibsDir,
+		Box64Dir:       cfg.Box64Dir,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -984,45 +831,23 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		wsStreamWG.Wait()
 	}()
 
-	var fexReport FEXMountReport
-	var box64Report *Box64MountReport
-	if translatorMode == TranslatorBox64 {
-		box64Src := strings.TrimSpace(cfg.Box64Dir)
-		if box64Src == "" {
-			box64Src = strings.TrimSpace(builtEnv.EnvMap[EnvBox64Dir])
-		}
-		mountedBox64, boxErr := MountBox64DLLs(box64Src, cfg.WinePrefixDir, cfg.WineRuntimeDir)
-		if boxErr != nil {
-			return nil, boxErr
-		}
-		box64Report = &mountedBox64
-		if len(mountedBox64.MountedDLLs) > 0 {
-			s.logf("[BOX64] mountedDlls=%s wowBox64Sha=%s copied=%d skipped=%d system32=%s wineAarch64=%s",
-				strings.Join(mountedBox64.MountedDLLs, ","),
-				mountedBox64.WowBox64Sha8,
-				mountedBox64.CopiedCount,
-				mountedBox64.SkippedCount,
-				mountedBox64.System32Dir,
-				mountedBox64.WineAarch64Dir)
-		}
-	} else {
-		fexReport, err = MountFEXDLLs(cfg.FEXRootFS, cfg.WinePrefixDir, cfg.WineRuntimeDir)
-		if err != nil {
-			return nil, err
-		}
-		if len(fexReport.MountedDLLs) > 0 || len(fexReport.MountedUnixLibs) > 0 {
-			s.logf("[FEX] mountedDlls=%s ecSha=%s wowSha=%s mountedUnixLibs=%s copied=%d skipped=%d cacheCleared=%v system32=%s wineAarch64=%s wineUnix=%s",
-				strings.Join(fexReport.MountedDLLs, ","),
-				fexReport.ECSha8,
-				fexReport.WowSha8,
-				strings.Join(fexReport.MountedUnixLibs, ","),
-				fexReport.CopiedCount,
-				fexReport.SkippedCount,
-				fexReport.CacheCleared,
-				fexReport.System32Dir,
-				fexReport.WineAarch64Dir,
-				fexReport.WineUnixDir)
-		}
+	box64Src := strings.TrimSpace(cfg.Box64Dir)
+	if box64Src == "" {
+		box64Src = strings.TrimSpace(builtEnv.EnvMap[EnvBox64Dir])
+	}
+	mountedBox64, boxErr := MountBox64DLLs(box64Src, cfg.WinePrefixDir, cfg.WineRuntimeDir)
+	if boxErr != nil {
+		return nil, boxErr
+	}
+	box64Report := &mountedBox64
+	if len(mountedBox64.MountedDLLs) > 0 {
+		s.logf("[BOX64] mountedDlls=%s wowBox64Sha=%s copied=%d skipped=%d system32=%s wineAarch64=%s",
+			strings.Join(mountedBox64.MountedDLLs, ","),
+			mountedBox64.WowBox64Sha8,
+			mountedBox64.CopiedCount,
+			mountedBox64.SkippedCount,
+			mountedBox64.System32Dir,
+			mountedBox64.WineAarch64Dir)
 	}
 
 	prefixInit, err := s.InitPrefix(ctx, cfg, builtEnv.EnvSlice)
@@ -1030,18 +855,10 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		return nil, err
 	}
 
-	if translatorMode == TranslatorBox64 {
-		if regChanged, regErr := EnsureBox64Registry(cfg.WinePrefixDir); regErr != nil {
-			s.logf("[BOX64][REG][WARN] ensure Box64 registry failed: %v", regErr)
-		} else {
-			s.logf("[BOX64][REG] ensured Wow64 x86=wowbox64.dll registry entry (changed=%v)", regChanged)
-		}
+	if regChanged, regErr := EnsureBox64Registry(cfg.WinePrefixDir); regErr != nil {
+		s.logf("[BOX64][REG][WARN] ensure Box64 registry failed: %v", regErr)
 	} else {
-		if regChanged, regErr := EnsureFEXRegistry(cfg.WinePrefixDir); regErr != nil {
-			s.logf("[FEX][REG][WARN] ensure FEX registry failed: %v", regErr)
-		} else {
-			s.logf("[FEX][REG] ensured Wow64 amd64/x86 FEX registry entries (changed=%v)", regChanged)
-		}
+		s.logf("[BOX64][REG] ensured Wow64 x86=wowbox64.dll registry entry (changed=%v)", regChanged)
 	}
 
 	if wlRegChanged, wlRegErr := EnsureWaylandDriverRegistry(cfg.WinePrefixDir); wlRegErr != nil {
@@ -1139,7 +956,6 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		Translator:        translatorMode,
 		ComponentVerify:   &verifyReport,
 		DXVK:              dxvkReport,
-		FEX:               fexReport,
 		Box64:             box64Report,
 		DisplaySocketPath: cfg.DisplaySocketPath,
 		InputSocketPath:   cfg.InputSocketPath,

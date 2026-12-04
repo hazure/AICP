@@ -4,7 +4,7 @@
 
 - **Go 工具链基线**：`go 1.22`+（模块路径 `github.com/hazure/aicp`），强制纯 Go 无 CGO 编译（`CGO_ENABLED=0`）。
 - **依赖政策**：R1 阶段仅使用 Go 标准库；后续阶段如需引入第三方库，须先列明清单并获得显式授权。
-- **二进制交付边界**：AICP 以独立可执行二进制（Termux ARM64 原生 `aicp` 与 FEX + Wine 下的 Windows `amd64` `aicp.exe`）交付给 AICLauncher（AICL）调用。AICL 不直接 `import` Go 包，仓库禁止提供对外导出的 `pkg/` 目录，唯一外部契约为 CLI `--json` 协议与 `internal/contract` 定义的 JSON Schema。
+- **二进制交付边界**：AICP 以独立可执行二进制（Termux ARM64 原生 `aicp` 与 Box64 + Wine 下的 Windows `amd64` `aicp.exe`）交付给 AICLauncher（AICL）调用。AICL 不直接 `import` Go 包，仓库禁止提供对外导出的 `pkg/` 目录，唯一外部契约为 CLI `--json` 协议与 `internal/contract` 定义的 JSON Schema。
 
 ---
 
@@ -47,7 +47,7 @@
 
 ---
 
-## 4. FEX + Wine 跨平台路径与 Windows 交叉编译规范
+## 4. Box64 + Wine 跨平台路径与 Windows 交叉编译规范
 
 ### 4.1 跨平台路径规则
 
@@ -55,9 +55,9 @@
 - `internal/storage` 显式区分 POSIX 路径、Windows 盘符路径与 UNC 路径，禁止通过字符串拼 `"/"` 构造路径；对来自清单的相对路径强制执行穿越检查（拦截 `..`、NUL 字节与盘符注入）。
 - 针对 Wine 映射底层 Linux 大小写敏感文件系统造成的路径偏差，`ResolveExistingRelative` 在精确命中失败后按分段进行受控大小写不敏感回退探测。
 
-### 4.2 Windows（FEX + Wine）交叉编译标准命令
+### 4.2 Windows（Box64 + Wine）交叉编译标准命令
 
-通过 `-trimpath -ldflags="-s -w"` 剥离本地构建路径、符号表与 DWARF 调试信息，减小 `.exe` 体积并缩短 FEX + Wine 冷启动加载耗时（无 `init()` 重型初始化）：
+通过 `-trimpath -ldflags="-s -w"` 剥离本地构建路径、符号表与 DWARF 调试信息，减小 `.exe` 体积并缩短 Box64 + Wine 冷启动加载耗时（无 `init()` 重型初始化）：
 
 ```bash
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o aicp.exe ./cmd/aicp

@@ -1,5 +1,5 @@
 // Package storage provides zero-hardcoded-path resolution and cross-platform
-// FEX + Wine path normalization (handling POSIX, Windows drive letters, UNC paths,
+// Box64 + Wine path normalization (handling POSIX, Windows drive letters, UNC paths,
 // traversal defense, and case-insensitive lookup fallback on case-sensitive filesystems).
 package storage
 

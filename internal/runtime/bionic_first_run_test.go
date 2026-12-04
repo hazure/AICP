@@ -285,16 +285,24 @@ func TestBuildBionicEnvDefaultHODLLAndExtraEnvOverride(t *testing.T) {
 			WineRuntimeDir: wineDir,
 			WinePrefixDir:  prefixDir,
 		},
+		BaseEnv: map[string]string{
+			"FEX_TSOENABLED":          "1",
+			"FEX_X87REDUCEDPRECISION": "1",
+			"FEX_ROOTFS":              "/stale/rootfs",
+			"HODLL64":                 "stale.dll",
+		},
 		GPU: GpuProbeResult{DriverKind: GpuDriverAndroidSystemVulkan},
 	})
 	if err != nil {
 		t.Fatalf("BuildBionicEnv default failed: %v", err)
 	}
-	if builtDefault.EnvMap["HODLL"] != "libwow64fex.dll" {
-		t.Fatalf("expected default HODLL=libwow64fex.dll, got %q", builtDefault.EnvMap["HODLL"])
+	if builtDefault.EnvMap["HODLL"] != "wowbox64.dll" {
+		t.Fatalf("expected default HODLL=wowbox64.dll, got %q", builtDefault.EnvMap["HODLL"])
 	}
-	if builtDefault.EnvMap["HODLL64"] != "libarm64ecfex.dll" {
-		t.Fatalf("expected default HODLL64=libarm64ecfex.dll, got %q", builtDefault.EnvMap["HODLL64"])
+	for _, stripped := range []string{"HODLL64", "FEX_TSOENABLED", "FEX_X87REDUCEDPRECISION", "FEX_ROOTFS"} {
+		if _, exists := builtDefault.EnvMap[stripped]; exists {
+			t.Fatalf("expected legacy env %s to be stripped", stripped)
+		}
 	}
 
 	builtOverride, err := BuildBionicEnv(BionicEnvOptions{
@@ -303,8 +311,7 @@ func TestBuildBionicEnvDefaultHODLLAndExtraEnvOverride(t *testing.T) {
 			WineRuntimeDir: wineDir,
 			WinePrefixDir:  prefixDir,
 			ExtraEnv: map[string]string{
-				"HODLL":   "custom_fex32.dll",
-				"HODLL64": "custom_fex64.dll",
+				"HODLL": "custom_wowbox64.dll",
 			},
 		},
 		GPU: GpuProbeResult{DriverKind: GpuDriverAndroidSystemVulkan},
@@ -312,145 +319,27 @@ func TestBuildBionicEnvDefaultHODLLAndExtraEnvOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildBionicEnv override failed: %v", err)
 	}
-	if builtOverride.EnvMap["HODLL"] != "custom_fex32.dll" {
-		t.Fatalf("expected overridden HODLL=custom_fex32.dll, got %q", builtOverride.EnvMap["HODLL"])
-	}
-	if builtOverride.EnvMap["HODLL64"] != "custom_fex64.dll" {
-		t.Fatalf("expected overridden HODLL64=custom_fex64.dll, got %q", builtOverride.EnvMap["HODLL64"])
+	if builtOverride.EnvMap["HODLL"] != "custom_wowbox64.dll" {
+		t.Fatalf("expected overridden HODLL=custom_wowbox64.dll, got %q", builtOverride.EnvMap["HODLL"])
 	}
 }
 
-func TestMountFEXDLLsRecursiveAndIdempotent(t *testing.T) {
-	root := t.TempDir()
-	fexDir := filepath.Join(root, "deps_fex")
-	prefixDir := filepath.Join(root, "wineprefix_bionic")
-	wineDir := filepath.Join(root, "bionic_wine")
-
-	arm64SrcDir := filepath.Join(fexDir, "lib", "wine", "aarch64-windows")
-	wow64SrcDir := filepath.Join(fexDir, "system32")
-	if err := os.MkdirAll(arm64SrcDir, 0o755); err != nil {
-		t.Fatalf("mkdir arm64 src: %v", err)
-	}
-	if err := os.MkdirAll(wow64SrcDir, 0o755); err != nil {
-		t.Fatalf("mkdir wow64 src: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(arm64SrcDir, "libarm64ecfex.dll"), []byte("MZ-ARM64EC-FEX"), 0o644); err != nil {
-		t.Fatalf("write libarm64ecfex.dll: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(wow64SrcDir, "libwow64fex.dll"), []byte("MZ-WOW64-FEX"), 0o644); err != nil {
-		t.Fatalf("write libwow64fex.dll: %v", err)
-	}
-
-	report1, err := MountFEXDLLs(fexDir, prefixDir, wineDir)
-	if err != nil {
-		t.Fatalf("MountFEXDLLs first pass failed: %v", err)
-	}
-	if len(report1.MountedDLLs) != 2 {
-		t.Fatalf("expected 2 mounted FEX DLLs, got %v", report1.MountedDLLs)
-	}
-	if report1.CopiedCount != 4 || report1.SkippedCount != 0 {
-		t.Fatalf("expected 4 copies (2 into system32 + 2 into wineDir/lib/wine/aarch64-windows), got copied=%d skipped=%d",
-			report1.CopiedCount, report1.SkippedCount)
-	}
-	if len(report1.ECSha8) != 8 || len(report1.WowSha8) != 8 {
-		t.Fatalf("expected 8-char ecSha8 and wowSha8, got ecSha8=%q wowSha8=%q", report1.ECSha8, report1.WowSha8)
-	}
-	for _, dst := range []string{
-		filepath.Join(prefixDir, "drive_c", "windows", "system32", "libarm64ecfex.dll"),
-		filepath.Join(prefixDir, "drive_c", "windows", "system32", "libwow64fex.dll"),
-		filepath.Join(wineDir, "lib", "wine", "aarch64-windows", "libarm64ecfex.dll"),
-		filepath.Join(wineDir, "lib", "wine", "aarch64-windows", "libwow64fex.dll"),
-	} {
-		if _, err := os.Stat(dst); err != nil {
-			t.Fatalf("expected mounted FEX DLL at %s, err=%v", dst, err)
-		}
-	}
-
-	// Seed a FEX JIT cache directory under drive_c/users/root/AppData/Local/fex-emu
-	fexCacheDir := filepath.Join(prefixDir, "drive_c", "users", "root", "AppData", "Local", "fex-emu")
-	if err := os.MkdirAll(fexCacheDir, 0o755); err != nil {
-		t.Fatalf("mkdir fex-emu cache: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(fexCacheDir, "jit.cache"), []byte("stale-cache"), 0o644); err != nil {
-		t.Fatalf("write jit.cache: %v", err)
-	}
-
-	// Second pass must be idempotent (0 copies, 4 skips) and MUST NOT wipe cache when nothing changed
-	report2, err := MountFEXDLLs(fexDir, prefixDir, wineDir)
-	if err != nil {
-		t.Fatalf("MountFEXDLLs second pass failed: %v", err)
-	}
-	if report2.CopiedCount != 0 || report2.SkippedCount != 4 || report2.CacheCleared {
-		t.Fatalf("expected idempotent second pass (copied=0 skipped=4 cacheCleared=false), got copied=%d skipped=%d cacheCleared=%v",
-			report2.CopiedCount, report2.SkippedCount, report2.CacheCleared)
-	}
-	if _, err := os.Stat(fexCacheDir); err != nil {
-		t.Fatalf("expected fex-emu cache to remain when no DLLs changed, err=%v", err)
-	}
-
-	// Third pass: replace source with new FEXCore payload (different size & hash) + add unixlib .so -> MUST force overwrite, chmod 0755 & clear fex-emu cache
-	if err := os.WriteFile(filepath.Join(arm64SrcDir, "libarm64ecfex.dll"), []byte("MZ-NEW-FEXCORE-2611.1-ARM64EC"), 0o644); err != nil {
-		t.Fatalf("overwrite arm64ec src: %v", err)
-	}
-	unixSrcDir := filepath.Join(fexDir, "aarch64-unix")
-	if err := os.MkdirAll(unixSrcDir, 0o755); err != nil {
-		t.Fatalf("mkdir unix src: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(unixSrcDir, "libarm64ecfex.so"), []byte("\x7fELF-ARM64EC-SO"), 0o644); err != nil {
-		t.Fatalf("write libarm64ecfex.so: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(unixSrcDir, "libwow64fex.so"), []byte("\x7fELF-WOW64-SO"), 0o644); err != nil {
-		t.Fatalf("write libwow64fex.so: %v", err)
-	}
-
-	report3, err := MountFEXDLLs(fexDir, prefixDir, wineDir)
-	if err != nil {
-		t.Fatalf("MountFEXDLLs third pass failed: %v", err)
-	}
-	if report3.CopiedCount != 4 || !report3.CacheCleared {
-		t.Fatalf("expected 4 copies and cacheCleared=true, got copied=%d skipped=%d cacheCleared=%v",
-			report3.CopiedCount, report3.SkippedCount, report3.CacheCleared)
-	}
-	if _, err := os.Stat(fexCacheDir); !os.IsNotExist(err) {
-		t.Fatalf("expected stale fex-emu cache dir to be cleared when FEX DLLs updated, err=%v", err)
-	}
-	if len(report3.MountedUnixLibs) != 2 {
-		t.Fatalf("expected 2 mounted unixlibs, got %v", report3.MountedUnixLibs)
-	}
-	updatedSys32, err := os.ReadFile(filepath.Join(prefixDir, "drive_c", "windows", "system32", "libarm64ecfex.dll"))
-	if err != nil || string(updatedSys32) != "MZ-NEW-FEXCORE-2611.1-ARM64EC" {
-		t.Fatalf("expected stale system32 DLL to be overwritten, got %q err=%v", string(updatedSys32), err)
-	}
-	if runtime.GOOS != "windows" {
-		for _, so := range []string{"libarm64ecfex.so", "libwow64fex.so"} {
-			soPath := filepath.Join(wineDir, "lib", "wine", "aarch64-unix", so)
-			info, statErr := os.Stat(soPath)
-			if statErr != nil {
-				t.Fatalf("expected mounted unixlib at %s, err=%v", soPath, statErr)
-			}
-			if info.Mode().Perm()&0o111 == 0 {
-				t.Fatalf("expected unixlib %s to be executable (0755), got %o", soPath, info.Mode().Perm())
-			}
-		}
-	}
-}
-
-func TestEnsureFEXRegistryAppendUpdateAndIdempotent(t *testing.T) {
+func TestEnsureBox64RegistryAppendUpdateAndIdempotent(t *testing.T) {
 	prefix := t.TempDir()
 	regPath := filepath.Join(prefix, "system.reg")
 
-	// 1. Seed minimal system.reg with existing amd64 section pointing to stale dll, missing x86 section
-	initial := "WINE REGISTRY Version 2\n;; All keys relative to \\\\Machine\n\n[Software\\\\Microsoft\\\\Wow64\\\\amd64] 1700000000\n#time=1db000000000000\n@=\"old_stale.dll\"\n"
+	// Seed minimal system.reg without x86 Wow64 section
+	initial := "WINE REGISTRY Version 2\n;; All keys relative to \\\\Machine\n"
 	if err := os.WriteFile(regPath, []byte(initial), 0o600); err != nil {
 		t.Fatalf("write system.reg: %v", err)
 	}
 
-	changed, err := EnsureFEXRegistry(prefix)
+	changed, err := EnsureBox64Registry(prefix)
 	if err != nil {
-		t.Fatalf("EnsureFEXRegistry first call failed: %v", err)
+		t.Fatalf("EnsureBox64Registry first call failed: %v", err)
 	}
 	if !changed {
-		t.Fatalf("expected EnsureFEXRegistry to modify system.reg")
+		t.Fatalf("expected EnsureBox64Registry to modify system.reg")
 	}
 
 	contentBytes, err := os.ReadFile(regPath)
@@ -458,23 +347,20 @@ func TestEnsureFEXRegistryAppendUpdateAndIdempotent(t *testing.T) {
 		t.Fatalf("read updated system.reg: %v", err)
 	}
 	content := string(contentBytes)
-	if strings.Contains(content, "old_stale.dll") {
-		t.Fatalf("expected stale amd64 value to be replaced, got:\n%s", content)
+	if !strings.Contains(content, `[Software\\Microsoft\\Wow64\\x86]`) || !strings.Contains(content, `@="wowbox64.dll"`) {
+		t.Fatalf("expected x86 section with @=\"wowbox64.dll\" in system.reg, got:\n%s", content)
 	}
-	if !strings.Contains(content, `@="libarm64ecfex.dll"`) {
-		t.Fatalf("expected @=\"libarm64ecfex.dll\" in system.reg, got:\n%s", content)
-	}
-	if !strings.Contains(content, `[Software\\Microsoft\\Wow64\\x86]`) || !strings.Contains(content, `@="libwow64fex.dll"`) {
-		t.Fatalf("expected x86 section with @=\"libwow64fex.dll\" in system.reg, got:\n%s", content)
+	if strings.Contains(strings.ToLower(content), "libarm64ecfex") || strings.Contains(strings.ToLower(content), "libwow64fex") {
+		t.Fatalf("system.reg must not contain any legacy emulator dll references:\n%s", content)
 	}
 
-	// 2. Second call must be idempotent (changed=false)
-	changed2, err := EnsureFEXRegistry(prefix)
+	// Second call must be idempotent (changed=false)
+	changed2, err := EnsureBox64Registry(prefix)
 	if err != nil {
-		t.Fatalf("EnsureFEXRegistry second call failed: %v", err)
+		t.Fatalf("EnsureBox64Registry second call failed: %v", err)
 	}
 	if changed2 {
-		t.Fatalf("expected second EnsureFEXRegistry call to be idempotent (changed=false)")
+		t.Fatalf("expected second EnsureBox64Registry call to be idempotent (changed=false)")
 	}
 }
 
@@ -536,7 +422,7 @@ func TestFilterCrashLogcatLinesCapsAndMatches(t *testing.T) {
 	sb.WriteString("01-01 00:00:00.002 F/DEBUG: backtrace:\n")
 	sb.WriteString("01-01 00:00:00.003 F/DEBUG:   #00 pc 0000000000123456 ntdll.so\n")
 	for i := 0; i < 60; i++ {
-		sb.WriteString("01-01 00:00:00.010 F/DEBUG:   #01 pc 0000000000222222 libarm64ecfex.dll\n")
+		sb.WriteString("01-01 00:00:00.010 F/DEBUG:   #01 pc 0000000000222222 wowbox64.dll\n")
 	}
 
 	got := filterCrashLogcatLines(sb.String(), 40)

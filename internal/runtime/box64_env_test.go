@@ -143,7 +143,7 @@ func TestMountBox64DLLsEnsureRegistryAndPrepareLaunch(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(box64Dir, "wowbox64.dll"), dllPayload, 0o644); err != nil {
 		t.Fatalf("write wowbox64.dll: %v", err)
 	}
-	regContent := "WINE REGISTRY Version 2\r\n\r\n[Software\\\\Microsoft\\\\Wow64\\\\x86]\r\n@=\"libwow64fex.dll\"\r\n"
+	regContent := "WINE REGISTRY Version 2\r\n\r\n[Software\\\\Microsoft\\\\Wow64\\\\x86]\r\n@=\"legacy_wow64.dll\"\r\n"
 	if err := os.WriteFile(filepath.Join(prefixDir, "system.reg"), []byte(regContent), 0o644); err != nil {
 		t.Fatalf("write system.reg: %v", err)
 	}

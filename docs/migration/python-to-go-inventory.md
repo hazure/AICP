@@ -34,9 +34,9 @@
 
 ---
 
-## 3. FEX + Wine 路径风险专项标注 (`[WINE-PATH-RISK]`) — R2 清零状态
+## 3. Box64 + Wine 路径风险专项标注 (`[WINE-PATH-RISK]`) — R2 清零状态
 
-在 FEX + Wine 运行环境下，`aicp.exe`（Windows `amd64` 进程）可能同时面对 Wine 映射盘符路径（`Z:\data\...`、`C:\Games\...`）与配置/清单中的 POSIX 相对路径（`/` 分隔）。同时 Wine 挂载的 Linux 底层文件系统为**大小写敏感**。R2 已逐条根治以下全部风险，验证清零记录如下：
+在 Box64 + Wine 运行环境下，`aicp.exe`（Windows `amd64` 进程）可能同时面对 Wine 映射盘符路径（`Z:\data\...`、`C:\Games\...`）与配置/清单中的 POSIX 相对路径（`/` 分隔）。同时 Wine 挂载的 Linux 底层文件系统为**大小写敏感**。R2 已逐条根治以下全部风险，验证清零记录如下：
 
 1. **`[WINE-PATH-RISK][RESOLVED]` `patch_unsafeAssem.py:293-347`（`patch_binary_atomic` 原地原子替换与 `.orig` 备份）**
    - 原风险操作：`os.path.abspath(target_path)`、`os.path.split`、`tempfile.NamedTemporaryFile(..., dir=dirname)`、`os.replace(tmp_name, target_abs)`、`bak_path = target_abs + ".orig"`、`os.access(target_abs, os.W_OK)`。

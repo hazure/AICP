@@ -8,13 +8,10 @@ import (
 )
 
 const (
-	// TranslatorFEX selects FEXCore ARM64EC/WoW64 translation (default).
-	TranslatorFEX = "fex"
-
-	// TranslatorBox64 selects Box64 / wowbox64.dll translation.
+	// TranslatorBox64 selects Box64 / wowbox64.dll translation (the sole supported translator).
 	TranslatorBox64 = "box64"
 
-	// EnvTranslatorMode selects the translator backend via environment ("fex" or "box64").
+	// EnvTranslatorMode selects the translator backend via environment ("box64").
 	EnvTranslatorMode = "AICR_TRANSLATOR"
 
 	// EnvBox64Dir optionally supplies the unpacked Box64 runtime / DLL directory.
@@ -70,29 +67,9 @@ type Box64LaunchPrep struct {
 	Env             *BuiltBionicEnv  `json:"env"`
 }
 
-// ResolveTranslatorMode resolves the active translator ("fex" or "box64") from SessionConfig,
-// ExtraEnv, and BaseEnv without hardcoding runtime paths. Defaults to TranslatorFEX.
-func ResolveTranslatorMode(cfg SessionConfig, baseEnv map[string]string) string {
-	candidates := []string{
-		cfg.Translator,
-		"",
-		"",
-	}
-	if cfg.ExtraEnv != nil {
-		candidates[1] = cfg.ExtraEnv[EnvTranslatorMode]
-	}
-	if baseEnv != nil {
-		candidates[2] = baseEnv[EnvTranslatorMode]
-	}
-	for _, raw := range candidates {
-		switch strings.ToLower(strings.TrimSpace(raw)) {
-		case TranslatorBox64:
-			return TranslatorBox64
-		case TranslatorFEX:
-			return TranslatorFEX
-		}
-	}
-	return TranslatorFEX
+// ResolveTranslatorMode resolves the active translator, which is exclusively Box64.
+func ResolveTranslatorMode(_ SessionConfig, _ map[string]string) string {
+	return TranslatorBox64
 }
 
 // BuildBox64Env builds a sanitized Box64 + Wine environment by reusing BuildBionicEnv,
@@ -116,17 +93,9 @@ func BuildBox64Env(opts Box64EnvOptions) (*BuiltBionicEnv, error) {
 	}
 
 	env := built.EnvMap
-	// Switch WoW64 x86 translator DLL to wowbox64.dll; remove FEX-specific defaults
-	// unless explicitly supplied in Session.ExtraEnv.
-	env["HODLL"] = box64DefaultX86DLL
-	if !hasExtraEnvKey(opts.Session.ExtraEnv, "HODLL64") {
-		delete(env, "HODLL64")
-	}
-	if !hasExtraEnvKey(opts.Session.ExtraEnv, "FEX_TSOENABLED") {
-		delete(env, "FEX_TSOENABLED")
-	}
-	if !hasExtraEnvKey(opts.Session.ExtraEnv, "FEX_X87REDUCEDPRECISION") {
-		delete(env, "FEX_X87REDUCEDPRECISION")
+	// Ensure WoW64 x86 translator DLL defaults to wowbox64.dll unless explicitly overridden.
+	if !hasExtraEnvKey(opts.Session.ExtraEnv, "HODLL") {
+		env["HODLL"] = box64DefaultX86DLL
 	}
 
 	if existing := filterLegacyPathSegments(env["BOX64_LD_LIBRARY_PATH"]); existing != "" {
