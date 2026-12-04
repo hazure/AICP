@@ -14,6 +14,7 @@ const (
 	waylandRegSectionDrivers  = `Software\\Wine\\Drivers`
 	waylandRegKeyGraphics     = "Graphics"
 	waylandRegValueGraphics   = "wayland"
+	wineRegKeyAudio           = "Audio"
 	wineRegFileHeaderVersion2 = "WINE REGISTRY Version 2"
 )
 
@@ -64,6 +65,7 @@ func EnsureBox64Registry(winePrefix string) (bool, error) {
 	if err := os.WriteFile(tmpPath, []byte(out), info.Mode().Perm()); err != nil {
 		return false, fmt.Errorf("write temp system.reg: %w", err)
 	}
+	_ = os.Chmod(tmpPath, info.Mode().Perm())
 	if err := os.Rename(tmpPath, regPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return false, fmt.Errorf("replace system.reg: %w", err)
@@ -71,9 +73,16 @@ func EnsureBox64Registry(winePrefix string) (bool, error) {
 	return true, nil
 }
 
+// escapeWineRegString escapes backslashes and double quotes for Wine .reg string literals.
+func escapeWineRegString(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return s
+}
+
 // upsertWineRegDefaultValue ensures `[section]` has `@="value"` in Wine .reg lines.
 func upsertWineRegDefaultValue(lines []string, section, value string) ([]string, bool) {
-	wantLine := fmt.Sprintf(`@="%s"`, value)
+	wantLine := fmt.Sprintf(`@="%s"`, escapeWineRegString(value))
 	wantSectionLower := "[" + strings.ToLower(section) + "]"
 
 	secStart := -1
@@ -142,6 +151,29 @@ func upsertWineRegDefaultValue(lines []string, section, value string) ([]string,
 // it creates a standard `WINE REGISTRY Version 2` file atomically. Existing formatting and
 // permissions are preserved via `.tmp` + rename.
 func EnsureWaylandDriverRegistry(winePrefix string) (bool, error) {
+	return ensureUserRegDriversValue(winePrefix, waylandRegKeyGraphics, waylandRegValueGraphics, ".wayland.tmp")
+}
+
+// EnsureAudioDriverRegistry idempotently ensures `<winePrefix>/user.reg` declares
+// `"Audio"="alsa"`, `"Audio"="pulse"`, or `"Audio"=""` (for disabled) under
+// `[Software\\Wine\\Drivers]`. Existing formatting, permissions, and sibling keys
+// (such as `"Graphics"="wayland"`) are preserved via atomic `.tmp` + rename.
+func EnsureAudioDriverRegistry(winePrefix, driver string) (bool, error) {
+	var regVal string
+	switch strings.ToLower(strings.TrimSpace(driver)) {
+	case "", "0", "off", "none", "disabled", "false":
+		regVal = ""
+	case AudioDriverALSA:
+		regVal = AudioDriverALSA
+	case AudioDriverPulse, "pulseaudio":
+		regVal = AudioDriverPulse
+	default:
+		return false, fmt.Errorf("unsupported audio driver registry value %q (supported: disabled, alsa, pulse)", driver)
+	}
+	return ensureUserRegDriversValue(winePrefix, wineRegKeyAudio, regVal, ".audio.tmp")
+}
+
+func ensureUserRegDriversValue(winePrefix, key, value, tmpSuffix string) (bool, error) {
 	cleaned := strings.TrimSpace(winePrefix)
 	if cleaned == "" {
 		return false, errors.New("winePrefix is required")
@@ -182,7 +214,7 @@ func EnsureWaylandDriverRegistry(winePrefix string) (bool, error) {
 		}
 	}
 
-	updated, changed := upsertWineRegStringValue(lines, waylandRegSectionDrivers, waylandRegKeyGraphics, waylandRegValueGraphics)
+	updated, changed := upsertWineRegStringValue(lines, waylandRegSectionDrivers, key, value)
 	if !changed && err == nil {
 		return false, nil
 	}
@@ -192,9 +224,12 @@ func EnsureWaylandDriverRegistry(winePrefix string) (bool, error) {
 		out += lineEnding
 	}
 
-	tmpPath := regPath + ".wayland.tmp"
+	tmpPath := regPath + tmpSuffix
 	if writeErr := os.WriteFile(tmpPath, []byte(out), perm); writeErr != nil {
 		return false, fmt.Errorf("write temp user.reg: %w", writeErr)
+	}
+	if err == nil {
+		_ = os.Chmod(tmpPath, perm)
 	}
 	if renameErr := os.Rename(tmpPath, regPath); renameErr != nil {
 		_ = os.Remove(tmpPath)
@@ -205,8 +240,10 @@ func EnsureWaylandDriverRegistry(winePrefix string) (bool, error) {
 
 // upsertWineRegStringValue ensures `[section]` has `"key"="value"` in Wine .reg lines.
 func upsertWineRegStringValue(lines []string, section, key, value string) ([]string, bool) {
-	wantLine := fmt.Sprintf(`"%s"="%s"`, key, value)
-	wantKeyPrefixLower := strings.ToLower(fmt.Sprintf(`"%s"=`, key))
+	escapedKey := escapeWineRegString(key)
+	escapedVal := escapeWineRegString(value)
+	wantLine := fmt.Sprintf(`"%s"="%s"`, escapedKey, escapedVal)
+	wantKeyPrefixLower := strings.ToLower(fmt.Sprintf(`"%s"=`, escapedKey))
 	wantSectionLower := "[" + strings.ToLower(section) + "]"
 
 	secStart := -1

@@ -129,15 +129,17 @@ type LaunchResult struct {
 // Supervisor orchestrates Bionic Wine, wineserver, wineboot convergence, DXVK mounting,
 // DAC IPC sockets, and dual-stream log capture.
 type Supervisor struct {
-	Runner            CommandRunner
-	Probe             SystemProbe
-	Registry          *Registry
-	Emitter           *NDJSONEmitter
-	DisplayHandler    FDMessageHandler
-	InputBridgeWriter io.Writer
-	GracePeriod       time.Duration
-	PrefixTimeout     time.Duration
-	PrefixPollPeriod  time.Duration
+	Runner             CommandRunner
+	Probe              SystemProbe
+	Registry           *Registry
+	Emitter            *NDJSONEmitter
+	DisplayHandler     FDMessageHandler
+	InputBridgeWriter  io.Writer
+	GracePeriod        time.Duration
+	PrefixTimeout      time.Duration
+	PrefixPollPeriod   time.Duration
+	RequireFreeType    bool
+	WaylandStubStarter func(ctx context.Context, runtimeDir, displayName string, width, height int, onErr func(error)) (*WaylandStub, error)
 
 	wineserverPID    atomic.Int64
 	diagMu           sync.Mutex
@@ -167,9 +169,9 @@ func NewSupervisor(runner CommandRunner, probe SystemProbe, registry *Registry, 
 	}
 }
 
-// EnsureWinePrefixLayout ensures `<prefix>/drive_c/windows/system32`, `<prefix>/dosdevices/c:`
-// (`../drive_c`), and `<prefix>/dosdevices/z:` (`/`) exist as real symlinks, repairing any
-// PRoot `--link2symlink` fake regular file or broken symlink.
+// EnsureWinePrefixLayout ensures `<prefix>/drive_c/windows/system32`, `<prefix>/drive_c/windows/Fonts`,
+// `<prefix>/dosdevices/c:` (`../drive_c`), and `<prefix>/dosdevices/z:` (`/`) exist as real
+// directories/symlinks, repairing any PRoot `--link2symlink` fake regular file or broken symlink.
 func EnsureWinePrefixLayout(prefixDir string) error {
 	cleaned := strings.TrimSpace(prefixDir)
 	if cleaned == "" {
@@ -179,6 +181,11 @@ func EnsureWinePrefixLayout(prefixDir string) error {
 	if err := os.MkdirAll(system32Dir, 0o755); err != nil {
 		return fmt.Errorf("create drive_c/windows/system32: %w", err)
 	}
+	fontsDir := filepath.Join(cleaned, "drive_c", "windows", "Fonts")
+	if err := os.MkdirAll(fontsDir, 0o755); err != nil {
+		return fmt.Errorf("create drive_c/windows/Fonts: %w", err)
+	}
+	cleanupBrokenFontSymlinks(fontsDir)
 	dosdevicesDir := filepath.Join(cleaned, "dosdevices")
 	if err := os.MkdirAll(dosdevicesDir, 0o755); err != nil {
 		return fmt.Errorf("create dosdevices dir: %w", err)
@@ -231,7 +238,25 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 	if err := EnsureWinePrefixLayout(cfg.WinePrefixDir); err != nil {
 		return false, fmt.Errorf("repair wineprefix layout: %w", err)
 	}
+	if wlRegChanged, wlRegErr := EnsureWaylandDriverRegistry(cfg.WinePrefixDir); wlRegErr != nil {
+		s.logf("[WAYLAND][REG][ERROR] ensure Wayland graphics driver registry before wineboot failed: %v", wlRegErr)
+		return false, fmt.Errorf("ensure wayland driver registry: %w", wlRegErr)
+	} else if wlRegChanged {
+		s.logf("[WAYLAND][REG] ensured [Software\\\\Wine\\\\Drivers] Graphics=wayland in user.reg before wineboot (changed=true)")
+	}
+	primaryFonts, fallbackFonts := ResolveFontSearchDirs(cfg, extractFontEnvFromSlice(env))
+	fontReport, fontErr := InjectWineFontsWithFallback(cfg.WinePrefixDir, primaryFonts, fallbackFonts)
+	if fontErr != nil {
+		s.logf("[BIONIC][FONTS][WARN] font injection during prefix prep failed: %v", fontErr)
+	}
 	if HasConvergedPrefix(cfg.WinePrefixDir) {
+		if fontErr == nil {
+			if regChanged, regErr := EnsureWineFontsRegistry(cfg.WinePrefixDir, fontReport.RegistryEntries); regErr != nil {
+				s.logf("[BIONIC][FONTS][REG][WARN] ensure Windows Fonts registry failed: %v", regErr)
+			} else if regChanged {
+				s.logf("[BIONIC][FONTS][REG] ensured [Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts] entries=%d (changed=true)", len(fontReport.RegistryEntries))
+			}
+		}
 		return false, nil
 	}
 
@@ -244,7 +269,7 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 		wineBin = filepath.Join(cfg.WineRuntimeDir, "bin", "wine")
 	}
 	bootEnv := AppendWinebootDebugChannels(env)
-	bootEnv = upsertEnvVar(bootEnv, "WINEDLLOVERRIDES", "mscoree,mshtml=d")
+	bootEnv = upsertEnvVar(bootEnv, "WINEDLLOVERRIDES", "mscoree,mshtml,winepulse.drv,winealsa.drv=d")
 	if tmpDir := extractEnvValue(bootEnv, "TMPDIR"); tmpDir != "" {
 		if resolvedTmp, fallbackUsed, tmpErr := EnsureWritableTempDir(tmpDir, filepath.Join(cfg.WinePrefixDir, "tmp")); tmpErr == nil && fallbackUsed {
 			bootEnv = upsertEnvVar(bootEnv, "TMPDIR", resolvedTmp)
@@ -328,6 +353,7 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 				streamWG.Wait()
 				if isBenignWinebootWaitDelay(proc, procErr, cfg.WinePrefixDir) {
 					s.logf("[WINEBOOT] wineboot -u exited 0 with exec.ErrWaitDelay (background Wine services inherited stdio pipes); continuing")
+					s.ensureFontsRegistryAfterInit(cfg.WinePrefixDir, fontReport, fontErr)
 					return true, nil
 				}
 				if procErr != nil {
@@ -353,10 +379,12 @@ func (s *Supervisor) InitPrefix(ctx context.Context, cfg SessionConfig, env []st
 	if procErr != nil {
 		if isBenignWinebootWaitDelay(proc, procErr, cfg.WinePrefixDir) {
 			s.logf("[WINEBOOT] wineboot -u exited 0 with exec.ErrWaitDelay (background Wine services inherited stdio pipes); continuing")
+			s.ensureFontsRegistryAfterInit(cfg.WinePrefixDir, fontReport, fontErr)
 			return true, nil
 		}
 		return false, fmt.Errorf("wineboot -u exited with error: %w", procErr)
 	}
+	s.ensureFontsRegistryAfterInit(cfg.WinePrefixDir, fontReport, fontErr)
 	return true, nil
 }
 
@@ -633,21 +661,21 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 
 		wlStub, resolvedXdg, wlErr := s.startWaylandStubWithFallback(ipcCtx, cfg, logicalW, logicalH)
 		if wlErr != nil {
-			s.logf("[WAYLAND_STUB][WARN] failed starting headless wayland stub: %v", wlErr)
-		} else {
-			waylandStub = wlStub
-			wlStub.SetLogger(func(msg string) {
-				s.logf("%s", msg)
-			})
-			xdgRuntimeDir = resolvedXdg
-			waylandDisplay = DefaultWaylandDisplayName
-			s.logf("[WAYLAND_STUB] listening on %s (%dx%d)", wlStub.SocketPath(), logicalW, logicalH)
-			defer func() {
-				if closeErr := waylandStub.Close(); closeErr != nil {
-					s.logf("[WAYLAND_STUB][WARN] close error: %v", closeErr)
-				}
-			}()
+			s.logf("[WAYLAND_STUB][ERROR] failed starting headless wayland stub: %v", wlErr)
+			return nil, fmt.Errorf("start headless wayland stub: %w", wlErr)
 		}
+		waylandStub = wlStub
+		wlStub.SetLogger(func(msg string) {
+			s.logf("%s", msg)
+		})
+		xdgRuntimeDir = resolvedXdg
+		waylandDisplay = DefaultWaylandDisplayName
+		s.logf("[WAYLAND_STUB] listening on %s (%dx%d)", wlStub.SocketPath(), logicalW, logicalH)
+		defer func() {
+			if closeErr := waylandStub.Close(); closeErr != nil {
+				s.logf("[WAYLAND_STUB][WARN] close error: %v", closeErr)
+			}
+		}()
 	}
 
 	var selfLibDir string
@@ -686,6 +714,24 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	}
 	for _, w := range builtEnv.Warnings {
 		s.logf("[WARN] %s", w)
+	}
+	if builtEnv.FreeTypeFound {
+		s.logf("[BIONIC][FREETYPE] found=%s", builtEnv.FreeTypePath)
+	} else {
+		requireFT, reason := s.shouldRequireFreeType(cfg, baseEnv, execPrep.WineLoaderPath)
+		if requireFT {
+			s.logf("[BIONIC][FREETYPE][ERROR] missing libfreetype.so / libfreetype.so.6 in [%s] (%s); aborting launch",
+				strings.Join(builtEnv.FreeTypeSearchDirs, ", "), reason)
+			return nil, fmt.Errorf("missing required FreeType library (libfreetype.so or libfreetype.so.6) in searched lib dirs [%s] (%s)",
+				strings.Join(builtEnv.FreeTypeSearchDirs, ", "), reason)
+		}
+		s.logf("[BIONIC][FREETYPE][WARN] libfreetype.so / libfreetype.so.6 not found in [%s] (%s; continuing)",
+			strings.Join(builtEnv.FreeTypeSearchDirs, ", "), reason)
+	}
+	s.logf("[BIONIC][AUDIO] requested=%s effective=%s overrides=%s",
+		builtEnv.AudioDriverRequested, builtEnv.AudioDriverEffective, builtEnv.EnvMap["WINEDLLOVERRIDES"])
+	if builtEnv.AudioFallbackReason != "" {
+		s.logf("[BIONIC][AUDIO][WARN] %s", builtEnv.AudioFallbackReason)
 	}
 	s.logf("[WAYLAND][ENV] translator=%s displayCleared=%v ldLibraryPath=%s", translatorMode, builtEnv.DisplayCleared, builtEnv.EnvMap["LD_LIBRARY_PATH"])
 
@@ -794,6 +840,37 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 
 	if err := os.MkdirAll(cfg.WinePrefixDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create wine prefix dir: %w", err)
+	}
+	if wlRegChanged, wlRegErr := EnsureWaylandDriverRegistry(cfg.WinePrefixDir); wlRegErr != nil {
+		s.logf("[WAYLAND][REG][ERROR] ensure Wayland graphics driver registry before prefix init failed: %v", wlRegErr)
+		return nil, fmt.Errorf("ensure wayland driver registry: %w", wlRegErr)
+	} else {
+		s.logf("[WAYLAND][REG] ensured [Software\\\\Wine\\\\Drivers] Graphics=wayland in user.reg before InitPrefix (changed=%v)", wlRegChanged)
+	}
+	if audioRegChanged, audioRegErr := EnsureAudioDriverRegistry(cfg.WinePrefixDir, builtEnv.AudioDriverEffective); audioRegErr != nil {
+		s.logf("[BIONIC][AUDIO][WARN] ensure Audio driver registry before prefix init failed: %v", audioRegErr)
+	} else {
+		s.logf("[BIONIC][AUDIO] ensured [Software\\\\Wine\\\\Drivers] Audio=%q in user.reg before InitPrefix (changed=%v)",
+			audioRegistryDisplayValue(builtEnv.AudioDriverEffective), audioRegChanged)
+	}
+	primaryFontDirs, fallbackFontDirs := ResolveFontSearchDirs(cfg, baseEnv)
+	fontReport, fontErr := InjectWineFontsWithFallback(cfg.WinePrefixDir, primaryFontDirs, fallbackFontDirs)
+	if fontErr != nil {
+		s.logf("[BIONIC][FONTS][WARN] font injection failed: %v", fontErr)
+	} else {
+		s.logf("[BIONIC][FONTS] dir=%s injected=%d skipped=%d arialFrom=%q",
+			fontReport.FontsDir, len(fontReport.InjectedFiles), len(fontReport.SkippedFiles), fontReport.ArialMappedFrom)
+		for _, w := range fontReport.Warnings {
+			s.logf("[BIONIC][FONTS][WARN] %s", w)
+		}
+		if hasExistingSystemReg(cfg.WinePrefixDir) {
+			if regChanged, regErr := EnsureWineFontsRegistry(cfg.WinePrefixDir, fontReport.RegistryEntries); regErr != nil {
+				s.logf("[BIONIC][FONTS][REG][WARN] pre-wineserver Windows Fonts registry sync failed: %v", regErr)
+			} else {
+				s.logf("[BIONIC][FONTS][REG] ensured [Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts] before wineserver entries=%d (changed=%v)",
+					len(fontReport.RegistryEntries), regChanged)
+			}
+		}
 	}
 	fallbackTmp := filepath.Join(cfg.WinePrefixDir, "tmp")
 	resolvedTmp, usedFallbackTmp, tmpErr := EnsureWritableTempDir(builtEnv.EnvMap["TMPDIR"], fallbackTmp)
@@ -905,10 +982,19 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	}
 
 	if wlRegChanged, wlRegErr := EnsureWaylandDriverRegistry(cfg.WinePrefixDir); wlRegErr != nil {
-		s.logf("[WAYLAND][REG][WARN] ensure Wayland graphics driver registry failed: %v", wlRegErr)
-	} else {
-		s.logf("[WAYLAND][REG] ensured [Software\\\\Wine\\\\Drivers] Graphics=wayland in user.reg (changed=%v)", wlRegChanged)
+		s.logf("[WAYLAND][REG][WARN] re-verify Wayland graphics driver registry after InitPrefix failed: %v", wlRegErr)
+	} else if wlRegChanged {
+		s.logf("[WAYLAND][REG] restored [Software\\\\Wine\\\\Drivers] Graphics=wayland in user.reg after InitPrefix")
 	}
+
+	if audioRegChanged, audioRegErr := EnsureAudioDriverRegistry(cfg.WinePrefixDir, builtEnv.AudioDriverEffective); audioRegErr != nil {
+		s.logf("[BIONIC][AUDIO][WARN] re-verify Audio driver registry after InitPrefix failed: %v", audioRegErr)
+	} else if audioRegChanged {
+		s.logf("[BIONIC][AUDIO] restored [Software\\\\Wine\\\\Drivers] Audio=%q in user.reg after InitPrefix",
+			audioRegistryDisplayValue(builtEnv.AudioDriverEffective))
+	}
+
+	s.ensureFontsRegistryAfterInit(cfg.WinePrefixDir, fontReport, fontErr)
 
 	s.logPrefixRegSizes(cfg.WinePrefixDir)
 
@@ -1215,11 +1301,106 @@ func (s *Supervisor) triggerServerQueueFDDiag(sourceTag string) {
 	})
 }
 
+func audioRegistryDisplayValue(effective string) string {
+	switch effective {
+	case AudioDriverALSA, AudioDriverPulse:
+		return effective
+	default:
+		return ""
+	}
+}
+
+func (s *Supervisor) ensureFontsRegistryAfterInit(winePrefixDir string, fontReport FontInjectionReport, fontErr error) {
+	if fontErr != nil {
+		return
+	}
+	regChanged, regErr := EnsureWineFontsRegistry(winePrefixDir, fontReport.RegistryEntries)
+	if regErr != nil {
+		s.logf("[BIONIC][FONTS][REG][WARN] ensure Windows Fonts registry failed: %v", regErr)
+		return
+	}
+	if len(fontReport.RegistryEntries) > 0 {
+		s.logf("[BIONIC][FONTS][REG] ensured [Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts] entries=%d (changed=%v)",
+			len(fontReport.RegistryEntries), regChanged)
+	}
+}
+
+func (s *Supervisor) shouldRequireFreeType(cfg SessionConfig, baseEnv map[string]string, wineLoaderPath string) (bool, string) {
+	if s.RequireFreeType {
+		return true, "supervisor RequireFreeType=true"
+	}
+	lookup := func(m map[string]string) (string, bool) {
+		for k, v := range m {
+			if strings.EqualFold(strings.TrimSpace(k), EnvRequireFreeType) {
+				return strings.TrimSpace(v), true
+			}
+		}
+		return "", false
+	}
+	if v, ok := lookup(cfg.ExtraEnv); ok && v != "" {
+		switch strings.ToLower(v) {
+		case "1", "true", "yes", "strict":
+			return true, EnvRequireFreeType + "=" + v
+		case "0", "false", "no", "warn":
+			return false, EnvRequireFreeType + "=" + v
+		}
+	}
+	if v, ok := lookup(baseEnv); ok && v != "" {
+		switch strings.ToLower(v) {
+		case "1", "true", "yes", "strict":
+			return true, EnvRequireFreeType + "=" + v
+		case "0", "false", "no", "warn":
+			return false, EnvRequireFreeType + "=" + v
+		}
+	}
+	if hasPopulatedBionicWineRuntime(cfg.WineRuntimeDir, wineLoaderPath) {
+		return true, "populated Bionic Wine runtime detected"
+	}
+	return false, "mock/non-ELF runtime detected"
+}
+
+func hasPopulatedBionicWineRuntime(wineRuntimeDir, wineLoaderPath string) bool {
+	if strings.TrimSpace(wineLoaderPath) != "" && isELFFile(wineLoaderPath) {
+		return true
+	}
+	cleanedRoot := strings.TrimSpace(wineRuntimeDir)
+	if cleanedRoot == "" {
+		return false
+	}
+	cleanedRoot = filepath.Clean(cleanedRoot)
+	if info, err := os.Stat(filepath.Join(cleanedRoot, "BUILD_METADATA.json")); err == nil && !info.IsDir() {
+		return true
+	}
+	for _, libDir := range []string{
+		filepath.Join(cleanedRoot, "lib"),
+		filepath.Join(cleanedRoot, "lib", "wine", "aarch64-unix"),
+	} {
+		entries, err := os.ReadDir(libDir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			if isSharedLibName(strings.ToLower(entry.Name())) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Supervisor) startWaylandStubWithFallback(
 	ctx context.Context,
 	cfg SessionConfig,
 	logicalW, logicalH int,
 ) (*WaylandStub, string, error) {
+	starter := s.WaylandStubStarter
+	if starter == nil {
+		starter = StartWaylandStub
+	}
+
 	candidates := make([]string, 0, 4)
 	if strings.TrimSpace(cfg.WinePrefixDir) != "" {
 		candidates = append(candidates, filepath.Join(filepath.Clean(cfg.WinePrefixDir), ".xdg_runtime"))
@@ -1234,16 +1415,36 @@ func (s *Supervisor) startWaylandStubWithFallback(
 		}
 	}
 	candidates = dedupePreserveOrder(candidates)
+	if len(candidates) == 0 {
+		return nil, "", errors.New("no candidate XDG_RUNTIME_DIR available for wayland stub")
+	}
 
 	var lastErr error
+	allSunPathTooLong := true
 	for _, dir := range candidates {
-		stub, err := StartWaylandStub(ctx, dir, DefaultWaylandDisplayName, logicalW, logicalH, func(e error) {
+		stub, err := starter(ctx, dir, DefaultWaylandDisplayName, logicalW, logicalH, func(e error) {
 			s.logf("[WAYLAND_STUB][WARN] %v", e)
 		})
 		if err == nil {
 			return stub, dir, nil
 		}
 		lastErr = err
+		if !strings.Contains(err.Error(), "sun_path") {
+			allSunPathTooLong = false
+		}
+	}
+	if allSunPathTooLong {
+		if tmpDir := strings.TrimSpace(os.TempDir()); tmpDir != "" {
+			sum := sha256.Sum256([]byte(filepath.Clean(cfg.WinePrefixDir)))
+			shortDir := filepath.Join(tmpDir, "wl-"+hex.EncodeToString(sum[:4]))
+			stub, err := starter(ctx, shortDir, DefaultWaylandDisplayName, logicalW, logicalH, func(e error) {
+				s.logf("[WAYLAND_STUB][WARN] %v", e)
+			})
+			if err == nil {
+				return stub, shortDir, nil
+			}
+			lastErr = err
+		}
 	}
 	return nil, "", lastErr
 }

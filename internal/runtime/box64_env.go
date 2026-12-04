@@ -191,6 +191,29 @@ func BuildBox64Env(opts Box64EnvOptions) (*BuiltBionicEnv, error) {
 		env["BOX64_DYNAREC_STRONGMEM"] = strings.TrimSpace(v)
 	}
 
+	// Re-check FreeType after Box64 library directories have been merged into LD_LIBRARY_PATH.
+	if !built.FreeTypeFound && box64Dir != "" {
+		updatedSearchDirs := collectFreeTypeSearchDirs(env["LD_LIBRARY_PATH"], built.FreeTypeSearchDirs...)
+		built.FreeTypeSearchDirs = updatedSearchDirs
+		if ftPath, ftFound := CheckFreeTypeLibrary(updatedSearchDirs); ftFound {
+			built.FreeTypeFound = true
+			built.FreeTypePath = ftPath
+			filteredWarnings := make([]string, 0, len(built.Warnings))
+			for _, w := range built.Warnings {
+				if !strings.HasPrefix(w, freeTypeMissingWarningPrefix) {
+					filteredWarnings = append(filteredWarnings, w)
+				}
+			}
+			built.Warnings = filteredWarnings
+		} else {
+			for i, w := range built.Warnings {
+				if strings.HasPrefix(w, freeTypeMissingWarningPrefix) {
+					built.Warnings[i] = formatMissingFreeTypeWarning(updatedSearchDirs)
+				}
+			}
+		}
+	}
+
 	slice := make([]string, 0, len(env))
 	for k, v := range env {
 		slice = append(slice, k+"="+v)

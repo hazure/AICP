@@ -26,8 +26,13 @@ const (
 	EnvVKInstanceLayers  = "VK_INSTANCE_LAYERS"
 	EnvVKLayerPath       = "VK_LAYER_PATH"
 	EnvComponentManifest = "AICR_COMPONENT_MANIFEST"
+	EnvAudioDriver       = "AICL_AUDIO_DRIVER"
 	DefaultDACLayerName  = "VK_LAYER_AICL_DAC"
 	DisplayBackendAHBDAC = "ahb-dac"
+	AudioDriverDisabled  = "disabled"
+	AudioDriverALSA      = "alsa"
+	AudioDriverPulse     = "pulse"
+	AudioDriverAuto      = "auto"
 )
 
 // Supported touch, pointer, and keyboard input event types over DACInputSocket.
@@ -75,6 +80,7 @@ type SessionConfig struct {
 	DXVKDLLs              []string          `json:"dxvkDlls,omitempty"`
 	Translator            string            `json:"translator,omitempty"`
 	Box64Dir              string            `json:"box64Dir,omitempty"`
+	AudioDriver           string            `json:"audioDriver,omitempty"`
 	ComponentManifestPath string            `json:"componentManifestPath,omitempty"`
 	ComponentHashes       map[string]string `json:"componentHashes,omitempty"`
 	PIDFilePath           string            `json:"pidFilePath,omitempty"`
