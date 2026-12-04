@@ -432,4 +432,41 @@ func TestBuildAndWriteComponentLayoutDescriptor(t *testing.T) {
 			t.Fatalf("missing staged file %s: %v", expected, statErr)
 		}
 	}
+
+	// Verify single unified AICP package staging (engine + layout.json + deps/* + SHA256SUMS.txt)
+	srcWine := filepath.Join(t.TempDir(), "src_wine")
+	if err := os.MkdirAll(filepath.Join(srcWine, "bin"), 0o755); err != nil {
+		t.Fatalf("mkdir src_wine: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcWine, "bin", "wine"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write stub wine: %v", err)
+	}
+	srcBox64 := filepath.Join(t.TempDir(), "src_box64")
+	if err := os.MkdirAll(srcBox64, 0o755); err != nil {
+		t.Fatalf("mkdir src_box64: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcBox64, "wowbox64.dll"), []byte("MZ-box64"), 0o644); err != nil {
+		t.Fatalf("write stub wowbox64: %v", err)
+	}
+	unifiedDir := filepath.Join(t.TempDir(), "aicp_unified")
+	unifiedDesc, err := WriteUnifiedAicpBundle(UnifiedBundleOptions{
+		OutDir:           unifiedDir,
+		BinaryPath:       fakeBin,
+		DepsManifestPath: manifestPath,
+		SubdirSources: map[string]string{
+			"bionic_wine": srcWine,
+			"box64":       srcBox64,
+		},
+	})
+	if err != nil {
+		t.Fatalf("WriteUnifiedAicpBundle failed: %v", err)
+	}
+	if unifiedDesc.PackageMode != PackageModeUnified {
+		t.Fatalf("expected packageMode=%q, got %q", PackageModeUnified, unifiedDesc.PackageMode)
+	}
+	for _, rel := range []string{"layout.json", "libaicr.so", "SHA256SUMS.txt", filepath.Join("deps", "bionic_wine", "bin", "wine"), filepath.Join("deps", "box64", "wowbox64.dll")} {
+		if _, statErr := os.Stat(filepath.Join(unifiedDir, rel)); statErr != nil {
+			t.Fatalf("missing unified bundle file %s: %v", rel, statErr)
+		}
+	}
 }

@@ -25,6 +25,7 @@ const (
 	RoleNonVisualGraphics   = "non_visual_graphics_layer"
 	RoleDisplayBridgeLayer  = "display_bridge_layer"
 	RoleVisualHostUi        = "visual_host_ui_and_display"
+	PackageModeUnified      = "unified_bundle"
 )
 
 // ComponentLayoutDescriptor declares AICP runtime capabilities, concrete pinned versions,
@@ -35,6 +36,7 @@ type ComponentLayoutDescriptor struct {
 	SchemaVersion int                    `json:"schemaVersion"`
 	ComponentID   string                 `json:"componentId"`
 	ComponentRole string                 `json:"componentRole,omitempty"`
+	PackageMode   string                 `json:"packageMode,omitempty"`
 	DisplayName   string                 `json:"displayName"`
 	Version       string                 `json:"version"`
 	BuildNumber   string                 `json:"buildNumber"`
@@ -190,6 +192,7 @@ func BuildComponentLayoutDescriptor(depsManifestPath string) (ComponentLayoutDes
 		SchemaVersion: ComponentLayoutSchemaVersion,
 		ComponentID:   "aicp",
 		ComponentRole: RoleNonVisualEngine,
+		PackageMode:   PackageModeUnified,
 		DisplayName:   "AICP Box64 + Wine 兼容环境",
 		Version:       ver,
 		BuildNumber:   v.BuildNumber,
@@ -547,6 +550,113 @@ func WriteEngineComponentBundle(outDir, binaryPath, depsManifestPath string) (Co
 		return ComponentLayoutDescriptor{}, fmt.Errorf("write SHA256SUMS.txt: %w", err)
 	}
 	return desc, nil
+}
+
+// UnifiedBundleOptions defines source directories merged into a single versioned AICP package.
+type UnifiedBundleOptions struct {
+	OutDir           string
+	BinaryPath       string
+	DepsManifestPath string
+	SubdirSources    map[string]string // e.g. "bionic_wine", "box64", "dxvk", "dac_layer" -> source dir
+}
+
+// WriteUnifiedAicpBundle merges the non-visual engine binary, self-describing `layout.json`,
+// and all provided runtime subdirectories under `deps/<id>/` into a single versioned bundle directory
+// with a streaming `SHA256SUMS.txt` manifest.
+func WriteUnifiedAicpBundle(opts UnifiedBundleOptions) (ComponentLayoutDescriptor, error) {
+	cleanDir := strings.TrimSpace(opts.OutDir)
+	if cleanDir == "" {
+		return ComponentLayoutDescriptor{}, errors.New("unified bundle output directory is required")
+	}
+	desc, err := WriteEngineComponentBundle(cleanDir, opts.BinaryPath, opts.DepsManifestPath)
+	if err != nil {
+		return ComponentLayoutDescriptor{}, err
+	}
+	sumLines := make([]string, 0, 16)
+	for _, rootFile := range []string{"layout.json", filepath.Base(strings.TrimSpace(opts.BinaryPath))} {
+		if rootFile == "" || rootFile == "." {
+			continue
+		}
+		full := filepath.Join(cleanDir, rootFile)
+		if info, statErr := os.Stat(full); statErr == nil && !info.IsDir() {
+			sha, hashErr := streamFileSHA256(full)
+			if hashErr != nil {
+				return ComponentLayoutDescriptor{}, hashErr
+			}
+			sumLines = append(sumLines, fmt.Sprintf("%s  %s", sha, rootFile))
+		}
+	}
+
+	subdirOrder := []string{"bionic_wine", "box64", "dxvk", "dac_layer"}
+	for _, sub := range subdirOrder {
+		srcDir := strings.TrimSpace(opts.SubdirSources[sub])
+		if srcDir == "" {
+			continue
+		}
+		dstRoot := filepath.Join(cleanDir, "deps", sub)
+		if err := copyDirStreaming(srcDir, dstRoot, cleanDir, &sumLines); err != nil {
+			return ComponentLayoutDescriptor{}, fmt.Errorf("stage unified dep %s: %w", sub, err)
+		}
+	}
+
+	sumsPayload := strings.Join(sumLines, "\n") + "\n"
+	if _, _, err := storage.WriteFileAtomicStream(filepath.Join(cleanDir, "SHA256SUMS.txt"), 0o644, func(w io.Writer) error {
+		_, writeErr := io.Copy(w, strings.NewReader(sumsPayload))
+		return writeErr
+	}); err != nil {
+		return ComponentLayoutDescriptor{}, fmt.Errorf("write unified SHA256SUMS.txt: %w", err)
+	}
+	return desc, nil
+}
+
+func copyDirStreaming(srcRoot, dstRoot, bundleRoot string, sumLines *[]string) error {
+	return filepath.Walk(srcRoot, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcRoot, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return os.MkdirAll(dstRoot, 0o755)
+		}
+		target := filepath.Join(dstRoot, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		perm := info.Mode().Perm()
+		if perm == 0 {
+			perm = 0o644
+		}
+		if _, _, err := storage.WriteFileAtomicStream(target, perm, func(w io.Writer) error {
+			src, openErr := os.Open(path)
+			if openErr != nil {
+				return openErr
+			}
+			defer src.Close()
+			_, copyErr := io.Copy(w, src)
+			return copyErr
+		}); err != nil {
+			return err
+		}
+		sha, err := streamFileSHA256(target)
+		if err != nil {
+			return err
+		}
+		bundleRel, err := filepath.Rel(bundleRoot, target)
+		if err != nil {
+			return err
+		}
+		*sumLines = append(*sumLines, fmt.Sprintf("%s  %s", sha, filepath.ToSlash(bundleRel)))
+		return nil
+	})
 }
 
 func displayNameForComponentID(id, fallback string) string {

@@ -187,13 +187,26 @@ jobs:
             tar -czf dist/artifacts/wine-bionic-arm64.tar.gz -C dist bionic_wine
           fi
 
+      - name: Assemble unified versioned AICP component bundle (aicp-bundle-v0.1.0i-arm64.tar.gz)
+        run: |
+          mkdir -p dist/aicp_unified/deps/bionic_wine dist/aicp_unified/deps/dac_layer dist/aicp_unified/deps/box64 dist/aicp_unified/deps/dxvk
+          cp dist/artifacts/libaicr.so dist/aicp_unified/libaicr.so
+          go run ./cmd/aicp layout --json --manifest configs/deps_manifest.json --out dist/aicp_unified/layout.json >/dev/null
+          tar -xzf dist/artifacts/wine-bionic-arm64.tar.gz -C dist/aicp_unified/deps/bionic_wine
+          tar -xzf dist/artifacts/aicl-dac-arm64.tar.gz -C dist/aicp_unified/deps/dac_layer
+          (
+            cd dist/aicp_unified
+            find . -type f ! -name 'SHA256SUMS.txt' | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS.txt
+          )
+          tar -czf dist/artifacts/aicp-bundle-v0.1.0i-arm64.tar.gz -C dist/aicp_unified .
+
       - name: Generate unified SHA256SUMS.txt and deps_manifest_snippet.json
         env:
           WINE_SOURCE_REF: ${{ inputs.wine_source_ref || 'wine-11.16' }}
         run: |
           (
             cd dist/artifacts
-            sha256sum libaicr.so aicp-engine-arm64.tar.gz aicl-dac-arm64.tar.gz wine-bionic-arm64.tar.gz > SHA256SUMS.txt
+            sha256sum libaicr.so aicp-engine-arm64.tar.gz aicp-bundle-v0.1.0i-arm64.tar.gz aicl-dac-arm64.tar.gz wine-bionic-arm64.tar.gz > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
           python3 - <<'PY'
@@ -206,6 +219,7 @@ jobs:
           snippet = {
               "aicr": meta("libaicr.so"),
               "aicp_engine": meta("aicp-engine-arm64.tar.gz"),
+              "aicp_unified_bundle": meta("aicp-bundle-v0.1.0i-arm64.tar.gz"),
               "dac_layer": meta("aicl-dac-arm64.tar.gz"),
               "bionic_wine": {**meta("wine-bionic-arm64.tar.gz"), "version": os.environ.get("WINE_SOURCE_REF", "wine-11.16")},
           }
@@ -221,6 +235,7 @@ jobs:
           path: |
             dist/artifacts/libaicr.so
             dist/artifacts/aicp-engine-arm64.tar.gz
+            dist/artifacts/aicp-bundle-v0.1.0i-arm64.tar.gz
             dist/artifacts/aicl-dac-arm64.tar.gz
             dist/artifacts/wine-bionic-arm64.tar.gz
             dist/artifacts/SHA256SUMS.txt

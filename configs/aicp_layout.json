@@ -2,9 +2,10 @@
   "schemaVersion": 1,
   "componentId": "aicp",
   "componentRole": "non_visual_engine",
+  "packageMode": "unified_bundle",
   "displayName": "AICP Box64 + Wine 兼容环境",
-  "version": "v0.1.0h",
-  "buildNumber": "17",
+  "version": "v0.1.0i",
+  "buildNumber": "18",
   "translator": "box64",
   "layerBoundary": {
     "visualHostRole": "visual_host_ui_and_display",
@@ -60,7 +61,7 @@
     {
       "id": "aicp",
       "displayName": "AICP 引擎",
-      "version": "v0.1.0h",
+      "version": "v0.1.0i",
       "role": "non_visual_engine"
     },
     {
@@ -128,7 +129,7 @@
       {
         "key": "aicp",
         "label": "AICP 引擎",
-        "value": "v0.1.0h",
+        "value": "v0.1.0i",
         "icon": "extension"
       },
       {
