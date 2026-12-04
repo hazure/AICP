@@ -13,6 +13,7 @@ const (
 	fexRegSectionX86          = `Software\\Microsoft\\Wow64\\x86`
 	fexDefaultAMD64DLL        = "libarm64ecfex.dll"
 	fexDefaultX86DLL          = "libwow64fex.dll"
+	box64DefaultX86DLL        = "wowbox64.dll"
 	waylandRegSectionDrivers  = `Software\\Wine\\Drivers`
 	waylandRegKeyGraphics     = "Graphics"
 	waylandRegValueGraphics   = "wayland"
@@ -24,6 +25,17 @@ const (
 // `[Software\\Microsoft\\Wow64\\amd64]` and `[Software\\Microsoft\\Wow64\\x86]`.
 // Existing file formatting (LF vs CRLF) and permissions are preserved via atomic write.
 func EnsureFEXRegistry(winePrefix string) (bool, error) {
+	return ensureWow64Registry(winePrefix, fexDefaultAMD64DLL, fexDefaultX86DLL, ".fex.tmp")
+}
+
+// EnsureBox64Registry idempotently ensures `<winePrefix>/system.reg` declares
+// `wowbox64.dll` under `[Software\\Microsoft\\Wow64\\x86]` (preserving ARM64EC
+// `libarm64ecfex.dll` under `amd64`). Existing formatting and permissions are preserved atomically.
+func EnsureBox64Registry(winePrefix string) (bool, error) {
+	return ensureWow64Registry(winePrefix, fexDefaultAMD64DLL, box64DefaultX86DLL, ".box64.tmp")
+}
+
+func ensureWow64Registry(winePrefix, amd64DLL, x86DLL, tmpSuffix string) (bool, error) {
 	cleaned := strings.TrimSpace(winePrefix)
 	if cleaned == "" {
 		return false, errors.New("winePrefix is required")
@@ -54,8 +66,8 @@ func EnsureFEXRegistry(winePrefix string) (bool, error) {
 	lines := strings.Split(normalized, "\n")
 
 	var changed1, changed2 bool
-	lines, changed1 = upsertWineRegDefaultValue(lines, fexRegSectionAMD64, fexDefaultAMD64DLL)
-	lines, changed2 = upsertWineRegDefaultValue(lines, fexRegSectionX86, fexDefaultX86DLL)
+	lines, changed1 = upsertWineRegDefaultValue(lines, fexRegSectionAMD64, amd64DLL)
+	lines, changed2 = upsertWineRegDefaultValue(lines, fexRegSectionX86, x86DLL)
 	if !changed1 && !changed2 {
 		return false, nil
 	}
@@ -65,7 +77,7 @@ func EnsureFEXRegistry(winePrefix string) (bool, error) {
 		out += lineEnding
 	}
 
-	tmpPath := regPath + ".fex.tmp"
+	tmpPath := regPath + tmpSuffix
 	if err := os.WriteFile(tmpPath, []byte(out), info.Mode().Perm()); err != nil {
 		return false, fmt.Errorf("write temp system.reg: %w", err)
 	}

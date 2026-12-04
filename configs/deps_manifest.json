@@ -234,6 +234,31 @@
         "apiLevel": 28
       },
       "notes": "Verified Android NDK r27c API 28 Vulkan Implicit Layer archive built via CI run 47043381881 and published as Pre-Release wine-bionic-arm64-the412-v19-r14."
+    },
+    {
+      "id": "box64",
+      "name": "Box64 / Hangover WoW64 PE DLL Bundle (wowbox64.dll via hangover_11.16_dlls.tar)",
+      "version": "hangover-11.16",
+      "kind": "archive_extract",
+      "required": false,
+      "tolerant": true,
+      "targetDir": "deps/box64",
+      "archiveName": "hangover_11.16_dlls.tar",
+      "url": "https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_dlls.tar",
+      "mirrors": [
+        "https://ghfast.top/https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_dlls.tar",
+        "https://gh-proxy.com/https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_dlls.tar"
+      ],
+      "sha256": "645bcdf861db157b9057854c98797cedb477a00723429a1b996450dfb28fc6d2",
+      "sizeBytes": 30126080,
+      "extractBasenames": [
+        "wowbox64.dll"
+      ],
+      "expectedOutputs": [
+        "wowbox64.dll"
+      ],
+      "expectedSha256Status": "verified_offline_cache",
+      "notes": "Reuses verified offline cache deps/_cache/hangover_11.16_dlls.tar (30,126,080 bytes) containing wowbox64.dll (4,676,096 bytes) for Box64 WoW64 translation."
     }
   ]
 }

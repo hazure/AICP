@@ -72,6 +72,8 @@ type SessionConfig struct {
 	DXVKDir           string            `json:"dxvkDir,omitempty"`
 	DXVKDLLs          []string          `json:"dxvkDlls,omitempty"`
 	FEXRootFS         string            `json:"fexRootfs,omitempty"`
+	Translator        string            `json:"translator,omitempty"`
+	Box64Dir          string            `json:"box64Dir,omitempty"`
 	PIDFilePath       string            `json:"pidFilePath,omitempty"`
 	ExtraEnv          map[string]string `json:"extraEnv,omitempty"`
 }

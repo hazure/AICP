@@ -135,14 +135,16 @@ var DefaultFEXUnixLibNames = []string{"libarm64ecfex.so", "libwow64fex.so"}
 
 // LaunchResult summarizes a completed or stopped Bionic Wine runtime session.
 type LaunchResult struct {
-	SessionID         string          `json:"sessionId"`
-	ExitCode          int             `json:"exitCode"`
-	GPU               GpuProbeResult  `json:"gpu"`
-	PrefixInitialized bool            `json:"prefixInitialized"`
-	DXVK              DXVKMountReport `json:"dxvk"`
-	FEX               FEXMountReport  `json:"fex,omitempty"`
-	DisplaySocketPath string          `json:"displaySocketPath,omitempty"`
-	InputSocketPath   string          `json:"inputSocketPath,omitempty"`
+	SessionID         string            `json:"sessionId"`
+	ExitCode          int               `json:"exitCode"`
+	GPU               GpuProbeResult    `json:"gpu"`
+	PrefixInitialized bool              `json:"prefixInitialized"`
+	Translator        string            `json:"translator,omitempty"`
+	DXVK              DXVKMountReport   `json:"dxvk"`
+	FEX               FEXMountReport    `json:"fex,omitempty"`
+	Box64             *Box64MountReport `json:"box64,omitempty"`
+	DisplaySocketPath string            `json:"displaySocketPath,omitempty"`
+	InputSocketPath   string            `json:"inputSocketPath,omitempty"`
 }
 
 // Supervisor orchestrates Bionic Wine, wineserver, wineboot convergence, DXVK mounting,
@@ -404,6 +406,74 @@ func HasConvergedPrefix(prefixDir string) bool {
 	return err1 == nil && !tsInfo.IsDir() && err2 == nil && !regInfo.IsDir()
 }
 
+func scanMatchingRuntimeFiles(rootDir string, wantedNames []string) (map[string]string, error) {
+	cleaned := strings.TrimSpace(rootDir)
+	if cleaned == "" || len(wantedNames) == 0 {
+		return nil, nil
+	}
+	info, err := os.Stat(cleaned)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat runtime dir %s: %w", cleaned, err)
+	}
+	if !info.IsDir() {
+		return nil, nil
+	}
+
+	wantLower := make(map[string]string, len(wantedNames))
+	for _, name := range wantedNames {
+		wantLower[strings.ToLower(name)] = name
+	}
+	sources := make(map[string]string, len(wantedNames))
+	walkErr := filepath.WalkDir(cleaned, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if canonical, ok := wantLower[strings.ToLower(d.Name())]; ok {
+			if _, exists := sources[canonical]; !exists {
+				sources[canonical] = path
+			}
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return nil, fmt.Errorf("scan runtime dir %s: %w", cleaned, walkErr)
+	}
+	return sources, nil
+}
+
+func copyRuntimeFileIfChanged(srcPath, dstDir, name string, mode os.FileMode) (bool, string, error) {
+	dstPath := filepath.Join(dstDir, name)
+	srcInfo, statSrcErr := os.Stat(srcPath)
+	if statSrcErr != nil {
+		return false, "", fmt.Errorf("stat source %s: %w", srcPath, statSrcErr)
+	}
+	srcHash, hashErr := streamFileSHA256(srcPath)
+	if hashErr != nil {
+		return false, "", fmt.Errorf("hash source %s: %w", srcPath, hashErr)
+	}
+	if dstInfo, statErr := os.Stat(dstPath); statErr == nil && !dstInfo.IsDir() && dstInfo.Size() == srcInfo.Size() {
+		dstHash, dstHashErr := streamFileSHA256(dstPath)
+		if dstHashErr == nil && dstHash == srcHash {
+			if mode != 0 {
+				_ = os.Chmod(dstPath, mode)
+			}
+			return false, srcHash, nil
+		}
+	}
+	if copyErr := atomicCopyFile(srcPath, dstPath); copyErr != nil {
+		return false, "", fmt.Errorf("atomic mount %s into %s: %w", name, dstDir, copyErr)
+	}
+	if mode != 0 {
+		if chmodErr := os.Chmod(dstPath, mode); chmodErr != nil {
+			return false, "", fmt.Errorf("chmod %o on %s: %w", mode, dstPath, chmodErr)
+		}
+	}
+	return true, srcHash, nil
+}
+
 // MountFEXDLLs recursively scans fexDir (root and common subdirs such as
 // `lib/wine/aarch64-windows`, `system32`, `aarch64-unix`, etc.) for `libarm64ecfex.dll`
 // and `libwow64fex.dll` (plus optional `libarm64ecfex.so` / `libwow64fex.so`), comparing
@@ -411,55 +481,15 @@ func HasConvergedPrefix(prefixDir string) bool {
 func MountFEXDLLs(fexDir, winePrefixDir, wineRuntimeDir string) (FEXMountReport, error) {
 	system32Dir := filepath.Join(winePrefixDir, "drive_c", "windows", "system32")
 	report := FEXMountReport{System32Dir: system32Dir}
-	cleanedFex := strings.TrimSpace(fexDir)
-	if cleanedFex == "" {
-		return report, nil
-	}
-	fexInfo, err := os.Stat(cleanedFex)
+
+	allWanted := make([]string, 0, len(DefaultFEXDLLNames)+len(DefaultFEXUnixLibNames))
+	allWanted = append(allWanted, DefaultFEXDLLNames...)
+	allWanted = append(allWanted, DefaultFEXUnixLibNames...)
+	matched, err := scanMatchingRuntimeFiles(fexDir, allWanted)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return report, nil
-		}
-		return report, fmt.Errorf("stat fex dir %s: %w", cleanedFex, err)
+		return report, err
 	}
-	if !fexInfo.IsDir() {
-		return report, nil
-	}
-
-	dllSources := make(map[string]string, len(DefaultFEXDLLNames))
-	wantDllLower := make(map[string]string, len(DefaultFEXDLLNames))
-	for _, dll := range DefaultFEXDLLNames {
-		wantDllLower[strings.ToLower(dll)] = dll
-	}
-	unixSources := make(map[string]string, len(DefaultFEXUnixLibNames))
-	wantUnixLower := make(map[string]string, len(DefaultFEXUnixLibNames))
-	for _, so := range DefaultFEXUnixLibNames {
-		wantUnixLower[strings.ToLower(so)] = so
-	}
-
-	walkErr := filepath.WalkDir(cleanedFex, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if d.IsDir() {
-			return nil
-		}
-		lowerName := strings.ToLower(d.Name())
-		if canonical, ok := wantDllLower[lowerName]; ok {
-			if _, exists := dllSources[canonical]; !exists {
-				dllSources[canonical] = path
-			}
-		} else if canonical, ok := wantUnixLower[lowerName]; ok {
-			if _, exists := unixSources[canonical]; !exists {
-				unixSources[canonical] = path
-			}
-		}
-		return nil
-	})
-	if walkErr != nil {
-		return report, fmt.Errorf("scan fex dir %s: %w", cleanedFex, walkErr)
-	}
-	if len(dllSources) == 0 && len(unixSources) == 0 {
+	if len(matched) == 0 {
 		return report, nil
 	}
 
@@ -480,57 +510,20 @@ func MountFEXDLLs(fexDir, winePrefixDir, wineRuntimeDir string) (FEXMountReport,
 		}
 	}
 
-	copyIfChanged := func(srcPath, dstDir, name string, mode os.FileMode) (bool, string, error) {
-		dstPath := filepath.Join(dstDir, name)
-		srcInfo, statSrcErr := os.Stat(srcPath)
-		if statSrcErr != nil {
-			return false, "", fmt.Errorf("stat fex source %s: %w", srcPath, statSrcErr)
-		}
-		srcHash, hashErr := streamFileSHA256(srcPath)
-		if hashErr != nil {
-			return false, "", fmt.Errorf("hash fex source %s: %w", srcPath, hashErr)
-		}
-		if dstInfo, statErr := os.Stat(dstPath); statErr == nil && !dstInfo.IsDir() && dstInfo.Size() == srcInfo.Size() {
-			dstHash, dstHashErr := streamFileSHA256(dstPath)
-			if dstHashErr == nil && dstHash == srcHash {
-				if mode != 0 {
-					_ = os.Chmod(dstPath, mode)
-				}
-				return false, srcHash, nil
-			}
-		}
-		if copyErr := atomicCopyFile(srcPath, dstPath); copyErr != nil {
-			return false, "", fmt.Errorf("atomic mount fex %s into %s: %w", name, dstDir, copyErr)
-		}
-		if mode != 0 {
-			if chmodErr := os.Chmod(dstPath, mode); chmodErr != nil {
-				return false, "", fmt.Errorf("chmod %o on %s: %w", mode, dstPath, chmodErr)
-			}
-		}
-		return true, srcHash, nil
-	}
-
-	shortHash := func(full string) string {
-		if len(full) >= 8 {
-			return full[:8]
-		}
-		return full
-	}
-
 	for _, dllName := range DefaultFEXDLLNames {
-		srcPath, ok := dllSources[dllName]
+		srcPath, ok := matched[dllName]
 		if !ok {
 			continue
 		}
-		copied, srcHash, copyErr := copyIfChanged(srcPath, system32Dir, dllName, 0)
+		copied, srcHash, copyErr := copyRuntimeFileIfChanged(srcPath, system32Dir, dllName, 0)
 		if copyErr != nil {
 			return report, copyErr
 		}
 		switch strings.ToLower(dllName) {
 		case "libarm64ecfex.dll":
-			report.ECSha8 = shortHash(srcHash)
+			report.ECSha8 = shortSHA8(srcHash)
 		case "libwow64fex.dll":
-			report.WowSha8 = shortHash(srcHash)
+			report.WowSha8 = shortSHA8(srcHash)
 		}
 		if copied {
 			report.CopiedCount++
@@ -540,7 +533,7 @@ func MountFEXDLLs(fexDir, winePrefixDir, wineRuntimeDir string) (FEXMountReport,
 		report.MountedDLLs = append(report.MountedDLLs, dllName)
 
 		if wineAarch64Dir != "" {
-			copiedWine, _, wineCopyErr := copyIfChanged(srcPath, wineAarch64Dir, dllName, 0)
+			copiedWine, _, wineCopyErr := copyRuntimeFileIfChanged(srcPath, wineAarch64Dir, dllName, 0)
 			if wineCopyErr == nil {
 				report.WineAarch64Dir = wineAarch64Dir
 				if copiedWine {
@@ -554,11 +547,11 @@ func MountFEXDLLs(fexDir, winePrefixDir, wineRuntimeDir string) (FEXMountReport,
 
 	if wineUnixDir != "" {
 		for _, soName := range DefaultFEXUnixLibNames {
-			srcPath, ok := unixSources[soName]
+			srcPath, ok := matched[soName]
 			if !ok {
 				continue
 			}
-			copiedUnix, _, unixCopyErr := copyIfChanged(srcPath, wineUnixDir, soName, 0o755)
+			copiedUnix, _, unixCopyErr := copyRuntimeFileIfChanged(srcPath, wineUnixDir, soName, 0o755)
 			if unixCopyErr != nil {
 				return report, unixCopyErr
 			}
@@ -775,23 +768,40 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		}
 	}
 
-	builtEnv, err := BuildBionicEnv(BionicEnvOptions{
-		Session:        cfg,
-		GPU:            gpu,
-		BaseEnv:        baseEnv,
-		VulkanShimDir:  vulkanShimDir,
-		XDGRuntimeDir:  xdgRuntimeDir,
-		WaylandDisplay: waylandDisplay,
-		SelfLibDir:     selfLibDir,
-		ExtraLibsDir:   extraLibsDir,
-	})
+	translatorMode := ResolveTranslatorMode(cfg, baseEnv)
+	var builtEnv *BuiltBionicEnv
+	var err error
+	if translatorMode == TranslatorBox64 {
+		builtEnv, err = BuildBox64Env(Box64EnvOptions{
+			Session:        cfg,
+			GPU:            gpu,
+			BaseEnv:        baseEnv,
+			VulkanShimDir:  vulkanShimDir,
+			XDGRuntimeDir:  xdgRuntimeDir,
+			WaylandDisplay: waylandDisplay,
+			SelfLibDir:     selfLibDir,
+			ExtraLibsDir:   extraLibsDir,
+			Box64Dir:       cfg.Box64Dir,
+		})
+	} else {
+		builtEnv, err = BuildBionicEnv(BionicEnvOptions{
+			Session:        cfg,
+			GPU:            gpu,
+			BaseEnv:        baseEnv,
+			VulkanShimDir:  vulkanShimDir,
+			XDGRuntimeDir:  xdgRuntimeDir,
+			WaylandDisplay: waylandDisplay,
+			SelfLibDir:     selfLibDir,
+			ExtraLibsDir:   extraLibsDir,
+		})
+	}
 	if err != nil {
 		return nil, err
 	}
 	for _, w := range builtEnv.Warnings {
 		s.logf("[WARN] %s", w)
 	}
-	s.logf("[WAYLAND][ENV] displayCleared=%v ldLibraryPath=%s", builtEnv.DisplayCleared, builtEnv.EnvMap["LD_LIBRARY_PATH"])
+	s.logf("[WAYLAND][ENV] translator=%s displayCleared=%v ldLibraryPath=%s", translatorMode, builtEnv.DisplayCleared, builtEnv.EnvMap["LD_LIBRARY_PATH"])
 
 	var displayBridge *DACDisplayServer
 	if cfg.DisplaySocketPath != "" {
@@ -964,22 +974,45 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		wsStreamWG.Wait()
 	}()
 
-	fexReport, err := MountFEXDLLs(cfg.FEXRootFS, cfg.WinePrefixDir, cfg.WineRuntimeDir)
-	if err != nil {
-		return nil, err
-	}
-	if len(fexReport.MountedDLLs) > 0 || len(fexReport.MountedUnixLibs) > 0 {
-		s.logf("[FEX] mountedDlls=%s ecSha=%s wowSha=%s mountedUnixLibs=%s copied=%d skipped=%d cacheCleared=%v system32=%s wineAarch64=%s wineUnix=%s",
-			strings.Join(fexReport.MountedDLLs, ","),
-			fexReport.ECSha8,
-			fexReport.WowSha8,
-			strings.Join(fexReport.MountedUnixLibs, ","),
-			fexReport.CopiedCount,
-			fexReport.SkippedCount,
-			fexReport.CacheCleared,
-			fexReport.System32Dir,
-			fexReport.WineAarch64Dir,
-			fexReport.WineUnixDir)
+	var fexReport FEXMountReport
+	var box64Report *Box64MountReport
+	if translatorMode == TranslatorBox64 {
+		box64Src := strings.TrimSpace(cfg.Box64Dir)
+		if box64Src == "" {
+			box64Src = strings.TrimSpace(builtEnv.EnvMap[EnvBox64Dir])
+		}
+		mountedBox64, boxErr := MountBox64DLLs(box64Src, cfg.WinePrefixDir, cfg.WineRuntimeDir)
+		if boxErr != nil {
+			return nil, boxErr
+		}
+		box64Report = &mountedBox64
+		if len(mountedBox64.MountedDLLs) > 0 {
+			s.logf("[BOX64] mountedDlls=%s wowBox64Sha=%s copied=%d skipped=%d system32=%s wineAarch64=%s",
+				strings.Join(mountedBox64.MountedDLLs, ","),
+				mountedBox64.WowBox64Sha8,
+				mountedBox64.CopiedCount,
+				mountedBox64.SkippedCount,
+				mountedBox64.System32Dir,
+				mountedBox64.WineAarch64Dir)
+		}
+	} else {
+		fexReport, err = MountFEXDLLs(cfg.FEXRootFS, cfg.WinePrefixDir, cfg.WineRuntimeDir)
+		if err != nil {
+			return nil, err
+		}
+		if len(fexReport.MountedDLLs) > 0 || len(fexReport.MountedUnixLibs) > 0 {
+			s.logf("[FEX] mountedDlls=%s ecSha=%s wowSha=%s mountedUnixLibs=%s copied=%d skipped=%d cacheCleared=%v system32=%s wineAarch64=%s wineUnix=%s",
+				strings.Join(fexReport.MountedDLLs, ","),
+				fexReport.ECSha8,
+				fexReport.WowSha8,
+				strings.Join(fexReport.MountedUnixLibs, ","),
+				fexReport.CopiedCount,
+				fexReport.SkippedCount,
+				fexReport.CacheCleared,
+				fexReport.System32Dir,
+				fexReport.WineAarch64Dir,
+				fexReport.WineUnixDir)
+		}
 	}
 
 	prefixInit, err := s.InitPrefix(ctx, cfg, builtEnv.EnvSlice)
@@ -987,10 +1020,18 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		return nil, err
 	}
 
-	if regChanged, regErr := EnsureFEXRegistry(cfg.WinePrefixDir); regErr != nil {
-		s.logf("[FEX][REG][WARN] ensure FEX registry failed: %v", regErr)
+	if translatorMode == TranslatorBox64 {
+		if regChanged, regErr := EnsureBox64Registry(cfg.WinePrefixDir); regErr != nil {
+			s.logf("[BOX64][REG][WARN] ensure Box64 registry failed: %v", regErr)
+		} else {
+			s.logf("[BOX64][REG] ensured Wow64 x86=wowbox64.dll registry entry (changed=%v)", regChanged)
+		}
 	} else {
-		s.logf("[FEX][REG] ensured Wow64 amd64/x86 FEX registry entries (changed=%v)", regChanged)
+		if regChanged, regErr := EnsureFEXRegistry(cfg.WinePrefixDir); regErr != nil {
+			s.logf("[FEX][REG][WARN] ensure FEX registry failed: %v", regErr)
+		} else {
+			s.logf("[FEX][REG] ensured Wow64 amd64/x86 FEX registry entries (changed=%v)", regChanged)
+		}
 	}
 
 	if wlRegChanged, wlRegErr := EnsureWaylandDriverRegistry(cfg.WinePrefixDir); wlRegErr != nil {
@@ -1085,8 +1126,10 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		ExitCode:          exitCode,
 		GPU:               gpu,
 		PrefixInitialized: prefixInit,
+		Translator:        translatorMode,
 		DXVK:              dxvkReport,
 		FEX:               fexReport,
+		Box64:             box64Report,
 		DisplaySocketPath: cfg.DisplaySocketPath,
 		InputSocketPath:   cfg.InputSocketPath,
 	}

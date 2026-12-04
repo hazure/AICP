@@ -131,6 +131,8 @@ func runInit(
 	prefixDir := fs.String("prefix", envOrDefault(lookupEnv, "AICR_WINE_PREFIX_DIR", ""), "Writable Wine prefix directory")
 	dxvkDir := fs.String("dxvk-dir", envOrDefault(lookupEnv, "AICR_DXVK_DIR", ""), "Optional DXVK DLL directory")
 	fexRootFS := fs.String("fex-rootfs", envOrDefault(lookupEnv, "FEX_ROOTFS", ""), "Optional FEX RootFS path")
+	translator := fs.String("translator", envOrDefault(lookupEnv, runtime.EnvTranslatorMode, runtime.TranslatorFEX), "Translator mode (fex or box64)")
+	box64Dir := fs.String("box64-dir", envOrDefault(lookupEnv, runtime.EnvBox64Dir, ""), "Optional Box64 DLL/runtime directory")
 	if err := fs.Parse(args); err != nil {
 		_ = emitter.EmitError("init", "INVALID_ARGS", "failed parsing init flags", err.Error(), nil)
 		return 1
@@ -162,17 +164,36 @@ func runInit(
 	if visited["fex-rootfs"] || cfg.FEXRootFS == "" {
 		cfg.FEXRootFS = *fexRootFS
 	}
+	if visited["translator"] || cfg.Translator == "" {
+		cfg.Translator = *translator
+	}
+	if visited["box64-dir"] || cfg.Box64Dir == "" {
+		cfg.Box64Dir = *box64Dir
+	}
 
 	probe := deps.Probe
 	if probe == nil {
 		probe = runtime.OSProbe{LookupEnv: lookupEnv}
 	}
 	gpu := runtime.ProbeGPU(probe, runtime.DefaultGpuProbeOptions(cfg.WineRuntimeDir))
-	builtEnv, err := runtime.BuildBionicEnv(runtime.BionicEnvOptions{
-		Session: cfg,
-		GPU:     gpu,
-		BaseEnv: collectBaseEnv(lookupEnv),
-	})
+	baseEnvMap := collectBaseEnv(lookupEnv)
+	translatorMode := runtime.ResolveTranslatorMode(cfg, baseEnvMap)
+	var builtEnv *runtime.BuiltBionicEnv
+	var err error
+	if translatorMode == runtime.TranslatorBox64 {
+		builtEnv, err = runtime.BuildBox64Env(runtime.Box64EnvOptions{
+			Session:  cfg,
+			GPU:      gpu,
+			BaseEnv:  baseEnvMap,
+			Box64Dir: cfg.Box64Dir,
+		})
+	} else {
+		builtEnv, err = runtime.BuildBionicEnv(runtime.BionicEnvOptions{
+			Session: cfg,
+			GPU:     gpu,
+			BaseEnv: baseEnvMap,
+		})
+	}
 	if err != nil {
 		_ = emitter.EmitError("init", "ENV_BUILD_FAILED", err.Error(), "", nil)
 		return 1
@@ -223,6 +244,8 @@ func runLaunch(
 	exePath := fs.String("exe", envOrDefault(lookupEnv, "AICR_GAME_EXE", ""), "Target executable path")
 	dxvkDir := fs.String("dxvk-dir", envOrDefault(lookupEnv, "AICR_DXVK_DIR", ""), "Optional DXVK DLL directory")
 	fexRootFS := fs.String("fex-rootfs", envOrDefault(lookupEnv, "FEX_ROOTFS", ""), "Optional FEX RootFS path")
+	translator := fs.String("translator", envOrDefault(lookupEnv, runtime.EnvTranslatorMode, runtime.TranslatorFEX), "Translator mode (fex or box64)")
+	box64Dir := fs.String("box64-dir", envOrDefault(lookupEnv, runtime.EnvBox64Dir, ""), "Optional Box64 DLL/runtime directory")
 	pidFile := fs.String("pid-file", envOrDefault(lookupEnv, "AICR_PID_FILE", ""), "Optional PID file path for stop")
 	if err := fs.Parse(args); err != nil {
 		_ = emitter.EmitError("launch", "INVALID_ARGS", "failed parsing launch flags", err.Error(), nil)
@@ -270,6 +293,12 @@ func runLaunch(
 	}
 	if visited["fex-rootfs"] || cfg.FEXRootFS == "" {
 		cfg.FEXRootFS = *fexRootFS
+	}
+	if visited["translator"] || cfg.Translator == "" {
+		cfg.Translator = *translator
+	}
+	if visited["box64-dir"] || cfg.Box64Dir == "" {
+		cfg.Box64Dir = *box64Dir
 	}
 	if visited["pid-file"] || cfg.PIDFilePath == "" {
 		cfg.PIDFilePath = *pidFile
