@@ -340,6 +340,7 @@ jobs:
         if: ${{ github.event_name == 'push' || inputs.publish_release != false }}
         uses: softprops/action-gh-release@v2
         with:
+          token: ${{ secrets.AICL_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
           tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ github.sha }}
           name: "AICP ${{ env.RELEASE_TAG }} (Box64 + Bionic Wine Bundle)"
@@ -359,7 +360,7 @@ jobs:
             dist/artifacts/SHA256SUMS.txt
             dist/artifacts/deps_manifest_snippet.json
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.AICL_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Sync AICL catalog.json via PR to nocheck_dev
         if: ${{ (github.event_name == 'push' || (inputs.publish_release != false && inputs.sync_aicl_catalog != false)) }}
