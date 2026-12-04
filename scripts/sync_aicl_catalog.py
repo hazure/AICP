@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Precisely locate and update/insert the AICP bundle entry in AICL catalog files.
+"""Precisely locate and update/insert the AICP bundle entry in AICL catalog.json.
 
-Supports both:
-  1. catalog.json (`items` and `components` arrays)
-  2. client/android/app/src/debug/assets/components_manifest.json (`components` array)
+Only modifies root `catalog.json` (`items` and `components` arrays).
+Hardcoded local APK assets such as `client/android/app/src/debug/assets/components_manifest.json`
+remain strictly independent of cloud catalog sync.
 
 Behavior:
   - Locates existing entry matching `id == component_id` (or fallback `category == "AICP"`
@@ -12,7 +12,7 @@ Behavior:
     `sizeBytes`, `sha256`, `releaseDate`, and version tag inside `tags`) in-place while
     preserving all unrelated metadata and key order, and inserts any missing required fields.
   - If the target entry is absent from an array, precisely inserts a complete schema-v2 entry.
-  - Re-reads and validates all modified JSON files before exiting.
+  - Re-reads and validates the modified JSON file before exiting.
 """
 
 from __future__ import annotations
@@ -178,26 +178,6 @@ def sync_catalog_json(path: pathlib.Path, args: argparse.Namespace, today: str, 
     return True
 
 
-def sync_components_manifest(path: pathlib.Path, args: argparse.Namespace, today: str) -> bool:
-    raw = path.read_text(encoding="utf-8")
-    data = json.loads(raw)
-    components = data.setdefault("components", [])
-    if not isinstance(components, list):
-        raise ValueError(f"{path}: 'components' is not a JSON array")
-    comp_idx = find_target_index(components, args.component_id)
-    if comp_idx is not None:
-        components[comp_idx] = patch_entry(components[comp_idx], args, today, is_catalog_item=False)
-    else:
-        components.append(build_default_component_entry(args))
-
-    rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    if rendered == raw:
-        return False
-    path.write_text(rendered, encoding="utf-8")
-    verify_entries(path, ("components",), args)
-    return True
-
-
 def verify_entries(path: pathlib.Path, sections: tuple[str, ...], args: argparse.Namespace) -> None:
     reloaded = json.loads(path.read_text(encoding="utf-8"))
     for sec in sections:
@@ -248,11 +228,6 @@ def main() -> int:
     if catalog_path.is_file():
         if sync_catalog_json(catalog_path, args, today, now_iso):
             changed_files.append(str(catalog_path))
-
-    manifest_path = root / "client/android/app/src/debug/assets/components_manifest.json"
-    if manifest_path.is_file():
-        if sync_components_manifest(manifest_path, args, today):
-            changed_files.append(str(manifest_path))
 
     print(json.dumps({"changed": bool(changed_files), "files": changed_files}, ensure_ascii=False))
     return 0

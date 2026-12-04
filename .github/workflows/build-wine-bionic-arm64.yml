@@ -1,9 +1,6 @@
 name: Build Bionic Wine + DAC Layer + aicr (ARM64)
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       ndk_version:
@@ -407,9 +404,6 @@ jobs:
           fi
 
           git add catalog.json
-          if [ -f "client/android/app/src/debug/assets/components_manifest.json" ]; then
-            git add client/android/app/src/debug/assets/components_manifest.json
-          fi
           git commit -m "chore(catalog): sync AICP bundle to ${RELEASE_TAG}"
           git push -u origin "${SYNC_BRANCH}" --force
 
@@ -419,8 +413,9 @@ jobs:
           - **Size**: \`${BUNDLE_SIZE}\` bytes
           - **SHA-256**: \`${BUNDLE_SHA}\`"
 
-          if GH_TOKEN="${AICL_SYNC_TOKEN}" gh pr view "${SYNC_BRANCH}" --repo "${AICL_REPO}" >/dev/null 2>&1; then
-            GH_TOKEN="${AICL_SYNC_TOKEN}" gh pr edit "${SYNC_BRANCH}" \
+          OPEN_PR_NUM="$(GH_TOKEN="${AICL_SYNC_TOKEN}" gh pr list --repo "${AICL_REPO}" --state open --head "${SYNC_BRANCH}" --json number --jq '.[0].number // empty')"
+          if [ -n "${OPEN_PR_NUM}" ]; then
+            GH_TOKEN="${AICL_SYNC_TOKEN}" gh pr edit "${OPEN_PR_NUM}" \
               --repo "${AICL_REPO}" \
               --title "chore(catalog): sync AICP bundle to ${RELEASE_TAG}" \
               --body "${PR_BODY}"
