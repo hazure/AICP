@@ -80,7 +80,7 @@ jobs:
           NDK_SHA256: ${{ inputs.ndk_sha256 }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl unzip tar gzip xz-utils zstd coreutils binutils file python3 jq cmake ninja-build
+          sudo apt-get install -y --no-install-recommends curl unzip tar gzip xz-utils zstd coreutils binutils file python3 jq cmake ninja-build pkg-config
           NDK_DIR="${RUNNER_TEMP}/android-ndk-${NDK_VERSION}"
           if [ ! -d "${NDK_DIR}" ]; then
             curl -fsSL -o "${RUNNER_TEMP}/ndk.zip" "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
@@ -217,6 +217,103 @@ jobs:
           ls -la "${FT_OUT}"
           sha256sum "${FT_OUT}/libfreetype.so"
           rm -rf "${FT_SRC}" "${FT_BUILD}"
+
+      - name: Build self-contained Bionic ARM64 Khronos Vulkan-Loader libvulkan.so.1 (NDK r27c API 28)
+        run: |
+          VK_TAG="v1.4.304"
+          VKH_SRC="${RUNNER_TEMP}/vulkan-headers-src"
+          VKH_BUILD="${RUNNER_TEMP}/vulkan-headers-build"
+          VKH_INSTALL="${RUNNER_TEMP}/vulkan-headers-install"
+          VKL_SRC="${RUNNER_TEMP}/vulkan-loader-src"
+          VKL_BUILD="${RUNNER_TEMP}/vulkan-loader-build"
+          VKL_STUB_INC="${RUNNER_TEMP}/vulkan-wsi-stubs"
+          VKL_OUT="${PWD}/dist/vulkan_loader_bionic"
+          rm -rf "${VKH_SRC}" "${VKH_BUILD}" "${VKH_INSTALL}" "${VKL_SRC}" "${VKL_BUILD}" "${VKL_STUB_INC}" "${VKL_OUT}"
+          mkdir -p "${VKH_INSTALL}" "${VKL_STUB_INC}" "${VKL_OUT}"
+
+          # Header-only Wayland forward declarations so Vulkan-Loader enables VK_USE_PLATFORM_WAYLAND_KHR
+          # without pulling host glibc headers or linking libwayland-client.so.
+          cat > "${VKL_STUB_INC}/wayland-client.h" <<'EOF'
+          #ifndef WAYLAND_CLIENT_STUB_H
+          #define WAYLAND_CLIENT_STUB_H
+          struct wl_display;
+          struct wl_surface;
+          #endif
+          EOF
+
+          git clone --depth 1 --branch "${VK_TAG}" https://github.com/KhronosGroup/Vulkan-Headers.git "${VKH_SRC}"
+          cmake -S "${VKH_SRC}" -B "${VKH_BUILD}" -G Ninja \
+            -DCMAKE_INSTALL_PREFIX="${VKH_INSTALL}" \
+            -DVULKAN_HEADERS_ENABLE_TESTS=OFF
+          cmake --install "${VKH_BUILD}"
+
+          git clone --depth 1 --branch "${VK_TAG}" https://github.com/KhronosGroup/Vulkan-Loader.git "${VKL_SRC}"
+          NDK_BIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cmake -S "${VKL_SRC}" -B "${VKL_BUILD}" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER="${NDK_BIN}/aarch64-linux-android28-clang" \
+            -DCMAKE_ASM_COMPILER="${NDK_BIN}/aarch64-linux-android28-clang" \
+            -DCMAKE_AR="${NDK_BIN}/llvm-ar" \
+            -DCMAKE_RANLIB="${NDK_BIN}/llvm-ranlib" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-I${VKL_STUB_INC} -Wno-typedef-redefinition" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-soname,libvulkan.so.1" \
+            -DVULKAN_HEADERS_INSTALL_DIR="${VKH_INSTALL}" \
+            -DBUILD_WSI_XCB_SUPPORT=OFF \
+            -DBUILD_WSI_XLIB_SUPPORT=OFF \
+            -DBUILD_WSI_WAYLAND_SUPPORT=ON \
+            -DBUILD_WSI_DIRECTFB_SUPPORT=OFF \
+            -DBUILD_WSI_SCREEN_QNX_SUPPORT=OFF \
+            -DBUILD_TESTS=OFF \
+            -DENABLE_WERROR=OFF \
+            -DUSE_GAS=ON
+          cmake --build "${VKL_BUILD}" --target vulkan --parallel
+
+          BUILT_VK="$(find "${VKL_BUILD}/loader" -maxdepth 2 -type f -name 'libvulkan.so.*' | sort -V | tail -n 1)"
+          if [ -z "${BUILT_VK}" ] || [ ! -f "${BUILT_VK}" ]; then
+            echo "[ERROR] Built Khronos libvulkan.so.1 not found under ${VKL_BUILD}/loader" >&2
+            find "${VKL_BUILD}/loader" -maxdepth 2 >&2
+            exit 1
+          fi
+          cp -L "${BUILT_VK}" "${VKL_OUT}/libvulkan.so.1"
+          "${NDK_BIN}/llvm-strip" --strip-unneeded "${VKL_OUT}/libvulkan.so.1"
+          chmod 0755 "${VKL_OUT}/libvulkan.so.1"
+          ln -sfn libvulkan.so.1 "${VKL_OUT}/libvulkan.so"
+
+          echo "=== Static ELF & Symbol gate: dist/vulkan_loader_bionic/libvulkan.so.1 ==="
+          readelf -h "${VKL_OUT}/libvulkan.so.1" | grep -E 'Class:|Machine:'
+          if ! readelf -h "${VKL_OUT}/libvulkan.so.1" | grep -q 'AArch64'; then
+            echo "[ERROR] libvulkan.so.1 is not AArch64!" >&2
+            exit 1
+          fi
+          VK_DYN="$(readelf -d "${VKL_OUT}/libvulkan.so.1")"
+          echo "${VK_DYN}" | grep -E 'NEEDED|SONAME|RPATH|RUNPATH' || true
+          if echo "${VK_DYN}" | grep -qiE 'termux|libc\.so\.6|ld-linux|RPATH|RUNPATH'; then
+            echo "[ERROR] libvulkan.so.1 contains disallowed Termux/glibc/RPATH dependency!" >&2
+            exit 1
+          fi
+          BAD_VK_NEEDED="$(echo "${VK_DYN}" | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p' | grep -vE '^(libc\.so|libdl\.so|libm\.so)$' || true)"
+          if [ -n "${BAD_VK_NEEDED}" ]; then
+            echo "[ERROR] libvulkan.so.1 links disallowed non-system shared libs: ${BAD_VK_NEEDED}" >&2
+            exit 1
+          fi
+          VK_SYMS="$(readelf --dyn-syms -W "${VKL_OUT}/libvulkan.so.1")"
+          for REQ_SYM in \
+            vkGetInstanceProcAddr \
+            vkCreateInstance \
+            vkEnumerateInstanceExtensionProperties \
+            vkCreateWaylandSurfaceKHR \
+            vkGetPhysicalDeviceWaylandPresentationSupportKHR; do
+            if ! echo "${VK_SYMS}" | grep -qE "[[:space:]]${REQ_SYM}$"; then
+              echo "[ERROR] libvulkan.so.1 missing required exported symbol: ${REQ_SYM}" >&2
+              exit 1
+            fi
+          done
+          echo "=== Verified Khronos Vulkan-Loader (${VK_TAG}) exports all required Vulkan + Wayland WSI symbols ==="
+          ls -la "${VKL_OUT}"
+          sha256sum "${VKL_OUT}/libvulkan.so.1"
+          rm -rf "${VKH_SRC}" "${VKH_BUILD}" "${VKH_INSTALL}" "${VKL_SRC}" "${VKL_BUILD}" "${VKL_STUB_INC}"
 
       - name: Prepare wine-bionic-arm64.tar.gz
         env:
@@ -360,8 +457,10 @@ jobs:
             mkdir -p "${NORM_ROOT}/lib"
             cp -a "${PWD}/dist/freetype_bionic/libfreetype.so" "${NORM_ROOT}/lib/libfreetype.so"
             ln -sfn libfreetype.so "${NORM_ROOT}/lib/libfreetype.so.6"
-            echo "=== Verified bundled FreeType in ${NORM_ROOT}/lib ==="
-            ls -la "${NORM_ROOT}/lib/libfreetype"*
+            cp -a "${PWD}/dist/vulkan_loader_bionic/libvulkan.so.1" "${NORM_ROOT}/lib/libvulkan.so.1"
+            ln -sfn libvulkan.so.1 "${NORM_ROOT}/lib/libvulkan.so"
+            echo "=== Verified bundled FreeType & Khronos Vulkan-Loader in ${NORM_ROOT}/lib ==="
+            ls -la "${NORM_ROOT}/lib/libfreetype"* "${NORM_ROOT}/lib/libvulkan.so"*
 
             cat > "${NORM_ROOT}/BUILD_METADATA.json" <<EOF
           {
@@ -373,11 +472,13 @@ jobs:
             "ndkVersion": "${NDK_VERSION}",
             "apiLevel": 28,
             "bundledFreeType": "2.13.3-bionic-api28",
+            "bundledVulkanLoader": "1.4.304-khronos-bionic-api28",
             "status": "verified_bionic_prebuilt"
           }
           EOF
             tar -czf dist/artifacts/wine-bionic-arm64.tar.gz -C "${NORM_ROOT}" .
             tar -tzf dist/artifacts/wine-bionic-arm64.tar.gz | grep -E '(^\./)?lib/libfreetype\.so(\.6)?$'
+            tar -tzf dist/artifacts/wine-bionic-arm64.tar.gz | grep -E '(^\./)?lib/libvulkan\.so(\.1)?$'
             rm -rf "${RAW_ARCHIVE}" "${EXTRACT_DIR}"
           else
             cat > dist/bionic_wine/BUILD_METADATA.json <<EOF
@@ -425,6 +526,18 @@ jobs:
               exit 1
             fi
           fi
+          VK_LOADER_SO="dist/aicp_unified/deps/bionic_wine/lib/libvulkan.so.1"
+          if [ ! -s "${VK_LOADER_SO}" ]; then
+            echo "[ERROR] Unified bundle gate failed: missing Khronos ${VK_LOADER_SO}" >&2
+            exit 1
+          fi
+          VK_LOADER_SYMS="$(readelf --dyn-syms -W "${VK_LOADER_SO}")"
+          for REQ_SYM in vkGetInstanceProcAddr vkCreateWaylandSurfaceKHR; do
+            if ! echo "${VK_LOADER_SYMS}" | grep -qE "[[:space:]]${REQ_SYM}$"; then
+              echo "[ERROR] Unified bundle gate failed: ${VK_LOADER_SO} missing symbol ${REQ_SYM}" >&2
+              exit 1
+            fi
+          done
           (
             cd dist/aicp_unified
             find . -type f ! -name 'SHA256SUMS.txt' | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r f; do

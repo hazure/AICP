@@ -693,6 +693,23 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		logicalH = 720
 	}
 
+	var selfLibDir string
+	if exePath, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exePath) != "" {
+		selfLibDir = filepath.Dir(exePath)
+	}
+	var extraLibsDir string
+	if cfg.ExtraEnv != nil {
+		if candidate := strings.TrimSpace(cfg.ExtraEnv["AICL_EXTRA_LIBS_DIR"]); candidate != "" {
+			extraLibsDir = candidate
+		}
+	}
+	if extraLibsDir == "" && strings.TrimSpace(cfg.WinePrefixDir) != "" {
+		candidate := filepath.Join(filepath.Dir(filepath.Clean(cfg.WinePrefixDir)), "extra_libs")
+		if info, statErr := os.Stat(candidate); statErr == nil && info.IsDir() {
+			extraLibsDir = candidate
+		}
+	}
+
 	var vulkanShimDir string
 	var xdgRuntimeDir string
 	var waylandDisplay string
@@ -702,9 +719,14 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 			return nil, fmt.Errorf("ensure wineprefix layout: %w", err)
 		}
 		candidateShimDir := filepath.Join(cfg.WinePrefixDir, ".aicl_vulkan_shim")
-		vulkanTarget := strings.TrimSpace(gpu.SystemVulkanLib)
-		if vulkanTarget == "" {
-			vulkanTarget = DefaultAndroidVulkanLoaderPath
+		wineLibDir := ""
+		if strings.TrimSpace(cfg.WineRuntimeDir) != "" {
+			wineLibDir = filepath.Join(filepath.Clean(cfg.WineRuntimeDir), "lib")
+		}
+		vulkanTarget, bundledKhronos := ResolveVulkanLoaderTarget(gpu, wineLibDir, cfg.DACLayerDir, extraLibsDir, selfLibDir)
+		s.logf("[GPU][LOADER] target=%s bundledKhronos=%v", vulkanTarget, bundledKhronos)
+		if gpu.DriverKind == GpuDriverBionicTurnip && !bundledKhronos {
+			s.logf("[GPU][WARN] bionic-turnip ICD=%s selected without bundled Khronos libvulkan.so.1; Android %s ignores VK_ICD_FILENAMES and may lack VK_KHR_wayland_surface", gpu.ICDPath, vulkanTarget)
 		}
 		if _, shimErr := EnsureVulkanShimDir(candidateShimDir, vulkanTarget); shimErr != nil {
 			s.logf("[WARN] failed preparing vulkan shim dir %s: %v", candidateShimDir, shimErr)
@@ -729,23 +751,6 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 				s.logf("[WAYLAND_STUB][WARN] close error: %v", closeErr)
 			}
 		}()
-	}
-
-	var selfLibDir string
-	if exePath, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exePath) != "" {
-		selfLibDir = filepath.Dir(exePath)
-	}
-	var extraLibsDir string
-	if cfg.ExtraEnv != nil {
-		if candidate := strings.TrimSpace(cfg.ExtraEnv["AICL_EXTRA_LIBS_DIR"]); candidate != "" {
-			extraLibsDir = candidate
-		}
-	}
-	if extraLibsDir == "" && strings.TrimSpace(cfg.WinePrefixDir) != "" {
-		candidate := filepath.Join(filepath.Dir(filepath.Clean(cfg.WinePrefixDir)), "extra_libs")
-		if info, statErr := os.Stat(candidate); statErr == nil && info.IsDir() {
-			extraLibsDir = candidate
-		}
 	}
 
 	translatorMode := ResolveTranslatorMode(cfg, baseEnv)
