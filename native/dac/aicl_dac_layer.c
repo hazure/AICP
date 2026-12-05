@@ -49,10 +49,20 @@ typedef int32_t VkResult;
 typedef uint32_t VkFlags;
 typedef uint64_t VkSwapchainKHR;
 typedef uint64_t VkImage;
+typedef uint64_t VkDeviceMemory;
+typedef uint64_t VkDeviceSize;
+typedef uint64_t VkSurfaceKHR;
+typedef uint64_t VkSemaphore;
+typedef uint64_t VkFence;
+typedef uint32_t VkBool32;
+typedef uint32_t VkPresentModeKHR;
+typedef uint32_t VkFormat;
+typedef uint32_t VkPipelineStageFlags;
 typedef void *VkInstance;
 typedef void *VkPhysicalDevice;
 typedef void *VkDevice;
 typedef void *VkQueue;
+typedef void *VkCommandBuffer;
 typedef struct VkAllocationCallbacks VkAllocationCallbacks;
 typedef struct VkApplicationInfo VkApplicationInfo;
 typedef struct VkInstanceCreateInfo {
@@ -65,45 +75,109 @@ typedef struct VkInstanceCreateInfo {
     uint32_t enabledExtensionCount;
     const char *const *ppEnabledExtensionNames;
 } VkInstanceCreateInfo;
+typedef struct VkDeviceQueueCreateInfo {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+    uint32_t queueFamilyIndex;
+    uint32_t queueCount;
+    const float *pQueuePriorities;
+} VkDeviceQueueCreateInfo;
 typedef struct VkDeviceCreateInfo {
     uint32_t sType;
     const void *pNext;
+    VkFlags flags;
+    uint32_t queueCreateInfoCount;
+    const VkDeviceQueueCreateInfo *pQueueCreateInfos;
 } VkDeviceCreateInfo;
 typedef struct VkExtent2D {
     uint32_t width;
     uint32_t height;
 } VkExtent2D;
+typedef struct VkExtent3D {
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+} VkExtent3D;
 typedef struct VkSwapchainCreateInfoKHR {
     uint32_t sType;
     const void *pNext;
     VkFlags flags;
-    uint64_t surface;
+    VkSurfaceKHR surface;
     uint32_t minImageCount;
-    uint32_t imageFormat;
+    VkFormat imageFormat;
     uint32_t imageColorSpace;
     VkExtent2D imageExtent;
+    uint32_t imageArrayLayers;
+    VkFlags imageUsage;
 } VkSwapchainCreateInfoKHR;
 typedef struct VkPresentInfoKHR {
     uint32_t sType;
     const void *pNext;
     uint32_t waitSemaphoreCount;
-    const uint64_t *pWaitSemaphores;
+    const VkSemaphore *pWaitSemaphores;
     uint32_t swapchainCount;
     const VkSwapchainKHR *pSwapchains;
     const uint32_t *pImageIndices;
     VkResult *pResults;
 } VkPresentInfoKHR;
+typedef struct VkImageCreateInfo {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+    uint32_t imageType;
+    VkFormat format;
+    VkExtent3D extent;
+    uint32_t mipLevels;
+    uint32_t arrayLayers;
+    uint32_t samples;
+    uint32_t tiling;
+    VkFlags usage;
+    uint32_t sharingMode;
+    uint32_t queueFamilyIndexCount;
+    const uint32_t *pQueueFamilyIndices;
+    uint32_t initialLayout;
+} VkImageCreateInfo;
+typedef struct VkMemoryRequirements {
+    VkDeviceSize size;
+    VkDeviceSize alignment;
+    uint32_t memoryTypeBits;
+} VkMemoryRequirements;
+typedef struct VkMemoryAllocateInfo {
+    uint32_t sType;
+    const void *pNext;
+    VkDeviceSize allocationSize;
+    uint32_t memoryTypeIndex;
+} VkMemoryAllocateInfo;
+typedef struct VkMemoryType {
+    VkFlags propertyFlags;
+    uint32_t heapIndex;
+} VkMemoryType;
+typedef struct VkMemoryHeap {
+    VkDeviceSize size;
+    VkFlags flags;
+} VkMemoryHeap;
+typedef struct VkPhysicalDeviceMemoryProperties {
+    uint32_t memoryTypeCount;
+    VkMemoryType memoryTypes[32];
+    uint32_t memoryHeapCount;
+    VkMemoryHeap memoryHeaps[16];
+} VkPhysicalDeviceMemoryProperties;
+typedef struct VkSubmitInfo {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t waitSemaphoreCount;
+    const VkSemaphore *pWaitSemaphores;
+    const VkPipelineStageFlags *pWaitDstStageMask;
+    uint32_t commandBufferCount;
+    const VkCommandBuffer *pCommandBuffers;
+    uint32_t signalSemaphoreCount;
+    const VkSemaphore *pSignalSemaphores;
+} VkSubmitInfo;
 typedef struct VkExtensionProperties {
     char extensionName[256];
     uint32_t specVersion;
 } VkExtensionProperties;
-typedef uint64_t VkSwapchainKHR;
-typedef uint64_t VkImage;
-typedef uint64_t VkSurfaceKHR;
-typedef uint64_t VkSemaphore;
-typedef uint64_t VkFence;
-typedef uint32_t VkBool32;
-typedef uint32_t VkPresentModeKHR;
 typedef struct VkSurfaceCapabilitiesKHR {
     uint32_t minImageCount;
     uint32_t maxImageCount;
@@ -166,6 +240,15 @@ typedef VkResult (*PFN_vkCreateInstance)(const VkInstanceCreateInfo *, const VkA
 typedef void (*PFN_vkDestroyInstance)(VkInstance, const VkAllocationCallbacks *);
 typedef VkResult (*PFN_vkCreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo *, const VkAllocationCallbacks *, VkDevice *);
 typedef void (*PFN_vkDestroyDevice)(VkDevice, const VkAllocationCallbacks *);
+typedef void (*PFN_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *);
+typedef VkResult (*PFN_vkCreateImage)(VkDevice, const VkImageCreateInfo *, const VkAllocationCallbacks *, VkImage *);
+typedef void (*PFN_vkDestroyImage)(VkDevice, VkImage, const VkAllocationCallbacks *);
+typedef void (*PFN_vkGetImageMemoryRequirements)(VkDevice, VkImage, VkMemoryRequirements *);
+typedef VkResult (*PFN_vkAllocateMemory)(VkDevice, const VkMemoryAllocateInfo *, const VkAllocationCallbacks *, VkDeviceMemory *);
+typedef void (*PFN_vkFreeMemory)(VkDevice, VkDeviceMemory, const VkAllocationCallbacks *);
+typedef VkResult (*PFN_vkBindImageMemory)(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize);
+typedef void (*PFN_vkGetDeviceQueue)(VkDevice, uint32_t, uint32_t, VkQueue *);
+typedef VkResult (*PFN_vkQueueSubmit)(VkQueue, uint32_t, const VkSubmitInfo *, VkFence);
 typedef VkResult (*PFN_vkCreateSwapchainKHR)(VkDevice, const VkSwapchainCreateInfoKHR *, const VkAllocationCallbacks *, VkSwapchainKHR *);
 typedef void (*PFN_vkDestroySwapchainKHR)(VkDevice, VkSwapchainKHR, const VkAllocationCallbacks *);
 typedef VkResult (*PFN_vkGetSwapchainImagesKHR)(VkDevice, VkSwapchainKHR, uint32_t *, VkImage *);
@@ -209,6 +292,48 @@ typedef VkResult (*PFN_vkQueuePresentKHR)(VkQueue, const VkPresentInfoKHR *);
 #endif
 #ifndef VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
 #  define VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR 0x00000001U
+#endif
+#ifndef VK_STRUCTURE_TYPE_SUBMIT_INFO
+#  define VK_STRUCTURE_TYPE_SUBMIT_INFO 4
+#endif
+#ifndef VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
+#  define VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO 5
+#endif
+#ifndef VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO
+#  define VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO 14
+#endif
+#ifndef VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
+#  define VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT 0x00000008U
+#endif
+#ifndef VK_IMAGE_TYPE_2D
+#  define VK_IMAGE_TYPE_2D 1
+#endif
+#ifndef VK_SAMPLE_COUNT_1_BIT
+#  define VK_SAMPLE_COUNT_1_BIT 0x00000001U
+#endif
+#ifndef VK_IMAGE_TILING_OPTIMAL
+#  define VK_IMAGE_TILING_OPTIMAL 0
+#endif
+#ifndef VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+#  define VK_IMAGE_USAGE_TRANSFER_SRC_BIT 0x00000001U
+#endif
+#ifndef VK_IMAGE_USAGE_TRANSFER_DST_BIT
+#  define VK_IMAGE_USAGE_TRANSFER_DST_BIT 0x00000002U
+#endif
+#ifndef VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+#  define VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT 0x00000010U
+#endif
+#ifndef VK_SHARING_MODE_EXCLUSIVE
+#  define VK_SHARING_MODE_EXCLUSIVE 0
+#endif
+#ifndef VK_IMAGE_LAYOUT_UNDEFINED
+#  define VK_IMAGE_LAYOUT_UNDEFINED 0
+#endif
+#ifndef VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+#  define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT 0x00000001U
+#endif
+#ifndef VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+#  define VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT 0x00002000U
 #endif
 
 typedef void (*PFN_vkDestroySurfaceKHR_aicl)(VkInstance, VkSurfaceKHR, const VkAllocationCallbacks *);
@@ -333,6 +458,7 @@ typedef struct AHardwareBuffer AHardwareBuffer;
 #define AICL_LOG(fmt, ...) fprintf(stderr, "[AICL_DAC] " fmt "\n", ##__VA_ARGS__)
 #define AICL_MAX_DISPATCH_SLOTS 32
 #define AICL_MAX_HEADLESS_SWAPCHAINS 8
+#define AICL_MAX_SWAPCHAIN_IMAGES 8
 #define AICL_HEADLESS_HANDLE_TAG 0xA1C10000ULL
 #define AICL_SOCKET_TIMEOUT_USEC 200000
 
@@ -350,8 +476,19 @@ typedef struct aicl_device_slot {
     int in_use;
     void *key;
     VkDevice device;
+    VkPhysicalDevice physical_device;
+    uint32_t queue_family_index;
     PFN_vkGetDeviceProcAddr next_gdpa;
     PFN_vkDestroyDevice next_destroy_device;
+    PFN_vkGetPhysicalDeviceMemoryProperties next_get_phys_mem_props;
+    PFN_vkCreateImage next_create_image;
+    PFN_vkDestroyImage next_destroy_image;
+    PFN_vkGetImageMemoryRequirements next_get_image_mem_reqs;
+    PFN_vkAllocateMemory next_allocate_memory;
+    PFN_vkFreeMemory next_free_memory;
+    PFN_vkBindImageMemory next_bind_image_memory;
+    PFN_vkGetDeviceQueue next_get_device_queue;
+    PFN_vkQueueSubmit next_queue_submit;
     PFN_vkCreateSwapchainKHR next_create_swapchain;
     PFN_vkDestroySwapchainKHR next_destroy_swapchain;
     PFN_vkGetSwapchainImagesKHR next_get_swapchain_images;
@@ -363,10 +500,15 @@ typedef struct aicl_device_slot {
 typedef struct aicl_headless_swapchain {
     int in_use;
     VkSwapchainKHR handle;
+    VkDevice device;
+    VkQueue signal_queue;
     uint32_t width;
     uint32_t height;
     uint32_t image_count;
     uint32_t next_image_index;
+    int has_real_images;
+    VkImage images[AICL_MAX_SWAPCHAIN_IMAGES];
+    VkDeviceMemory memories[AICL_MAX_SWAPCHAIN_IMAGES];
     int shm_fd;
     AHardwareBuffer *ahb;
 } aicl_headless_swapchain_t;
@@ -441,9 +583,44 @@ static int create_linear_shm_fd(uint32_t width, uint32_t height) {
     return fd;
 }
 
-static VkSwapchainKHR alloc_headless_swapchain(uint32_t width, uint32_t height, uint32_t min_images) {
+static uint32_t find_memory_type_index(
+    const VkPhysicalDeviceMemoryProperties *props,
+    uint32_t type_bits,
+    VkFlags preferred_flags
+) {
+    if (props == NULL) {
+        return UINT32_MAX;
+    }
+    uint32_t count = props->memoryTypeCount;
+    if (count > 32U) {
+        count = 32U;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if ((type_bits & (1U << i)) != 0U &&
+            (props->memoryTypes[i].propertyFlags & preferred_flags) == preferred_flags) {
+            return i;
+        }
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if ((type_bits & (1U << i)) != 0U) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+static VkSwapchainKHR alloc_headless_swapchain(
+    VkDevice device,
+    VkQueue signal_queue,
+    uint32_t width,
+    uint32_t height,
+    uint32_t min_images,
+    int has_real_images,
+    const VkImage *real_images,
+    const VkDeviceMemory *real_memories
+) {
     if (min_images < 2) min_images = 2;
-    if (min_images > 4) min_images = 4;
+    if (min_images > AICL_MAX_SWAPCHAIN_IMAGES) min_images = AICL_MAX_SWAPCHAIN_IMAGES;
     int shm_fd = create_linear_shm_fd(width, height);
 
     pthread_mutex_lock(&g_dispatch.mu);
@@ -452,12 +629,22 @@ static VkSwapchainKHR alloc_headless_swapchain(uint32_t width, uint32_t height, 
         if (!g_dispatch.headless[i].in_use) {
             uint32_t seq = g_dispatch.next_swapchain_seq++;
             VkSwapchainKHR handle = (VkSwapchainKHR)(AICL_HEADLESS_HANDLE_TAG | (uint64_t)seq);
+            memset(&g_dispatch.headless[i], 0, sizeof(g_dispatch.headless[i]));
             g_dispatch.headless[i].in_use = 1;
             g_dispatch.headless[i].handle = handle;
+            g_dispatch.headless[i].device = device;
+            g_dispatch.headless[i].signal_queue = signal_queue;
             g_dispatch.headless[i].width = width;
             g_dispatch.headless[i].height = height;
             g_dispatch.headless[i].image_count = min_images;
             g_dispatch.headless[i].next_image_index = 0;
+            g_dispatch.headless[i].has_real_images = has_real_images;
+            if (has_real_images && real_images != NULL && real_memories != NULL) {
+                for (uint32_t j = 0; j < min_images; j++) {
+                    g_dispatch.headless[i].images[j] = real_images[j];
+                    g_dispatch.headless[i].memories[j] = real_memories[j];
+                }
+            }
             g_dispatch.headless[i].shm_fd = shm_fd;
             g_dispatch.headless[i].ahb = NULL;
             result = handle;
@@ -488,7 +675,11 @@ static int lookup_headless_swapchain(VkSwapchainKHR handle, aicl_headless_swapch
     return found;
 }
 
-static int acquire_headless_image_index(VkSwapchainKHR handle, uint32_t *out_index) {
+static int acquire_headless_image_index(
+    VkSwapchainKHR handle,
+    uint32_t *out_index,
+    VkQueue *out_signal_queue
+) {
     if (handle == 0 || out_index == NULL) return 0;
     int found = 0;
     pthread_mutex_lock(&g_dispatch.mu);
@@ -498,6 +689,9 @@ static int acquire_headless_image_index(VkSwapchainKHR handle, uint32_t *out_ind
             uint32_t idx = g_dispatch.headless[i].next_image_index % cnt;
             g_dispatch.headless[i].next_image_index = (idx + 1) % cnt;
             *out_index = idx;
+            if (out_signal_queue != NULL) {
+                *out_signal_queue = g_dispatch.headless[i].signal_queue;
+            }
             found = 1;
             break;
         }
@@ -506,12 +700,15 @@ static int acquire_headless_image_index(VkSwapchainKHR handle, uint32_t *out_ind
     return found;
 }
 
-static int destroy_headless_swapchain(VkSwapchainKHR handle) {
+static int destroy_headless_swapchain(VkSwapchainKHR handle, aicl_headless_swapchain_t *out_removed) {
     int shm_to_close = -1;
     int found = 0;
     pthread_mutex_lock(&g_dispatch.mu);
     for (int i = 0; i < AICL_MAX_HEADLESS_SWAPCHAINS; i++) {
         if (g_dispatch.headless[i].in_use && g_dispatch.headless[i].handle == handle) {
+            if (out_removed != NULL) {
+                *out_removed = g_dispatch.headless[i];
+            }
             shm_to_close = g_dispatch.headless[i].shm_fd;
             memset(&g_dispatch.headless[i], 0, sizeof(g_dispatch.headless[i]));
             g_dispatch.headless[i].shm_fd = -1;
@@ -619,15 +816,32 @@ static PFN_vkGetInstanceProcAddr lookup_next_gipa(VkInstance instance) {
     return found;
 }
 
-static void register_device_slot(VkDevice device, PFN_vkGetDeviceProcAddr next_gdpa) {
+static void register_device_slot(
+    VkDevice device,
+    VkPhysicalDevice physical_device,
+    uint32_t queue_family_index,
+    PFN_vkGetPhysicalDeviceMemoryProperties next_get_phys_mem_props,
+    PFN_vkGetDeviceProcAddr next_gdpa
+) {
     void *key = get_dispatch_key(device);
     aicl_device_slot_t slot;
     memset(&slot, 0, sizeof(slot));
     slot.in_use = 1;
     slot.key = key;
     slot.device = device;
+    slot.physical_device = physical_device;
+    slot.queue_family_index = queue_family_index;
     slot.next_gdpa = next_gdpa;
     slot.next_destroy_device = (PFN_vkDestroyDevice)next_gdpa(device, "vkDestroyDevice");
+    slot.next_get_phys_mem_props = next_get_phys_mem_props;
+    slot.next_create_image = (PFN_vkCreateImage)next_gdpa(device, "vkCreateImage");
+    slot.next_destroy_image = (PFN_vkDestroyImage)next_gdpa(device, "vkDestroyImage");
+    slot.next_get_image_mem_reqs = (PFN_vkGetImageMemoryRequirements)next_gdpa(device, "vkGetImageMemoryRequirements");
+    slot.next_allocate_memory = (PFN_vkAllocateMemory)next_gdpa(device, "vkAllocateMemory");
+    slot.next_free_memory = (PFN_vkFreeMemory)next_gdpa(device, "vkFreeMemory");
+    slot.next_bind_image_memory = (PFN_vkBindImageMemory)next_gdpa(device, "vkBindImageMemory");
+    slot.next_get_device_queue = (PFN_vkGetDeviceQueue)next_gdpa(device, "vkGetDeviceQueue");
+    slot.next_queue_submit = (PFN_vkQueueSubmit)next_gdpa(device, "vkQueueSubmit");
     slot.next_create_swapchain = (PFN_vkCreateSwapchainKHR)next_gdpa(device, "vkCreateSwapchainKHR");
     slot.next_destroy_swapchain = (PFN_vkDestroySwapchainKHR)next_gdpa(device, "vkDestroySwapchainKHR");
     slot.next_get_swapchain_images = (PFN_vkGetSwapchainImagesKHR)next_gdpa(device, "vkGetSwapchainImagesKHR");
@@ -1428,7 +1642,13 @@ static VkResult aicl_vkCreateDevice(
         return res;
     }
 
-    register_device_slot(*pDevice, next_gdpa);
+    uint32_t queue_family_index = 0;
+    if (pCreateInfo != NULL && pCreateInfo->queueCreateInfoCount > 0 && pCreateInfo->pQueueCreateInfos != NULL) {
+        queue_family_index = pCreateInfo->pQueueCreateInfos[0].queueFamilyIndex;
+    }
+    PFN_vkGetPhysicalDeviceMemoryProperties next_get_phys_mem_props =
+        (PFN_vkGetPhysicalDeviceMemoryProperties)next_gipa(parent_instance, "vkGetPhysicalDeviceMemoryProperties");
+    register_device_slot(*pDevice, physicalDevice, queue_family_index, next_get_phys_mem_props, next_gdpa);
     return VK_SUCCESS;
 }
 
@@ -1474,8 +1694,124 @@ static VkResult aicl_vkCreateSwapchainKHR(
     if (pSwapchain == NULL) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    VkSwapchainKHR proxy = alloc_headless_swapchain(w, h, min_imgs);
+    uint32_t img_count = min_imgs;
+    if (img_count < 2U) img_count = 2U;
+    if (img_count > AICL_MAX_SWAPCHAIN_IMAGES) img_count = AICL_MAX_SWAPCHAIN_IMAGES;
+
+    VkImage real_images[AICL_MAX_SWAPCHAIN_IMAGES];
+    VkDeviceMemory real_memories[AICL_MAX_SWAPCHAIN_IMAGES];
+    memset(real_images, 0, sizeof(real_images));
+    memset(real_memories, 0, sizeof(real_memories));
+    int has_real_images = 0;
+    VkQueue signal_queue = NULL;
+
+    if (has_slot &&
+        slot.physical_device != NULL &&
+        slot.next_get_phys_mem_props != NULL &&
+        slot.next_create_image != NULL &&
+        slot.next_destroy_image != NULL &&
+        slot.next_get_image_mem_reqs != NULL &&
+        slot.next_allocate_memory != NULL &&
+        slot.next_free_memory != NULL &&
+        slot.next_bind_image_memory != NULL) {
+        VkPhysicalDeviceMemoryProperties mem_props;
+        memset(&mem_props, 0, sizeof(mem_props));
+        slot.next_get_phys_mem_props(slot.physical_device, &mem_props);
+
+        VkImageCreateInfo img_ci;
+        memset(&img_ci, 0, sizeof(img_ci));
+        img_ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        img_ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        img_ci.imageType = VK_IMAGE_TYPE_2D;
+        img_ci.format = (pCreateInfo != NULL && pCreateInfo->imageFormat != 0)
+            ? pCreateInfo->imageFormat
+            : VK_FORMAT_R8G8B8A8_UNORM;
+        img_ci.extent.width = w;
+        img_ci.extent.height = h;
+        img_ci.extent.depth = 1U;
+        img_ci.mipLevels = 1U;
+        img_ci.arrayLayers = (pCreateInfo != NULL && pCreateInfo->imageArrayLayers > 0U)
+            ? pCreateInfo->imageArrayLayers
+            : 1U;
+        img_ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        img_ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        img_ci.usage = ((pCreateInfo != NULL) ? pCreateInfo->imageUsage : 0U) |
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        img_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        img_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        int alloc_ok = 1;
+        for (uint32_t i = 0; i < img_count; i++) {
+            VkResult r = slot.next_create_image(device, &img_ci, pAllocator, &real_images[i]);
+            if (r != VK_SUCCESS || real_images[i] == 0) {
+                AICL_LOG("headless swapchain vkCreateImage[%u] failed (%d)", i, (int)r);
+                alloc_ok = 0;
+                break;
+            }
+            VkMemoryRequirements reqs;
+            memset(&reqs, 0, sizeof(reqs));
+            slot.next_get_image_mem_reqs(device, real_images[i], &reqs);
+
+            uint32_t mem_type_idx = find_memory_type_index(
+                &mem_props, reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (mem_type_idx == UINT32_MAX) {
+                AICL_LOG("headless swapchain no compatible memory type for image[%u] (bits=0x%x)", i, reqs.memoryTypeBits);
+                alloc_ok = 0;
+                break;
+            }
+            VkMemoryAllocateInfo alloc_info;
+            memset(&alloc_info, 0, sizeof(alloc_info));
+            alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            alloc_info.allocationSize = reqs.size;
+            alloc_info.memoryTypeIndex = mem_type_idx;
+
+            r = slot.next_allocate_memory(device, &alloc_info, pAllocator, &real_memories[i]);
+            if (r != VK_SUCCESS || real_memories[i] == 0) {
+                AICL_LOG("headless swapchain vkAllocateMemory[%u] failed (%d)", i, (int)r);
+                alloc_ok = 0;
+                break;
+            }
+            r = slot.next_bind_image_memory(device, real_images[i], real_memories[i], 0);
+            if (r != VK_SUCCESS) {
+                AICL_LOG("headless swapchain vkBindImageMemory[%u] failed (%d)", i, (int)r);
+                alloc_ok = 0;
+                break;
+            }
+        }
+        if (alloc_ok) {
+            has_real_images = 1;
+            if (slot.next_get_device_queue != NULL) {
+                slot.next_get_device_queue(device, slot.queue_family_index, 0U, &signal_queue);
+            }
+        } else {
+            for (uint32_t i = 0; i < img_count; i++) {
+                if (real_images[i] != 0) {
+                    slot.next_destroy_image(device, real_images[i], pAllocator);
+                    real_images[i] = 0;
+                }
+                if (real_memories[i] != 0) {
+                    slot.next_free_memory(device, real_memories[i], pAllocator);
+                    real_memories[i] = 0;
+                }
+            }
+        }
+    }
+
+    VkSwapchainKHR proxy = alloc_headless_swapchain(
+        device, signal_queue, w, h, img_count, has_real_images, real_images, real_memories);
     if (proxy == 0) {
+        if (has_real_images && has_slot) {
+            for (uint32_t i = 0; i < img_count; i++) {
+                if (real_images[i] != 0 && slot.next_destroy_image != NULL) {
+                    slot.next_destroy_image(device, real_images[i], pAllocator);
+                }
+                if (real_memories[i] != 0 && slot.next_free_memory != NULL) {
+                    slot.next_free_memory(device, real_memories[i], pAllocator);
+                }
+            }
+        }
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     *pSwapchain = proxy;
@@ -1487,7 +1823,25 @@ static void aicl_vkDestroySwapchainKHR(
     VkSwapchainKHR swapchain,
     const VkAllocationCallbacks *pAllocator
 ) {
-    if (destroy_headless_swapchain(swapchain)) {
+    aicl_headless_swapchain_t removed;
+    memset(&removed, 0, sizeof(removed));
+    if (destroy_headless_swapchain(swapchain, &removed)) {
+        if (removed.has_real_images) {
+            aicl_device_slot_t slot;
+            VkDevice owner = (device != NULL) ? device : removed.device;
+            if (owner != NULL && lookup_device_slot(owner, &slot)) {
+                uint32_t n = removed.image_count;
+                if (n > AICL_MAX_SWAPCHAIN_IMAGES) n = AICL_MAX_SWAPCHAIN_IMAGES;
+                for (uint32_t i = 0; i < n; i++) {
+                    if (removed.images[i] != 0 && slot.next_destroy_image != NULL) {
+                        slot.next_destroy_image(owner, removed.images[i], pAllocator);
+                    }
+                    if (removed.memories[i] != 0 && slot.next_free_memory != NULL) {
+                        slot.next_free_memory(owner, removed.memories[i], pAllocator);
+                    }
+                }
+            }
+        }
         return;
     }
     aicl_device_slot_t slot;
@@ -1512,8 +1866,13 @@ static VkResult aicl_vkGetSwapchainImagesKHR(
             return VK_SUCCESS;
         }
         uint32_t n = *pSwapchainImageCount < hl.image_count ? *pSwapchainImageCount : hl.image_count;
+        if (n > AICL_MAX_SWAPCHAIN_IMAGES) n = AICL_MAX_SWAPCHAIN_IMAGES;
         for (uint32_t i = 0; i < n; i++) {
-            pSwapchainImages[i] = (VkImage)((uint64_t)swapchain + (uint64_t)(i + 1));
+            if (hl.has_real_images && hl.images[i] != 0) {
+                pSwapchainImages[i] = hl.images[i];
+            } else {
+                pSwapchainImages[i] = (VkImage)((uint64_t)swapchain + (uint64_t)(i + 1));
+            }
         }
         *pSwapchainImageCount = n;
         return n < hl.image_count ? VK_INCOMPLETE : VK_SUCCESS;
@@ -1524,6 +1883,38 @@ static VkResult aicl_vkGetSwapchainImagesKHR(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     return slot.next_get_swapchain_images(device, swapchain, pSwapchainImageCount, pSwapchainImages);
+}
+
+static void signal_headless_acquire_sync(
+    VkDevice device,
+    VkQueue signal_queue,
+    VkSemaphore semaphore,
+    VkFence fence
+) {
+    if (semaphore == 0 && fence == 0) {
+        return;
+    }
+    aicl_device_slot_t slot;
+    if (!lookup_device_slot(device, &slot) || slot.next_queue_submit == NULL) {
+        return;
+    }
+    VkQueue q = signal_queue;
+    if (q == NULL && slot.next_get_device_queue != NULL) {
+        slot.next_get_device_queue(device, slot.queue_family_index, 0U, &q);
+    }
+    if (q == NULL) {
+        return;
+    }
+    if (semaphore != 0) {
+        VkSubmitInfo submit_info;
+        memset(&submit_info, 0, sizeof(submit_info));
+        submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit_info.signalSemaphoreCount = 1U;
+        submit_info.pSignalSemaphores = &semaphore;
+        (void)slot.next_queue_submit(q, 1U, &submit_info, fence);
+    } else {
+        (void)slot.next_queue_submit(q, 0U, NULL, fence);
+    }
 }
 
 static VkResult aicl_vkAcquireNextImageKHR(
@@ -1537,10 +1928,10 @@ static VkResult aicl_vkAcquireNextImageKHR(
     if (pImageIndex == NULL) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (acquire_headless_image_index(swapchain, pImageIndex)) {
+    VkQueue signal_queue = NULL;
+    if (acquire_headless_image_index(swapchain, pImageIndex, &signal_queue)) {
         (void)timeout;
-        (void)semaphore;
-        (void)fence;
+        signal_headless_acquire_sync(device, signal_queue, semaphore, fence);
         return VK_SUCCESS;
     }
 
@@ -1559,7 +1950,9 @@ static VkResult aicl_vkAcquireNextImage2KHR(
     if (pAcquireInfo == NULL || pImageIndex == NULL) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (acquire_headless_image_index(pAcquireInfo->swapchain, pImageIndex)) {
+    VkQueue signal_queue = NULL;
+    if (acquire_headless_image_index(pAcquireInfo->swapchain, pImageIndex, &signal_queue)) {
+        signal_headless_acquire_sync(device, signal_queue, pAcquireInfo->semaphore, pAcquireInfo->fence);
         return VK_SUCCESS;
     }
 
@@ -1600,6 +1993,24 @@ static VkResult aicl_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pP
     pthread_mutex_unlock(&g_io.mu);
 
     if (is_headless_present) {
+        if (pPresentInfo != NULL && pPresentInfo->waitSemaphoreCount > 0 && pPresentInfo->pWaitSemaphores != NULL) {
+            aicl_device_slot_t wait_slot;
+            if (lookup_device_slot(queue, &wait_slot) && wait_slot.next_queue_submit != NULL) {
+                uint32_t wc = pPresentInfo->waitSemaphoreCount;
+                if (wc > 16U) wc = 16U;
+                VkPipelineStageFlags wait_stages[16];
+                for (uint32_t i = 0; i < wc; i++) {
+                    wait_stages[i] = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+                }
+                VkSubmitInfo wait_submit;
+                memset(&wait_submit, 0, sizeof(wait_submit));
+                wait_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                wait_submit.waitSemaphoreCount = wc;
+                wait_submit.pWaitSemaphores = pPresentInfo->pWaitSemaphores;
+                wait_submit.pWaitDstStageMask = wait_stages;
+                (void)wait_slot.next_queue_submit(queue, 1U, &wait_submit, (VkFence)0);
+            }
+        }
         if (pPresentInfo != NULL && pPresentInfo->pResults != NULL) {
             for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
                 pPresentInfo->pResults[i] = VK_SUCCESS;
