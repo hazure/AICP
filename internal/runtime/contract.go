@@ -84,6 +84,7 @@ type SessionConfig struct {
 	ComponentManifestPath string            `json:"componentManifestPath,omitempty"`
 	ComponentHashes       map[string]string `json:"componentHashes,omitempty"`
 	PIDFilePath           string            `json:"pidFilePath,omitempty"`
+	LogDir                string            `json:"logDir,omitempty"`
 	ExtraEnv              map[string]string `json:"extraEnv,omitempty"`
 }
 

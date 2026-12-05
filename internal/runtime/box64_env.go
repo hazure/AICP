@@ -21,6 +21,10 @@ const (
 // DefaultBox64DLLNames lists the WoW64 Box64 PE DLL required when running x86 payloads via Box64.
 var DefaultBox64DLLNames = []string{box64DefaultX86DLL}
 
+// DefaultARM64ECDLLNames lists the ARM64EC PE emulator DLL required by ARM64EC Wine (`load_arm64ec_module`)
+// when running 64-bit x86-64 (AMD64) Windows executables such as AliceInCradle.exe.
+var DefaultARM64ECDLLNames = []string{arm64ecDefaultAMD64DLL}
+
 // DefaultBox64EnvDefaults provides conservative, deterministic BOX64_* tuning defaults
 // unless explicitly overridden by BaseEnv, Box64Overrides, or Session.ExtraEnv.
 var DefaultBox64EnvDefaults = map[string]string{
@@ -51,12 +55,14 @@ type Box64EnvOptions struct {
 	Box64Overrides map[string]string
 }
 
-// Box64MountReport summarizes idempotent wowbox64.dll mounting into system32 and wine aarch64-windows.
+// Box64MountReport summarizes idempotent wowbox64.dll and libarm64ecfex.dll mounting into
+// system32 and wine aarch64-windows.
 type Box64MountReport struct {
 	CopiedCount    int      `json:"copiedCount"`
 	SkippedCount   int      `json:"skippedCount"`
 	MountedDLLs    []string `json:"mountedDlls,omitempty"`
 	WowBox64Sha8   string   `json:"wowBox64Sha8,omitempty"`
+	Arm64ecFexSha8 string   `json:"arm64ecFexSha8,omitempty"`
 	System32Dir    string   `json:"system32Dir"`
 	WineAarch64Dir string   `json:"wineAarch64Dir,omitempty"`
 }
@@ -222,17 +228,60 @@ func BuildBox64Env(opts Box64EnvOptions) (*BuiltBionicEnv, error) {
 	return built, nil
 }
 
-// MountBox64DLLs recursively scans box64Dir for wowbox64.dll and atomically mounts it into
+// MountBox64DLLs recursively scans box64Dir (and wineRuntimeDir fallback paths for ARM64EC
+// modules) for wowbox64.dll and libarm64ecfex.dll and atomically mounts them into
 // `<winePrefixDir>/drive_c/windows/system32` and `<wineRuntimeDir>/lib/wine/aarch64-windows`
 // using streaming SHA-256 comparison.
 func MountBox64DLLs(box64Dir, winePrefixDir, wineRuntimeDir string) (Box64MountReport, error) {
+	return MountBox64AndARM64ECDLLs([]string{box64Dir}, winePrefixDir, wineRuntimeDir)
+}
+
+// MountBox64AndARM64ECDLLs scans searchDirs (plus wineRuntimeDir ARM64EC fallback paths) for
+// wowbox64.dll and libarm64ecfex.dll and atomically mounts each discovered DLL into
+// `<winePrefixDir>/drive_c/windows/system32` and `<wineRuntimeDir>/lib/wine/aarch64-windows`.
+func MountBox64AndARM64ECDLLs(searchDirs []string, winePrefixDir, wineRuntimeDir string) (Box64MountReport, error) {
 	system32Dir := filepath.Join(winePrefixDir, "drive_c", "windows", "system32")
 	report := Box64MountReport{System32Dir: system32Dir}
 
-	sources, err := scanMatchingRuntimeFiles(box64Dir, DefaultBox64DLLNames)
-	if err != nil {
-		return report, err
+	wanted := make([]string, 0, len(DefaultBox64DLLNames)+len(DefaultARM64ECDLLNames))
+	wanted = append(wanted, DefaultBox64DLLNames...)
+	wanted = append(wanted, DefaultARM64ECDLLNames...)
+
+	sources := make(map[string]string, len(wanted))
+	for _, dir := range dedupePreserveOrder(searchDirs) {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		found, err := scanMatchingRuntimeFiles(dir, wanted)
+		if err != nil {
+			return report, err
+		}
+		for name, path := range found {
+			if _, exists := sources[name]; !exists {
+				sources[name] = path
+			}
+		}
 	}
+
+	// If libarm64ecfex.dll was packaged inside the Wine runtime tree rather than box64Dir,
+	// locate it under lib/wine/aarch64-windows or lib so it is still mounted into system32.
+	if _, hasArm64ec := sources[arm64ecDefaultAMD64DLL]; !hasArm64ec && strings.TrimSpace(wineRuntimeDir) != "" {
+		wineRoot := filepath.Clean(wineRuntimeDir)
+		for _, fallbackDir := range []string{
+			filepath.Join(wineRoot, "lib", "wine", "aarch64-windows"),
+			filepath.Join(wineRoot, "lib"),
+		} {
+			found, err := scanMatchingRuntimeFiles(fallbackDir, DefaultARM64ECDLLNames)
+			if err != nil {
+				return report, err
+			}
+			if p, ok := found[arm64ecDefaultAMD64DLL]; ok {
+				sources[arm64ecDefaultAMD64DLL] = p
+				break
+			}
+		}
+	}
+
 	if len(sources) == 0 {
 		return report, nil
 	}
@@ -249,7 +298,7 @@ func MountBox64DLLs(box64Dir, winePrefixDir, wineRuntimeDir string) (Box64MountR
 		}
 	}
 
-	for _, dllName := range DefaultBox64DLLNames {
+	for _, dllName := range wanted {
 		srcPath, ok := sources[dllName]
 		if !ok {
 			continue
@@ -260,6 +309,8 @@ func MountBox64DLLs(box64Dir, winePrefixDir, wineRuntimeDir string) (Box64MountR
 		}
 		if strings.EqualFold(dllName, box64DefaultX86DLL) {
 			report.WowBox64Sha8 = shortSHA8(srcHash)
+		} else if strings.EqualFold(dllName, arm64ecDefaultAMD64DLL) {
+			report.Arm64ecFexSha8 = shortSHA8(srcHash)
 		}
 		if copied {
 			report.CopiedCount++
@@ -269,11 +320,16 @@ func MountBox64DLLs(box64Dir, winePrefixDir, wineRuntimeDir string) (Box64MountR
 		report.MountedDLLs = append(report.MountedDLLs, dllName)
 
 		if wineAarch64Dir != "" {
+			report.WineAarch64Dir = wineAarch64Dir
+			dstWinePath := filepath.Join(wineAarch64Dir, dllName)
+			if filepath.Clean(srcPath) == filepath.Clean(dstWinePath) {
+				report.SkippedCount++
+				continue
+			}
 			copiedWine, _, wineErr := copyRuntimeFileIfChanged(srcPath, wineAarch64Dir, dllName, 0)
 			if wineErr != nil {
 				return report, wineErr
 			}
-			report.WineAarch64Dir = wineAarch64Dir
 			if copiedWine {
 				report.CopiedCount++
 			} else {
@@ -282,6 +338,36 @@ func MountBox64DLLs(box64Dir, winePrefixDir, wineRuntimeDir string) (Box64MountR
 		}
 	}
 	return report, nil
+}
+
+func collectEmulatorDLLSearchDirs(box64Dir, extraLibsDir, wineRuntimeDir string) []string {
+	candidates := make([]string, 0, 5)
+	if cleaned := strings.TrimSpace(box64Dir); cleaned != "" {
+		cleaned = filepath.Clean(cleaned)
+		candidates = append(candidates, cleaned)
+		if fexSibling := filepath.Join(filepath.Dir(cleaned), "fex"); dirExists(fexSibling) {
+			candidates = append(candidates, fexSibling)
+		}
+	}
+	if cleaned := strings.TrimSpace(extraLibsDir); cleaned != "" {
+		candidates = append(candidates, filepath.Clean(cleaned))
+	}
+	if cleaned := strings.TrimSpace(wineRuntimeDir); cleaned != "" {
+		if fexSibling := filepath.Join(filepath.Dir(filepath.Clean(cleaned)), "fex"); dirExists(fexSibling) {
+			candidates = append(candidates, fexSibling)
+		}
+	}
+	return dedupePreserveOrder(candidates)
+}
+
+func hasSystem32ARM64ECModule(winePrefixDir string) bool {
+	cleaned := strings.TrimSpace(winePrefixDir)
+	if cleaned == "" {
+		return false
+	}
+	p := filepath.Join(filepath.Clean(cleaned), "drive_c", "windows", "system32", arm64ecDefaultAMD64DLL)
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir() && info.Size() > 0
 }
 
 // PrepareBox64Launch prepares a prefix layout, mounts wowbox64.dll, updates Wine Wow64/Wayland
@@ -311,6 +397,13 @@ func PrepareBox64Launch(opts Box64EnvOptions) (*Box64LaunchPrep, error) {
 	regChanged, err := EnsureBox64Registry(opts.Session.WinePrefixDir)
 	if err != nil {
 		return nil, err
+	}
+	if prepExec.WineIsARM64EC && hasSystem32ARM64ECModule(opts.Session.WinePrefixDir) {
+		armChanged, armErr := EnsureARM64ECRegistry(opts.Session.WinePrefixDir)
+		if armErr != nil {
+			return nil, armErr
+		}
+		regChanged = regChanged || armChanged
 	}
 	var wlChanged bool
 	if WineHasWaylandDriver(opts.Session.WineRuntimeDir) {

@@ -323,6 +323,38 @@ jobs:
                 fi
               done
               echo "=== Verified x86_64 core Wine unix libraries (ntdll.so, win32u.so, winevulkan.so) ==="
+            else
+              echo "=== ARM64EC enabled: fetching verified libarm64ecfex.dll + wowbox64.dll (hangover-11.16) ==="
+              HANGOVER_TAR="${RUNNER_TEMP}/hangover_11.16_dlls.tar"
+              HANGOVER_SHA="645bcdf861db157b9057854c98797cedb477a00723429a1b996450dfb28fc6d2"
+              LIBARM64ECFEX_SHA="45522fdea5edaf58066d0f265c0b42a4eac361393718625caf4a3639bf9246bf"
+              WOWBOX64_SHA="58d036888d638f05a72193702f97071aabc9baf7959e7736d48d9c450acc3440"
+              curl -fsSL -o "${HANGOVER_TAR}" "https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_dlls.tar"
+              GOT_HANGOVER_SHA="$(sha256sum "${HANGOVER_TAR}" | awk '{print $1}')"
+              if [ "${GOT_HANGOVER_SHA}" != "${HANGOVER_SHA}" ]; then
+                echo "[ERROR] hangover_11.16_dlls.tar SHA-256 mismatch: expected ${HANGOVER_SHA}, got ${GOT_HANGOVER_SHA}" >&2
+                exit 1
+              fi
+              ARM64EC_DLL_DIR="${RUNNER_TEMP}/arm64ec_dlls"
+              rm -rf "${ARM64EC_DLL_DIR}"
+              mkdir -p "${ARM64EC_DLL_DIR}" "${NORM_ROOT}/lib/wine/aarch64-windows" deps/box64
+              tar -xf "${HANGOVER_TAR}" -C "${ARM64EC_DLL_DIR}" libarm64ecfex.dll wowbox64.dll
+              GOT_FEX_SHA="$(sha256sum "${ARM64EC_DLL_DIR}/libarm64ecfex.dll" | awk '{print $1}')"
+              GOT_WOWBOX_SHA="$(sha256sum "${ARM64EC_DLL_DIR}/wowbox64.dll" | awk '{print $1}')"
+              if [ "${GOT_FEX_SHA}" != "${LIBARM64ECFEX_SHA}" ]; then
+                echo "[ERROR] libarm64ecfex.dll SHA-256 mismatch: expected ${LIBARM64ECFEX_SHA}, got ${GOT_FEX_SHA}" >&2
+                exit 1
+              fi
+              if [ "${GOT_WOWBOX_SHA}" != "${WOWBOX64_SHA}" ]; then
+                echo "[ERROR] wowbox64.dll SHA-256 mismatch: expected ${WOWBOX64_SHA}, got ${GOT_WOWBOX_SHA}" >&2
+                exit 1
+              fi
+              install -m 0644 "${ARM64EC_DLL_DIR}/libarm64ecfex.dll" "${NORM_ROOT}/lib/wine/aarch64-windows/libarm64ecfex.dll"
+              install -m 0644 "${ARM64EC_DLL_DIR}/wowbox64.dll" "${NORM_ROOT}/lib/wine/aarch64-windows/wowbox64.dll"
+              install -m 0644 "${ARM64EC_DLL_DIR}/libarm64ecfex.dll" "deps/box64/libarm64ecfex.dll"
+              install -m 0644 "${ARM64EC_DLL_DIR}/wowbox64.dll" "deps/box64/wowbox64.dll"
+              rm -rf "${HANGOVER_TAR}" "${ARM64EC_DLL_DIR}"
+              echo "=== Verified & staged libarm64ecfex.dll (${GOT_FEX_SHA}) and wowbox64.dll (${GOT_WOWBOX_SHA}) ==="
             fi
 
             mkdir -p "${NORM_ROOT}/lib"
@@ -362,6 +394,8 @@ jobs:
           fi
 
       - name: Assemble unified versioned AICP component bundle
+        env:
+          ENABLE_ARM64EC: ${{ inputs.enable_arm64ec || 'false' }}
         run: |
           rm -rf dist/aicp_unified
           mkdir -p dist/aicp_unified/deps/bionic_wine dist/aicp_unified/deps/dac_layer dist/aicp_unified/deps/box64 dist/aicp_unified/deps/dxvk
@@ -371,6 +405,26 @@ jobs:
           tar -xzf dist/artifacts/aicl-dac-arm64.tar.gz -C dist/aicp_unified/deps/dac_layer
           cp -a deps/box64/. dist/aicp_unified/deps/box64/
           cp -a deps/dxvk/. dist/aicp_unified/deps/dxvk/
+          if [ "${ENABLE_ARM64EC}" = "true" ]; then
+            for REQ_FEX in \
+              dist/aicp_unified/deps/bionic_wine/lib/wine/aarch64-windows/libarm64ecfex.dll \
+              dist/aicp_unified/deps/box64/libarm64ecfex.dll; do
+              if [ ! -s "${REQ_FEX}" ]; then
+                echo "[ERROR] ARM64EC bundle gate failed: missing ${REQ_FEX}" >&2
+                exit 1
+              fi
+              GOT_SHA="$(sha256sum "${REQ_FEX}" | awk '{print $1}')"
+              if [ "${GOT_SHA}" != "45522fdea5edaf58066d0f265c0b42a4eac361393718625caf4a3639bf9246bf" ]; then
+                echo "[ERROR] ARM64EC bundle gate failed: ${REQ_FEX} SHA-256 mismatch (${GOT_SHA})" >&2
+                exit 1
+              fi
+            done
+          else
+            if [ ! -f dist/aicp_unified/deps/bionic_wine/lib/wine/x86_64-unix/ntdll.so ] || [ ! -x dist/aicp_unified/deps/box64/box64 ]; then
+              echo "[ERROR] x86_64+Box64 bundle gate failed: missing x86_64 ntdll.so or native box64 binary!" >&2
+              exit 1
+            fi
+          fi
           (
             cd dist/aicp_unified
             find . -type f ! -name 'SHA256SUMS.txt' | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r f; do

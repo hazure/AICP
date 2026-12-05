@@ -145,6 +145,8 @@ type Supervisor struct {
 	diagMu           sync.Mutex
 	queueDiagOnce    *sync.Once
 	activeQueueTrace *QueueTraceCollector
+	logFileMu        sync.Mutex
+	activeLogFile    *os.File
 }
 
 const (
@@ -621,6 +623,33 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		return nil, errors.New("executablePath is required")
 	}
 
+	logDir := strings.TrimSpace(cfg.LogDir)
+	if logDir == "" && cfg.ExtraEnv != nil {
+		logDir = strings.TrimSpace(cfg.ExtraEnv[EnvWineLogDir])
+	}
+	if logDir == "" && baseEnv != nil {
+		logDir = strings.TrimSpace(baseEnv[EnvWineLogDir])
+	}
+	if logDir != "" {
+		alreadyRotated := (cfg.ExtraEnv != nil && strings.TrimSpace(cfg.ExtraEnv[EnvWineLogRotated]) == "1") ||
+			(baseEnv != nil && strings.TrimSpace(baseEnv[EnvWineLogRotated]) == "1")
+		var (
+			logFile *os.File
+			logErr  error
+		)
+		if alreadyRotated {
+			logFile, _, logErr = OpenWineLogFile(logDir, true)
+		} else {
+			logFile, _, logErr = RotateAndOpenWineLog(logDir, DefaultWineLogMaxBackups)
+		}
+		if logErr != nil {
+			s.logf("[LOG][WARN] failed initializing %s in %s: %v", WineLogFileName, logDir, logErr)
+		} else {
+			s.setActiveLogFile(logFile)
+			defer s.closeActiveLogFile()
+		}
+	}
+
 	buildInfo := version.Current()
 	s.logf("[BIONIC][BUILD] version=%s buildNumber=%s commit=%s", buildInfo.Version, buildInfo.BuildNumber, buildInfo.Commit)
 
@@ -638,10 +667,18 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	}
 
 	execPrep := PrepareRuntimeExecutables(cfg)
-	s.logf("[BIONIC][EXEC_PREP] wineBin=%s wineserverBin=%s box64Bin=%s wineIsX86_64=%v chmodFixed=%d repairedSymlinks=%d",
-		execPrep.WineLoaderPath, execPrep.WineServerPath, execPrep.Box64BinaryPath, execPrep.WineIsX86_64, execPrep.ChmodFixedCount, len(execPrep.RepairedSymlinks))
+	s.logf("[BIONIC][EXEC_PREP] wineBin=%s wineserverBin=%s box64Bin=%s wineIsX86_64=%v wineIsArm64ec=%v chmodFixed=%d repairedSymlinks=%d",
+		execPrep.WineLoaderPath, execPrep.WineServerPath, execPrep.Box64BinaryPath, execPrep.WineIsX86_64, execPrep.WineIsARM64EC, execPrep.ChmodFixedCount, len(execPrep.RepairedSymlinks))
 	for _, w := range execPrep.Warnings {
 		s.logf("[BIONIC][EXEC_PREP][WARN] %s", w)
+	}
+	if execPrep.WineIsX86_64 && strings.TrimSpace(execPrep.Box64BinaryPath) == "" {
+		s.logf("[BOX64][ERROR] x86_64 Wine runtime (%s) requires native ARM64 box64 binary in box64Dir=%q", cfg.WineRuntimeDir, cfg.Box64Dir)
+		return nil, fmt.Errorf("x86_64 Wine 运行时缺少原生 ARM64 box64 可执行文件 (box64Dir=%s)，请在「下载」页重新安装完整的 AICP 组件包", cfg.Box64Dir)
+	}
+	if archErr := checkWinePrefixArchMismatch(execPrep, cfg.WinePrefixDir); archErr != nil {
+		s.logf("[PREFIX][ARCH_MISMATCH] %v", archErr)
+		return nil, archErr
 	}
 
 	ipcCtx, ipcCancel := context.WithCancel(ctx)
@@ -879,6 +916,13 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		} else {
 			s.logf("[BOX64][REG] ensured Wow64 x86=wowbox64.dll registry entry before wineserver (changed=%v)", regChanged)
 		}
+		if execPrep.WineIsARM64EC && hasSystem32ARM64ECModule(cfg.WinePrefixDir) {
+			if armRegChanged, armRegErr := EnsureARM64ECRegistry(cfg.WinePrefixDir); armRegErr != nil {
+				s.logf("[ARM64EC][REG][WARN] pre-wineserver ARM64EC registry sync failed: %v", armRegErr)
+			} else {
+				s.logf("[ARM64EC][REG] ensured Wow64 amd64=libarm64ecfex.dll registry entry before wineserver (changed=%v)", armRegChanged)
+			}
+		}
 	}
 	primaryFontDirs, fallbackFontDirs := ResolveFontSearchDirs(cfg, baseEnv)
 	fontReport, fontErr := InjectWineFontsWithFallback(cfg.WinePrefixDir, primaryFontDirs, fallbackFontDirs)
@@ -1008,15 +1052,17 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	if box64Src == "" {
 		box64Src = strings.TrimSpace(builtEnv.EnvMap[EnvBox64Dir])
 	}
-	mountedBox64, boxErr := MountBox64DLLs(box64Src, cfg.WinePrefixDir, cfg.WineRuntimeDir)
+	dllSearchDirs := collectEmulatorDLLSearchDirs(box64Src, extraLibsDir, cfg.WineRuntimeDir)
+	mountedBox64, boxErr := MountBox64AndARM64ECDLLs(dllSearchDirs, cfg.WinePrefixDir, cfg.WineRuntimeDir)
 	if boxErr != nil {
 		return nil, boxErr
 	}
 	box64Report := &mountedBox64
 	if len(mountedBox64.MountedDLLs) > 0 {
-		s.logf("[BOX64] mountedDlls=%s wowBox64Sha=%s copied=%d skipped=%d system32=%s wineAarch64=%s",
+		s.logf("[BOX64] mountedDlls=%s wowBox64Sha=%s arm64ecFexSha=%s copied=%d skipped=%d system32=%s wineAarch64=%s",
 			strings.Join(mountedBox64.MountedDLLs, ","),
 			mountedBox64.WowBox64Sha8,
+			mountedBox64.Arm64ecFexSha8,
 			mountedBox64.CopiedCount,
 			mountedBox64.SkippedCount,
 			mountedBox64.System32Dir,
@@ -1026,6 +1072,24 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 	prefixInit, err := s.InitPrefix(ctx, cfg, builtEnv.EnvSlice)
 	if err != nil {
 		return nil, err
+	}
+
+	// Re-verify emulator DLL mounts after cold wineboot -u so drive_c/windows/system32
+	// cannot lose wowbox64.dll or libarm64ecfex.dll during initial prefix creation.
+	if prefixInit {
+		if postMount, postMountErr := MountBox64AndARM64ECDLLs(dllSearchDirs, cfg.WinePrefixDir, cfg.WineRuntimeDir); postMountErr != nil {
+			return nil, postMountErr
+		} else if len(postMount.MountedDLLs) > 0 {
+			box64Report = &postMount
+			if postMount.CopiedCount > 0 {
+				s.logf("[BOX64] post-init re-mounted=%s wowBox64Sha=%s arm64ecFexSha=%s copied=%d system32=%s",
+					strings.Join(postMount.MountedDLLs, ","),
+					postMount.WowBox64Sha8,
+					postMount.Arm64ecFexSha8,
+					postMount.CopiedCount,
+					postMount.System32Dir)
+			}
+		}
 	}
 
 	// On cold prefix initialization, wineserver still holds wineboot's freshly generated
@@ -1042,6 +1106,13 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		s.logf("[BOX64][REG][WARN] ensure Box64 registry failed: %v", regErr)
 	} else {
 		s.logf("[BOX64][REG] ensured Wow64 x86=wowbox64.dll registry entry (changed=%v)", regChanged)
+	}
+	if execPrep.WineIsARM64EC && hasSystem32ARM64ECModule(cfg.WinePrefixDir) {
+		if armRegChanged, armRegErr := EnsureARM64ECRegistry(cfg.WinePrefixDir); armRegErr != nil {
+			s.logf("[ARM64EC][REG][WARN] ensure ARM64EC registry failed: %v", armRegErr)
+		} else {
+			s.logf("[ARM64EC][REG] ensured Wow64 amd64=libarm64ecfex.dll registry entry (changed=%v)", armRegChanged)
+		}
 	}
 
 	if WineHasWaylandDriver(cfg.WineRuntimeDir) {
@@ -1083,6 +1154,18 @@ func (s *Supervisor) Launch(ctx context.Context, cfg SessionConfig, baseEnv map[
 		peReport.HasWinhttpDLL,
 		peReport.HasDoorstopIni,
 		peReport.HasBepInExDir)
+
+	if execPrep.WineIsARM64EC && peReport.Machine == "AMD64/0x8664" && !hasSystem32ARM64ECModule(cfg.WinePrefixDir) {
+		expectedSys32 := filepath.Join(filepath.Clean(cfg.WinePrefixDir), "drive_c", "windows", "system32", arm64ecDefaultAMD64DLL)
+		s.logf("[ARM64EC][ERROR] missing %s required by ARM64EC Wine load_arm64ec_module for AMD64 target %s (searched=%s)",
+			expectedSys32, filepath.Base(cfg.ExecutablePath), strings.Join(dllSearchDirs, ","))
+		return nil, fmt.Errorf(
+			"ARM64EC Wine 运行 64 位目标程序 (%s) 缺少 C:\\windows\\system32\\%s（会导致 load_arm64ec_module status=c0000135 / exit -1073741515）；请在「下载」页更新至包含 %s 或 x86_64+Box64 的 AICP 组件包并重置前缀",
+			filepath.Base(cfg.ExecutablePath),
+			arm64ecDefaultAMD64DLL,
+			arm64ecDefaultAMD64DLL,
+		)
+	}
 
 	wineBin := execPrep.WineLoaderPath
 	if strings.TrimSpace(wineBin) == "" {
@@ -1559,9 +1642,66 @@ func upsertEnvVar(env []string, key, value string) []string {
 	return out
 }
 
+func (s *Supervisor) setActiveLogFile(f *os.File) {
+	s.logFileMu.Lock()
+	defer s.logFileMu.Unlock()
+	if s.activeLogFile != nil && s.activeLogFile != f {
+		_ = s.activeLogFile.Close()
+	}
+	s.activeLogFile = f
+}
+
+func (s *Supervisor) closeActiveLogFile() {
+	s.logFileMu.Lock()
+	f := s.activeLogFile
+	s.activeLogFile = nil
+	s.logFileMu.Unlock()
+	if f != nil {
+		_ = f.Sync()
+		_ = f.Close()
+	}
+}
+
 func (s *Supervisor) logf(format string, args ...any) {
+	line := fmt.Sprintf(format, args...)
 	if s.Emitter != nil {
-		s.Emitter.Logf(format, args...)
+		s.Emitter.Logf("%s", line)
+	}
+	s.logFileMu.Lock()
+	f := s.activeLogFile
+	if f != nil {
+		_, _ = fmt.Fprintf(f, "%s %s\n", time.Now().UTC().Format(time.RFC3339), line)
+	}
+	s.logFileMu.Unlock()
+}
+
+// checkWinePrefixArchMismatch verifies that an existing initialized Wine prefix's
+// `drive_c/windows/system32/ntdll.dll` PE architecture matches the active Wine runtime
+// (x86_64 vs ARM64EC). Uninitialized prefixes or non-PE mock files are allowed.
+func checkWinePrefixArchMismatch(execPrep RuntimeExecPrepReport, winePrefixDir string) error {
+	cleaned := strings.TrimSpace(winePrefixDir)
+	if cleaned == "" {
+		return nil
+	}
+	ntdllPath := filepath.Join(filepath.Clean(cleaned), "drive_c", "windows", "system32", "ntdll.dll")
+	info, err := os.Stat(ntdllPath)
+	if err != nil || info.IsDir() {
+		return nil
+	}
+	machine := readPEMachineLabel(ntdllPath)
+	switch {
+	case execPrep.WineIsX86_64 && (machine == "ARM64/0xaa64" || machine == "ARM64EC/0xa641"):
+		return fmt.Errorf(
+			"检测到旧版 ARM64EC Wine 前缀残留 (drive_c/windows/system32/ntdll.dll=%s)，与当前 x86_64 Wine + Box64 运行时不兼容，请先在设置中「重置微 Windows 前缀」后重试",
+			machine,
+		)
+	case execPrep.WineIsARM64EC && machine == "AMD64/0x8664":
+		return fmt.Errorf(
+			"检测到旧版 x86_64 Wine 前缀残留 (drive_c/windows/system32/ntdll.dll=%s)，与当前 ARM64EC Wine 运行时不兼容，请先在设置中「重置微 Windows 前缀」后重试",
+			machine,
+		)
+	default:
+		return nil
 	}
 }
 

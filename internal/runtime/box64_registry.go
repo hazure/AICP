@@ -11,6 +11,8 @@ import (
 const (
 	wow64RegSectionX86        = `Software\\Microsoft\\Wow64\\x86`
 	box64DefaultX86DLL        = "wowbox64.dll"
+	wow64RegSectionAMD64      = `Software\\Microsoft\\Wow64\\amd64`
+	arm64ecDefaultAMD64DLL    = "libarm64ecfex.dll"
 	waylandRegSectionDrivers  = `Software\\Wine\\Drivers`
 	waylandRegKeyGraphics     = "Graphics"
 	waylandRegValueGraphics   = "wayland"
@@ -22,6 +24,18 @@ const (
 // `wowbox64.dll` under `[Software\\Microsoft\\Wow64\\x86]`.
 // Existing formatting (LF vs CRLF) and permissions are preserved via atomic write.
 func EnsureBox64Registry(winePrefix string) (bool, error) {
+	return ensureSystemRegDefaultValue(winePrefix, wow64RegSectionX86, box64DefaultX86DLL, ".box64.tmp")
+}
+
+// EnsureARM64ECRegistry idempotently ensures `<winePrefix>/system.reg` declares
+// `libarm64ecfex.dll` under `[Software\\Microsoft\\Wow64\\amd64]` for ARM64EC Wine
+// runtimes executing 64-bit x86-64 (AMD64) executables via `load_arm64ec_module`.
+// Existing formatting (LF vs CRLF) and permissions are preserved via atomic write.
+func EnsureARM64ECRegistry(winePrefix string) (bool, error) {
+	return ensureSystemRegDefaultValue(winePrefix, wow64RegSectionAMD64, arm64ecDefaultAMD64DLL, ".arm64ec.tmp")
+}
+
+func ensureSystemRegDefaultValue(winePrefix, section, value, tmpSuffix string) (bool, error) {
 	cleaned := strings.TrimSpace(winePrefix)
 	if cleaned == "" {
 		return false, errors.New("winePrefix is required")
@@ -51,7 +65,7 @@ func EnsureBox64Registry(winePrefix string) (bool, error) {
 	normalized := strings.ReplaceAll(origContent, "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
 
-	lines, changed := upsertWineRegDefaultValue(lines, wow64RegSectionX86, box64DefaultX86DLL)
+	lines, changed := upsertWineRegDefaultValue(lines, section, value)
 	if !changed {
 		return false, nil
 	}
@@ -61,7 +75,7 @@ func EnsureBox64Registry(winePrefix string) (bool, error) {
 		out += lineEnding
 	}
 
-	tmpPath := regPath + ".box64.tmp"
+	tmpPath := regPath + tmpSuffix
 	if err := os.WriteFile(tmpPath, []byte(out), info.Mode().Perm()); err != nil {
 		return false, fmt.Errorf("write temp system.reg: %w", err)
 	}

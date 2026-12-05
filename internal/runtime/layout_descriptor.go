@@ -42,6 +42,7 @@ type ComponentLayoutDescriptor struct {
 	BuildNumber   string                 `json:"buildNumber"`
 	Translator    string                 `json:"translator"`
 	LayerBoundary *LayoutLayerBoundary   `json:"layerBoundary,omitempty"`
+	LogConfig     *LayoutLogContract     `json:"logConfig,omitempty"`
 	HashPolicy    LayoutHashPolicy       `json:"hashPolicy"`
 	Dependencies  []LayoutDependencySpec `json:"dependencies,omitempty"`
 	Components    []LayoutComponentSpec  `json:"components"`
@@ -53,6 +54,15 @@ type ComponentLayoutDescriptor struct {
 type LayoutLayerBoundary struct {
 	VisualHostRole        string   `json:"visualHostRole"`
 	NonVisualCapabilities []string `json:"nonVisualCapabilities"`
+}
+
+// LayoutLogContract declares canonical container runtime log naming, reverse-index launch rotation,
+// and confirms that log verbosity is driven exclusively by custom environment variables.
+type LayoutLogContract struct {
+	FileName      string `json:"fileName"`
+	MaxBackups    int    `json:"maxBackups"`
+	RotationOrder string `json:"rotationOrder"`
+	EnvDrivenOnly bool   `json:"envDrivenOnly"`
 }
 
 // LayoutDependencySpec declares a concrete pinned runtime dependency required by the AICP package.
@@ -206,6 +216,12 @@ func BuildComponentLayoutDescriptor(depsManifestPath string) (ComponentLayoutDes
 				"layout_declaration",
 			},
 		},
+		LogConfig: &LayoutLogContract{
+			FileName:      WineLogFileName,
+			MaxBackups:    DefaultWineLogMaxBackups,
+			RotationOrder: "reverse_index",
+			EnvDrivenOnly: true,
+		},
 		HashPolicy: LayoutHashPolicy{
 			VerifyOnLaunch:    true,
 			RequireLayoutFile: true,
@@ -230,8 +246,6 @@ func BuildComponentLayoutDescriptor(depsManifestPath string) (ComponentLayoutDes
 				{ID: "stop_game", Icon: "stop", ContentDescription: "停止游戏", VisibleWhen: "running", Primary: true},
 				{ID: "verify_components", Icon: "verified_user", ContentDescription: "校验组件", VisibleWhen: "always"},
 				{ID: "navigate_download", Icon: "download", ContentDescription: "前往下载页", VisibleWhen: "always"},
-				{ID: "navigate_settings", Icon: "settings", ContentDescription: "前往设置", VisibleWhen: "always"},
-				{ID: "refresh_status", Icon: "refresh", ContentDescription: "刷新状态", VisibleWhen: "always"},
 			},
 		},
 		Settings: LayoutSettingsSection{
@@ -276,16 +290,6 @@ func BuildComponentLayoutDescriptor(depsManifestPath string) (ComponentLayoutDes
 							Icon:         "memory",
 							EnvKey:       "BOX64_DYNAREC_STRONGMEM",
 							DefaultValue: "1",
-							Options:      []string{"0", "1", "2"},
-						},
-						{
-							Key:          "box64_log",
-							Type:         "choice",
-							Title:        "Box64 诊断输出级别",
-							Description:  "仅向 stderr 契约流输出诊断日志",
-							Icon:         "terminal",
-							EnvKey:       "BOX64_LOG",
-							DefaultValue: "0",
 							Options:      []string{"0", "1", "2"},
 						},
 					},

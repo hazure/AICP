@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ type RuntimeExecPrepReport struct {
 	WineServerPath   string   `json:"wineServerPath"`
 	Box64BinaryPath  string   `json:"box64BinaryPath,omitempty"`
 	WineIsX86_64     bool     `json:"wineIsX86_64,omitempty"`
+	WineIsARM64EC    bool     `json:"wineIsArm64ec,omitempty"`
 	ChmodFixedCount  int      `json:"chmodFixedCount"`
 	RepairedSymlinks []string `json:"repairedSymlinks,omitempty"`
 	Warnings         []string `json:"warnings,omitempty"`
@@ -129,6 +131,7 @@ func prepareWineTree(wineRoot string, report *RuntimeExecPrepReport) {
 	}
 
 	report.WineIsX86_64 = isX86_64ELF(report.WineLoaderPath) || isX86_64ELF(report.WineServerPath)
+	report.WineIsARM64EC = !report.WineIsX86_64 && isARM64ECWineTree(wineRoot)
 }
 
 func prepareBox64Tree(box64Dir string, report *RuntimeExecPrepReport) {
@@ -405,6 +408,42 @@ func isX86_64ELF(path string) bool {
 	}
 	// EI_CLASS=2 (ELFCLASS64), EI_DATA=1 (ELFDATA2LSB), e_machine at bytes 18..19 = 62 (0x3e).
 	return hdr[4] == 2 && hdr[5] == 1 && hdr[18] == 0x3e && hdr[19] == 0x00
+}
+
+// isARM64ECWineTree reports whether wineRoot contains an ARM64EC Wine runtime
+// (characterized by `lib/wine/aarch64-windows/ntdll.dll`, `lib/wine/aarch64-unix/ntdll.so`
+// paired with `aarch64-windows`, or BUILD_METADATA.json declaring `enableArm64ec=true`
+// in the absence of an x86_64-unix tree).
+func isARM64ECWineTree(wineRoot string) bool {
+	cleaned := strings.TrimSpace(wineRoot)
+	if cleaned == "" {
+		return false
+	}
+	cleaned = filepath.Clean(cleaned)
+	if dirExists(filepath.Join(cleaned, "lib", "wine", "x86_64-unix")) {
+		return false
+	}
+	if info, err := os.Stat(filepath.Join(cleaned, "lib", "wine", "aarch64-windows", "ntdll.dll")); err == nil && !info.IsDir() {
+		return true
+	}
+	if info, err := os.Stat(filepath.Join(cleaned, "lib", "wine", "aarch64-unix", "ntdll.so")); err == nil && !info.IsDir() {
+		if dirExists(filepath.Join(cleaned, "lib", "wine", "aarch64-windows")) {
+			return true
+		}
+	}
+	metaPath := filepath.Join(cleaned, "BUILD_METADATA.json")
+	if raw, err := os.ReadFile(metaPath); err == nil {
+		var meta map[string]any
+		if json.Unmarshal(raw, &meta) == nil {
+			switch v := meta["enableArm64ec"].(type) {
+			case bool:
+				return v
+			case string:
+				return strings.EqualFold(strings.TrimSpace(v), "true")
+			}
+		}
+	}
+	return false
 }
 
 // EnsureWritableTempDir ensures candidate exists and is writable by the current process;

@@ -250,11 +250,9 @@ func BuildBionicEnv(opts BionicEnvOptions) (*BuiltBionicEnv, error) {
 	// WINEDLLOVERRIDES is merged deterministically after ExtraEnv & audio driver resolution.
 	delete(env, "WINEDLLOVERRIDES")
 
-	wineDebug := strings.TrimSpace(opts.WineDebug)
-	if wineDebug == "" {
-		wineDebug = "err+all,fixme-all"
+	if wineDebug := strings.TrimSpace(opts.WineDebug); wineDebug != "" {
+		env["WINEDEBUG"] = wineDebug
 	}
-	env["WINEDEBUG"] = wineDebug
 
 	env["PATH"] = prependUniquePaths([]string{wineBinDir}, env["PATH"])
 	env["LD_LIBRARY_PATH"] = prependUniquePaths(ldPrefixes, env["LD_LIBRARY_PATH"])

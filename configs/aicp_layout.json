@@ -5,7 +5,7 @@
   "packageMode": "unified_bundle",
   "displayName": "AICP Box64 + Wine 兼容环境",
   "version": "v0.1.0i",
-  "buildNumber": "19",
+  "buildNumber": "20",
   "translator": "box64",
   "layerBoundary": {
     "visualHostRole": "visual_host_ui_and_display",
@@ -15,6 +15,12 @@
       "component_hash_verify",
       "layout_declaration"
     ]
+  },
+  "logConfig": {
+    "fileName": "wine.log",
+    "maxBackups": 3,
+    "rotationOrder": "reverse_index",
+    "envDrivenOnly": true
   },
   "hashPolicy": {
     "verifyOnLaunch": true,
@@ -189,18 +195,6 @@
         "icon": "download",
         "contentDescription": "前往下载页",
         "visibleWhen": "always"
-      },
-      {
-        "id": "navigate_settings",
-        "icon": "settings",
-        "contentDescription": "前往设置",
-        "visibleWhen": "always"
-      },
-      {
-        "id": "refresh_status",
-        "icon": "refresh",
-        "contentDescription": "刷新状态",
-        "visibleWhen": "always"
       }
     ]
   },
@@ -246,20 +240,6 @@
             "icon": "memory",
             "envKey": "BOX64_DYNAREC_STRONGMEM",
             "defaultValue": "1",
-            "options": [
-              "0",
-              "1",
-              "2"
-            ]
-          },
-          {
-            "key": "box64_log",
-            "type": "choice",
-            "title": "Box64 诊断输出级别",
-            "description": "仅向 stderr 契约流输出诊断日志",
-            "icon": "terminal",
-            "envKey": "BOX64_LOG",
-            "defaultValue": "0",
             "options": [
               "0",
               "1",
